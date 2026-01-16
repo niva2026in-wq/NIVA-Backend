@@ -1,0 +1,1876 @@
+const express = require('express');
+const cors = require('cors');
+const dotenv = require('dotenv');
+const bodyParser = require('body-parser');
+const { createClient } = require('@supabase/supabase-js');
+const nodemailer = require('nodemailer');
+const Razorpay = require('razorpay');
+const crypto = require('crypto');
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(cors());
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+
+// Handle favicon.ico requests
+app.get('/favicon.ico', (req, res) => res.status(204).end());
+
+// Supabase Client
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_KEY
+);
+
+// Email Transporter
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  }
+});
+
+// Razorpay Instanceconsole.log('Initializing Razorpay with credentials...');
+console.log('Key ID:', process.env.RAZORPAY_KEY_ID);
+console.log('Key Secret (masked):', process.env.RAZORPAY_KEY_SECRET ? '****' + process.env.RAZORPAY_KEY_SECRET.slice(-4) : 'NOT SET');
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_S01qKJJ0ovAUGa',
+  key_secret: process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLWsecret'
+});
+
+console.log('Razorpay initialized with key_id:', process.env.RAZORPAY_KEY_ID ? 'From ENV' : 'Default');
+
+// Email Templates
+const emailTemplates = {
+  orderPlaced: {
+    customer: (orderData) => ({
+      subject: 'Order Placed Successfully! - Please Wait for Dispatch',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .alert-box { background-color: #FEF3C7; border-left: 4px solid #F59E0B; padding: 15px; margin: 20px 0; border-radius: 5px; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
+            .footer { text-align: center; padding: 20px; color: #6B7280; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">🎉 Order Placed Successfully!</h1>
+            </div>
+            <div class="content">
+              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
+              <p>Thank you for your order! Your order has been received and is being processed.</p>
+              
+              <div class="alert-box">
+                <p style="margin: 0; color: #92400E;"><strong>⏳ Please wait until the order is dispatched by our delivery partner.</strong></p>
+                <p style="margin: 10px 0 0 0; color: #92400E;">You will receive an email notification once our partner <strong>Ravindra</strong> accepts your order.</p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #4F46E5;">📦 Order Details</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Status:</strong> <span style="color: #F59E0B; font-weight: bold;">Order Placed - Awaiting Partner</span></p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #4F46E5;">🛒 Order Items</h3>
+                ${orderData.items.map(item => `
+                  <div class="item">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                  </div>
+                `).join('')}
+              </div>
+              
+              <p>We appreciate your patience! 🍎🍊🍌</p>
+            </div>
+            <div class="footer">
+              <p>Best regards,<br><strong>Fresh Fruits Delivery Team</strong></p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `🔔 New Order Received - #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #DC2626 0%, #991B1B 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .alert-box { background-color: #FEE2E2; border-left: 4px solid #DC2626; padding: 15px; margin: 20px 0; border-radius: 5px; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+            .customer-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; }
+            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">⚠️ New Order Alert</h1>
+            </div>
+            <div class="content">
+              <p>A new order has been placed and requires partner assignment.</p>
+              
+              <div class="alert-box">
+                <p style="margin: 0; font-weight: bold; color: #991B1B;">Action Required: Assign to delivery partner Ravindra</p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #DC2626;">📋 Order Information</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
+                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Status:</strong> Placed - Awaiting Partner</p>
+              </div>
+              
+              <div class="customer-box">
+                <h3 style="margin-top: 0; color: #1E40AF;">👤 Customer Details</h3>
+                <p><strong>Name:</strong> ${orderData.customer_name}</p>
+                <p><strong>Email:</strong> ${orderData.customer_email}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>College:</strong> ${orderData.customer_college || 'N/A'}</p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #DC2626;">🛒 Order Items</h3>
+                ${orderData.items.map(item => `
+                  <div class="item">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: ₹${item.price} | Subtotal: ₹${item.price * item.quantity}</span>
+                  </div>
+                `).join('')}
+                <p style="margin-top: 15px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `🚚 New Delivery Available - #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #059669 0%, #047857 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .alert-box { background-color: #D1FAE5; border-left: 4px solid #059669; padding: 15px; margin: 20px 0; border-radius: 5px; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
+            .cta-button { background: #059669; color: white; padding: 15px 30px; text-decoration: none; border-radius: 8px; display: inline-block; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">🚚 New Delivery Order Available!</h1>
+            </div>
+            <div class="content">
+              <p>Hello <strong>Ravindra</strong>,</p>
+              <p>A new order is ready for delivery. Login to your partner dashboard to accept this order.</p>
+              
+              <div class="alert-box">
+                <p style="margin: 0; font-weight: bold; color: #065F46;">First to accept gets the order!</p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #059669;">📦 Order Summary</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
+              </div>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #059669;">🛒 Items to Deliver</h3>
+                ${orderData.items.map(item => `
+                  <div class="item">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''} - Qty: ${item.quantity}
+                  </div>
+                `).join('')}
+              </div>
+              
+              <p style="text-align: center;">
+                <a href="http://localhost:3000/partner/login" class="cta-button">Login to Accept Order</a>
+              </p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderTaken: {
+    customer: (orderData) => ({
+      subject: 'Your Order Has Been Accepted by Ravindra!',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #EEF2FF; padding: 20px; border-radius: 8px; margin: 20px 0; }
+            .partner-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #2563EB; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Order Accepted for Delivery!</h1>
+            </div>
+            <div class="content">
+              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
+              <p>Great news! Your order has been accepted by our delivery partner <strong>Ravindra</strong> and will be delivered soon.</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #2563EB;">📦 Order Details</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Status:</strong> <span style="color: #2563EB; font-weight: bold;">Accepted by Partner</span></p>
+              </div>
+              
+              <div class="partner-box">
+                <h3 style="margin-top: 0; color: #1E40AF;">🚚 Delivery Partner</h3>
+                <p><strong>Name:</strong> Ravindra</p>
+                <p><strong>Phone:</strong> ${orderData.partner_phone}</p>
+                <p style="color: #1E3A8A; margin-top: 15px;">Your order will be out for delivery shortly. Please keep your phone handy.</p>
+              </div>
+              
+              <p>Thank you for choosing us! 🍎🍊🍌</p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order #${orderData.orderId} Accepted by Ravindra`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Order Accepted</h1>
+            </div>
+            <div class="content">
+              <p>Partner <strong>Ravindra</strong> has accepted the order.</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0;">Order Information</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
+                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} Confirmed - Ready for Delivery`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Order Accepted Successfully</h1>
+            </div>
+            <div class="content">
+              <p>Hello <strong>Ravindra</strong>,</p>
+              <p>You have successfully accepted this order. Please prepare for delivery.</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0;">Delivery Details</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Customer Phone:</strong> ${orderData.customer_phone}</p>
+                <p><strong>Amount to Collect:</strong> ₹${orderData.total_amount}</p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderOutForDelivery: {
+    customer: (orderData) => ({
+      subject: 'Your Order is Out for Delivery! 🚚',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #FAF5FF; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #9333EA; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">🚚 Out for Delivery!</h1>
+            </div>
+            <div class="content">
+              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order is now out for delivery with <strong>Ravindra</strong> and will reach you shortly!</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #9333EA;">📦 Order Status</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Status:</strong> <span style="color: #9333EA; font-weight: bold;">Out for Delivery</span></p>
+                <p style="margin-top: 15px;"><strong>📍 Please be available to receive your order.</strong></p>
+                <p><strong>Delivery Partner:</strong> Ravindra</p>
+                <p><strong>Contact:</strong> ${orderData.partner_phone}</p>
+              </div>
+              
+              <p>Thank you for your patience! 🍎🍊🍌</p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order #${orderData.orderId} Out for Delivery`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">🚚 Order Out for Delivery</h1>
+            </div>
+            <div class="content">
+              <p>Order #${orderData.orderId} is now out for delivery by <strong>Ravindra</strong>.</p>
+              
+              <div class="info-box">
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
+                <p><strong>Partner:</strong> Ravindra</p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} - Out for Delivery`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #FAF5FF; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">🚚 Delivery in Progress</h1>
+            </div>
+            <div class="content">
+              <p>Hello <strong>Ravindra</strong>,</p>
+              <p>Order marked as out for delivery. Safe travels!</p>
+              
+              <div class="info-box">
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderDelivered: {
+    customer: (orderData) => ({
+      subject: 'Order Delivered Successfully! ✅',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #D1FAE5; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #10B981; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Order Delivered!</h1>
+            </div>
+            <div class="content">
+              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order has been delivered successfully by <strong>Ravindra</strong>! We hope you enjoy your fresh fruits.</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #10B981;">📦 Order Summary</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Status:</strong> <span style="color: #10B981; font-weight: bold;">✓ Delivered</span></p>
+                <p><strong>Delivered At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              </div>
+              
+              <p style="text-align: center; font-size: 18px;">Thank you for your order!</p>
+              <p style="text-align: center;">We appreciate your business and hope to serve you again soon.</p>
+              <p style="text-align: center;">Stay healthy! 🍎🍊🍌🍇🍓</p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order #${orderData.orderId} Delivered Successfully`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Order Delivered</h1>
+            </div>
+            <div class="content">
+              <p>Order #${orderData.orderId} has been delivered successfully by <strong>Ravindra</strong>.</p>
+              
+              <div class="info-box">
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
+                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Partner:</strong> Ravindra</p>
+                <p><strong>Delivered At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              </div>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} - Delivery Completed`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
+            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
+            .info-box { background-color: #D1FAE5; padding: 20px; border-radius: 8px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="header">
+              <h1 style="margin: 0;">✅ Delivery Completed!</h1>
+            </div>
+            <div class="content">
+              <p>Hello <strong>Ravindra</strong>,</p>
+              <p>Great job! You have successfully completed the delivery.</p>
+              
+              <div class="info-box">
+                <h3 style="margin-top: 0; color: #059669;">📦 Delivery Summary</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Amount Collected:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Completed At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              </div>
+              
+              <p style="text-align: center; font-size: 18px;">Thank you for your excellent service!</p>
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  }
+};
+
+// Helper function to send emails to all stakeholders
+async function sendEmailsToAll(templateType, orderData) {
+  const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
+  const partnerEmail = process.env.PARTNER_EMAIL;
+  
+  const templates = emailTemplates[templateType];
+  
+  try {
+    // Send to customer
+    if (orderData.customer_email) {
+      const customerEmail = templates.customer(orderData);
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: orderData.customer_email,
+        subject: customerEmail.subject,
+        html: customerEmail.html
+      });
+      console.log(`✅ Customer email sent for ${templateType}`);
+    }
+    
+    // Send to admin
+    const adminEmailTemplate = templates.admin(orderData);
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: adminEmail,
+      subject: adminEmailTemplate.subject,
+      html: adminEmailTemplate.html
+    });
+    console.log(`✅ Admin email sent for ${templateType}`);
+    
+    // Send to partner
+    if (partnerEmail) {
+      const partnerEmailTemplate = templates.partner(orderData);
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: partnerEmail,
+        subject: partnerEmailTemplate.subject,
+        html: partnerEmailTemplate.html
+      });
+      console.log(`✅ Partner email sent for ${templateType}`);
+    }
+  } catch (error) {
+    console.error(`❌ Error sending emails for ${templateType}:`, error.message);
+  }
+}
+
+// Routes
+
+// Create or update customer record (bypasses RLS using service key)
+app.post('/api/customers/upsert', async (req, res) => {
+  try {
+    const { id, name, email, phone, college } = req.body;
+    
+    if (!id || !email) {
+      return res.status(400).json({ success: false, message: 'Missing required fields: id and email' });
+    }
+    
+    // First check if a record exists with this ID or email
+    const { data: existing } = await supabase
+      .from('customers')
+      .select('*')
+      .or(`id.eq.${id},email.eq.${email}`)
+      .maybeSingle();
+    
+    let data, error;
+    
+    if (existing) {
+      // Update existing record - preserve phone and college if not provided or empty
+      const updateData = {
+        name: name || existing.name || email.split('@')[0],
+        email
+      };
+      
+      // Only update phone if a non-empty value is provided
+      if (phone && phone.trim() !== '') {
+        updateData.phone = phone;
+      }
+      
+      // Only update college if a non-empty value is provided
+      if (college && college.trim() !== '') {
+        updateData.college = college;
+      }
+      
+      const updateResult = await supabase
+        .from('customers')
+        .update(updateData)
+        .eq('id', existing.id)
+        .select()
+        .single();
+      
+      data = updateResult.data;
+      error = updateResult.error;
+    } else {
+      // Insert new record
+      const insertResult = await supabase
+        .from('customers')
+        .insert([
+          { 
+            id,
+            name: name || email.split('@')[0],
+            email,
+            phone: phone || '',
+            college: college || ''
+          }
+        ])
+        .select()
+        .single();
+      
+      data = insertResult.data;
+      error = insertResult.error;
+    }
+    
+    if (error) {
+      console.error('Error upserting customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer upsert:', error);
+    res.status(500).json({ success: false, message: 'Failed to create/update customer record' });
+  }
+});
+
+// Update customer profile (bypasses RLS using service key)
+app.put('/api/customers/update/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, phone, college } = req.body;
+    
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    }
+    
+    const updateData = {};
+    if (name !== undefined) updateData.name = name;
+    if (phone !== undefined) updateData.phone = phone;
+    if (college !== undefined) updateData.college = college;
+    
+    const { data, error } = await supabase
+      .from('customers')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) {
+      console.error('Error updating customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer update:', error);
+    res.status(500).json({ success: false, message: 'Failed to update customer record' });
+  }
+});
+
+// Get customer by ID (bypasses RLS using service key)
+app.get('/api/customers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    }
+    
+    const { data, error } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    
+    if (error) {
+      console.error('Error fetching customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer fetch:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch customer record' });
+  }
+});
+
+// Admin OTP Login via Email
+app.post('/api/admin/send-otp', async (req, res) => {
+  try {
+    const { email } = req.body;
+    
+    // Verify admin email
+    const adminEmail = process.env.ADMIN_EMAIL;
+    if (email !== adminEmail) {
+      return res.status(403).json({ success: false, message: 'Unauthorized email address' });
+    }
+    
+    // Generate 6-digit OTP
+    const otp = Math.floor(100000 + Math.random() * 900000);
+    
+    // Store OTP in database with expiry (5 minutes)
+    const { data, error } = await supabase
+      .from('admin_otp')
+      .insert([
+        { 
+          email: email, 
+          otp: otp,
+          expires_at: new Date(Date.now() + 5 * 60000).toISOString()
+        }
+      ]);
+    
+    if (error) throw error;
+    
+    // Send OTP via Email
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: email,
+      subject: 'Admin Login OTP - Fruit Bowl Delivery',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background-color: #f4f4f4;">
+          <div style="background-color: white; padding: 30px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1);">
+            <h2 style="color: #7c3aed; text-align: center; margin-bottom: 20px;">Admin Login OTP</h2>
+            <p style="color: #333; font-size: 16px;">Your One-Time Password for admin login is:</p>
+            <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; font-size: 36px; font-weight: bold; text-align: center; padding: 20px; border-radius: 8px; letter-spacing: 8px; margin: 30px 0;">
+              ${otp}
+            </div>
+            <p style="color: #666; font-size: 14px; margin-top: 20px;">⏱️ This OTP is valid for <strong>5 minutes</strong> only.</p>
+            <p style="color: #666; font-size: 14px;">🔒 If you didn't request this OTP, please ignore this email.</p>
+            <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+            <p style="color: #999; font-size: 12px; text-align: center;">Fruit Bowl Delivery Admin System</p>
+          </div>
+        </div>
+      `
+    });
+    
+    console.log(`OTP sent to ${email}: ${otp}`);
+    
+    res.json({ success: true, message: 'OTP sent successfully to your email. Please check your inbox.' });
+  } catch (error) {
+    console.error('Error sending OTP:', error);
+    res.status(500).json({ success: false, message: 'Failed to send OTP. Please try again.' });
+  }
+});
+
+app.post('/api/admin/verify-otp', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    
+    const { data, error } = await supabase
+      .from('admin_otp')
+      .select('*')
+      .eq('email', email)
+      .eq('otp', otp)
+      .gt('expires_at', new Date().toISOString())
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .single();
+    
+    if (error || !data) {
+      return res.status(401).json({ success: false, message: 'Invalid or expired OTP' });
+    }
+    
+    // Delete used OTP
+    await supabase.from('admin_otp').delete().eq('id', data.id);
+    
+    res.json({ success: true, message: 'Login successful', role: 'admin' });
+  } catch (error) {
+    console.error('Error verifying OTP:', error);
+    res.status(500).json({ success: false, message: 'Verification failed' });
+  }
+});
+
+// Partner Login (Database check)
+app.post('/api/partner/login', async (req, res) => {
+  try {
+    const { phone, password } = req.body;
+    
+    if (!phone || !password) {
+      return res.status(400).json({ success: false, message: 'Phone and password required' });
+    }
+    
+    const { data: partner, error } = await supabase
+      .from('partners')
+      .select('*')
+      .eq('phone', phone)
+      .eq('password', password)
+      .maybeSingle();
+    
+    if (error) {
+      console.error('Error checking partner credentials:', error);
+      return res.status(500).json({ success: false, message: 'Login failed' });
+    }
+    
+    if (partner) {
+      res.json({ success: true, message: 'Login successful', role: 'partner', partner });
+    } else {
+      res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+  } catch (error) {
+    console.error('Error in partner login:', error);
+    res.status(500).json({ success: false, message: 'Login failed' });
+  }
+});
+
+// Get all partners (Admin)
+app.get('/api/admin/partners', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('partners')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, partners: data });
+  } catch (error) {
+    console.error('Error fetching partners:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch partners' });
+  }
+});
+
+// Create partner (Admin)
+app.post('/api/admin/partners', async (req, res) => {
+  try {
+    const { name, phone, password } = req.body;
+    
+    if (!name || !phone || !password) {
+      return res.status(400).json({ success: false, message: 'Name, phone and password required' });
+    }
+    
+    // Check if phone already exists
+    const { data: existing } = await supabase
+      .from('partners')
+      .select('phone')
+      .eq('phone', phone)
+      .maybeSingle();
+    
+    if (existing) {
+      return res.status(400).json({ success: false, message: 'Partner with this phone already exists' });
+    }
+    
+    const { data, error } = await supabase
+      .from('partners')
+      .insert([{ name, phone, password }])
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    res.json({ success: true, partner: data });
+  } catch (error) {
+    console.error('Error creating partner:', error);
+    res.status(500).json({ success: false, message: 'Failed to create partner' });
+  }
+});
+
+// Update partner (Admin)
+app.put('/api/admin/partners/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, phone, password } = req.body;
+    
+    const updateData = {};
+    if (name) updateData.name = name;
+    if (phone) updateData.phone = phone;
+    if (password) updateData.password = password;
+    
+    const { data, error } = await supabase
+      .from('partners')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    res.json({ success: true, partner: data });
+  } catch (error) {
+    console.error('Error updating partner:', error);
+    res.status(500).json({ success: false, message: 'Failed to update partner' });
+  }
+});
+
+// Delete partner (Admin)
+app.delete('/api/admin/partners/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { error } = await supabase
+      .from('partners')
+      .delete()
+      .eq('id', id);
+    
+    if (error) throw error;
+    
+    res.json({ success: true, message: 'Partner deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting partner:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete partner' });
+  }
+});
+
+// Get all orders (Admin)
+app.get('/api/admin/orders', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select(`
+        *,
+        customers (name, email, phone, address),
+        delivery_partners (name, phone)
+      `)
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, orders: data });
+  } catch (error) {
+    console.error('Error fetching orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+  }
+});
+
+// Get dashboard stats (Admin)
+app.get('/api/admin/stats', async (req, res) => {
+  try {
+    const { data: orders } = await supabase.from('orders').select('*');
+    const { data: customers } = await supabase.from('customers').select('*');
+    
+    const totalRevenue = orders.reduce((sum, order) => sum + (order.amount || 0), 0);
+    const activeSubscriptions = orders.filter(o => o.status === 'active').length;
+    
+    res.json({
+      success: true,
+      stats: {
+        totalOrders: orders.length,
+        totalCustomers: customers.length,
+        totalRevenue,
+        activeSubscriptions
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching stats:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch stats' });
+  }
+});
+
+// =======================
+// PACKS ENDPOINTS (Admin)
+// =======================
+
+// Get all packs
+app.get('/api/admin/packs', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('packs')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, packs: data });
+  } catch (error) {
+    console.error('Error fetching packs:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
+  }
+});
+
+// Create pack
+app.post('/api/admin/packs', async (req, res) => {
+  try {
+    const { packName, packDescription, usesOfPack, numberOfDays, category, cost, items } = req.body;
+    
+    if (!packName || !packDescription || !usesOfPack || !numberOfDays || !category || !cost || !items) {
+      return res.status(400).json({ success: false, message: 'All fields are required' });
+    }
+    
+    const { data, error } = await supabase
+      .from('packs')
+      .insert([{
+        pack_name: packName,
+        pack_description: packDescription,
+        uses_of_pack: usesOfPack,
+        number_of_days: parseInt(numberOfDays),
+        category: category,
+        cost: parseFloat(cost),
+        items: items
+      }])
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    res.json({ success: true, pack: data, message: 'Pack created successfully' });
+  } catch (error) {
+    console.error('Error creating pack:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to create pack' });
+  }
+});
+
+// Delete pack
+app.delete('/api/admin/packs/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { error } = await supabase
+      .from('packs')
+      .delete()
+      .eq('id', id);
+    
+    if (error) throw error;
+    
+    res.json({ success: true, message: 'Pack deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting pack:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete pack' });
+  }
+});
+
+// =======================
+// FRUITS ENDPOINTS (Admin)
+// =======================
+
+// Get all fruits
+app.get('/api/admin/fruits', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('fruits')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, fruits: data });
+  } catch (error) {
+    console.error('Error fetching fruits:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
+  }
+});
+
+// Create fruit (with image upload)
+app.post('/api/admin/fruits', async (req, res) => {
+  try {
+    const { name, description, category, price, image } = req.body;
+    
+    if (!name || !description || !category || !price) {
+      return res.status(400).json({ success: false, message: 'Name, description, category and price are required' });
+    }
+    
+    const { data, error } = await supabase
+      .from('fruits')
+      .insert([{
+        name: name,
+        description: description,
+        category: category,
+        price: parseFloat(price),
+        image_url: image || null
+      }])
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    res.json({ success: true, fruit: data, message: 'Fruit added successfully' });
+  } catch (error) {
+    console.error('Error creating fruit:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to add fruit' });
+  }
+});
+
+// Delete fruit
+app.delete('/api/admin/fruits/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { error } = await supabase
+      .from('fruits')
+      .delete()
+      .eq('id', id);
+    
+    if (error) throw error;
+    
+    res.json({ success: true, message: 'Fruit deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting fruit:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete fruit' });
+  }
+});
+
+// =======================
+// CUSTOMER ENDPOINTS
+// =======================
+
+// Get packs for customers
+app.get('/api/customer/packs', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('packs')
+      .select('*')
+      .order('cost', { ascending: true });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, packs: data });
+  } catch (error) {
+    console.error('Error fetching packs:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
+  }
+});
+
+// Get fruits for customers
+app.get('/api/customer/fruits', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('fruits')
+      .select('*')
+      .order('name', { ascending: true });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, fruits: data });
+  } catch (error) {
+    console.error('Error fetching fruits:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
+  }
+});
+
+// Get fruits (public endpoint for search)
+app.get('/api/fruits', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('fruits')
+      .select('*')
+      .order('name', { ascending: true });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error fetching fruits:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
+  }
+});
+
+// Get packs (public endpoint for search)
+app.get('/api/packs', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('packs')
+      .select('*')
+      .order('cost', { ascending: true });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error fetching packs:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
+  }
+});
+
+// Create order (Customer)
+app.post('/api/customer/order', async (req, res) => {
+  try {
+    const { customerId, subscriptionDays, amount } = req.body;
+    
+    const { data, error } = await supabase
+      .from('orders')
+      .insert([
+        {
+          customer_id: customerId,
+          subscription_days: subscriptionDays,
+          amount: amount,
+          status: 'pending',
+          start_date: new Date().toISOString()
+        }
+      ])
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    // Get customer email
+    const { data: customer } = await supabase
+      .from('customers')
+      .select('email, name')
+      .eq('id', customerId)
+      .single();
+    
+    // Send confirmation email
+    if (customer && customer.email) {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: customer.email,
+        subject: 'Order Confirmation - Fruit Bowl Delivery',
+        html: `
+          <h2>Order Confirmed!</h2>
+          <p>Hi ${customer.name},</p>
+          <p>Your fruit bowl subscription order has been placed successfully.</p>
+          <p><strong>Order Details:</strong></p>
+          <ul>
+            <li>Order ID: ${data.id}</li>
+            <li>Subscription: ${subscriptionDays} days</li>
+            <li>Amount: ₹${amount}</li>
+          </ul>
+          <p>You will receive fresh fruit bowls daily (except Sundays).</p>
+          <p>Thank you for choosing our service!</p>
+        `
+      });
+    }
+    
+    res.json({ success: true, order: data, message: 'Order placed successfully' });
+  } catch (error) {
+    console.error('Error creating order:', error);
+    res.status(500).json({ success: false, message: 'Failed to create order' });
+  }
+});
+
+// Get partner deliveries
+app.get('/api/partner/deliveries', async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    
+    const { data, error } = await supabase
+      .from('deliveries')
+      .select(`
+        *,
+        orders (
+          *,
+          customers (name, email, phone, address)
+        )
+      `)
+      .eq('delivery_date', today)
+      .order('created_at', { ascending: false});
+    
+    if (error) throw error;
+    
+    res.json({ success: true, deliveries: data });
+  } catch (error) {
+    console.error('Error fetching deliveries:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
+  }
+});
+
+// Get partner orders (NEW)
+app.get('/api/partner/orders', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select('*')
+      .order('order_date', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, orders: data });
+  } catch (error) {
+    console.error('Error fetching orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+  }
+});
+
+// Partner takes an order
+app.put('/api/partner/order/:id/take', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { partnerId, partnerName, partnerPhone } = req.body;
+    
+    const { data: order, error: fetchError } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', id)
+      .single();
+    
+    if (fetchError) throw fetchError;
+    
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('orders')
+      .update({
+        status: 'taken',
+        partner_id: partnerId,
+        partner_name: partnerName,
+        partner_phone: partnerPhone,
+        taken_at: now,
+        updated_at: now
+      })
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    // Send emails to customer, admin, and partner using new template system
+    try {
+      const orderData = {
+        orderId: id.slice(0, 8).toUpperCase(),
+        customer_name: order.customer_name,
+        customer_email: order.customer_email,
+        customer_phone: order.customer_phone,
+        customer_college: order.customer_college,
+        total_amount: order.total_amount,
+        partner_phone: partnerPhone
+      };
+      
+      await sendEmailsToAll('orderTaken', orderData);
+      
+    } catch (emailError) {
+      console.error('Failed to send emails for order taken:', emailError.message);
+    }
+    
+    res.json({ success: true, message: 'Order taken successfully', order: data });
+  } catch (error) {
+    console.error('Error taking order:', error);
+    res.status(500).json({ success: false, message: 'Failed to take order', error: error.message });
+  }
+});
+
+// Partner marks order as out for delivery
+app.put('/api/partner/order/:id/out-for-delivery', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { data: order, error: fetchError } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', id)
+      .single();
+    
+    if (fetchError) throw fetchError;
+    
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('orders')
+      .update({
+        status: 'out_for_delivery',
+        out_for_delivery_at: now,
+        updated_at: now
+      })
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    // Send emails to customer, admin, and partner using new template system
+    try {
+      const orderData = {
+        orderId: id.slice(0, 8).toUpperCase(),
+        customer_name: order.customer_name,
+        customer_email: order.customer_email,
+        customer_phone: order.customer_phone,
+        customer_college: order.customer_college,
+        total_amount: order.total_amount,
+        partner_phone: order.partner_phone
+      };
+      
+      await sendEmailsToAll('orderOutForDelivery', orderData);
+      } catch (emailError) {
+        console.error('Failed to send emails for out for delivery:', emailError.message);
+      }
+    
+    res.json({ success: true, message: 'Order marked as out for delivery', order: data });
+  } catch (error) {
+    console.error('Error updating order:', error);
+    res.status(500).json({ success: false, message: 'Failed to update order status', error: error.message });
+  }
+});
+
+// Partner marks order as delivered
+app.put('/api/partner/order/:id/delivered', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { data: order, error: fetchError } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', id)
+      .single();
+    
+    if (fetchError) throw fetchError;
+    
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('orders')
+      .update({
+        status: 'delivered',
+        delivered_at: now,
+        updated_at: now
+      })
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    // Send emails to customer, admin, and partner using new template system
+    try {
+      const orderData = {
+        orderId: id.slice(0, 8).toUpperCase(),
+        customer_name: order.customer_name,
+        customer_email: order.customer_email,
+        customer_phone: order.customer_phone,
+        customer_college: order.customer_college,
+        total_amount: order.total_amount
+      };
+      
+      await sendEmailsToAll('orderDelivered', orderData);
+    } catch (emailError) {
+      console.error('Failed to send emails for delivered order:', emailError.message);
+    }
+    
+    res.json({ success: true, message: 'Order delivered successfully', order: data });
+  } catch (error) {
+    console.error('Error delivering order:', error);
+    res.status(500).json({ success: false, message: 'Failed to mark order as delivered', error: error.message });
+  }
+});
+
+// Update delivery status
+app.put('/api/partner/delivery/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    
+    const { data, error } = await supabase
+      .from('deliveries')
+      .update({ status, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select(`
+        *,
+        orders (
+          customers (email, name)
+        )
+      `)
+      .single();
+    
+    if (error) throw error;
+    
+    // Send email notification to customer
+    const customer = data.orders?.customers;
+    if (customer && customer.email && status === 'delivered') {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: customer.email,
+        subject: 'Your Fruit Bowl Has Been Delivered!',
+        html: `
+          <h2>Delivery Completed</h2>
+          <p>Hi ${customer.name},</p>
+          <p>Your fruit bowl has been delivered successfully!</p>
+          <p>Enjoy your fresh fruits. 🍎🍊🍌🍇🍓</p>
+          <p>See you tomorrow!</p>
+        `
+      });
+    }
+    
+    res.json({ success: true, delivery: data });
+  } catch (error) {
+    console.error('Error updating delivery:', error);
+    res.status(500).json({ success: false, message: 'Failed to update delivery' });
+  }
+});
+
+// Get daily menu
+app.get('/api/menu/today', async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    
+    const { data, error } = await supabase
+      .from('daily_menu')
+      .select('*')
+      .eq('date', today)
+      .single();
+    
+    if (error && error.code !== 'PGRST116') throw error;
+    
+    res.json({ success: true, menu: data || null });
+  } catch (error) {
+    console.error('Error fetching menu:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch menu' });
+  }
+});
+
+// Razorpay Routes
+
+// Test Razorpay connection
+app.get('/api/payment/test', async (req, res) => {
+  try {
+    // Try to fetch a non-existent order to test authentication
+    const testKeyId = process.env.RAZORPAY_KEY_ID || 'rzp_test_S01qKJJ0ovAUGa';
+    res.json({
+      success: true,
+      message: 'Razorpay is configured',
+      keyId: testKeyId,
+      keySecretSet: !!(process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLW')
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Create Razorpay order
+app.post('/api/payment/create-order', async (req, res) => {
+  try {
+    const { amount, currency = 'INR', receipt } = req.body;
+    
+    console.log('Received payment request:', { amount, currency, receipt });
+    
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid amount' });
+    }
+    
+    const options = {
+      amount: Math.round(amount * 100), // amount in smallest currency unit (paise)
+      currency,
+      receipt: receipt || `receipt_${Date.now()}`,
+      payment_capture: 1 // auto capture
+    };
+    
+    console.log('Creating Razorpay order with options:', options);
+    
+    const order = await razorpay.orders.create(options);
+    
+    console.log('Razorpay order created:', order.id);
+    
+    res.json({
+      success: true,
+      order: {
+        id: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        receipt: order.receipt
+      }
+    });
+  } catch (error) {
+    console.error('Error creating Razorpay order:', error);
+    console.error('Error details:', error.error || error.message);
+    res.status(500).json({ success: false, message: 'Failed to create order', error: error.message });
+  }
+});
+
+// Verify Razorpay payment signature
+app.post('/api/payment/verify', async (req, res) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, message: 'Missing payment details' });
+    }
+    
+    // Generate signature for verification
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLWsecret';
+    const generatedSignature = crypto
+      .createHmac('sha256', keySecret)
+      .update(razorpay_order_id + '|' + razorpay_payment_id)
+      .digest('hex');
+    
+    if (generatedSignature === razorpay_signature) {
+      // Payment is verified
+      res.json({
+        success: true,
+        message: 'Payment verified successfully',
+        payment_id: razorpay_payment_id,
+        order_id: razorpay_order_id
+      });
+    } else {
+      res.status(400).json({ success: false, message: 'Invalid payment signature' });
+    }
+  } catch (error) {
+    console.error('Error verifying payment:', error);
+    res.status(500).json({ success: false, message: 'Failed to verify payment', error: error.message });
+  }
+});
+
+// Get Razorpay payment details
+app.get('/api/payment/:paymentId', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    const payment = await razorpay.payments.fetch(paymentId);
+    
+    res.json({ success: true, payment });
+  } catch (error) {
+    console.error('Error fetching payment:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch payment details', error: error.message });
+  }
+});
+
+// Create Order
+app.post('/api/orders', async (req, res) => {
+  try {
+    const { 
+      customer_id, 
+      customer_name, 
+      customer_email, 
+      customer_phone, 
+      customer_college, 
+      items, 
+      total_amount, 
+      status, 
+      order_date,
+      payment_id,
+      payment_method 
+    } = req.body;
+    
+    console.log('Order creation request received:', {
+      customer_id,
+      customer_name,
+      customer_email,
+      items_type: typeof items,
+      items_length: Array.isArray(items) ? items.length : 'not an array',
+      total_amount,
+      status,
+      payment_id,
+      payment_method
+    });
+    
+    if (!customer_id || !items || !total_amount) {
+      return res.status(400).json({ success: false, message: 'Missing required fields' });
+    }
+
+    // Ensure items is properly formatted (handle both array and string)
+    const itemsData = typeof items === 'string' ? items : JSON.stringify(items);
+
+    // Insert order into database
+    const { data, error } = await supabase
+      .from('orders')
+      .insert([{
+        customer_id,
+        customer_name,
+        customer_email,
+        customer_phone,
+        customer_college,
+        items: itemsData,
+        total_amount,
+        status: status || 'placed',
+        order_date: order_date || new Date().toISOString(),
+        placed_at: new Date().toISOString(),
+        payment_id: payment_id || null,
+        payment_method: payment_method || null
+      }])
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error creating order:', error);
+      console.error('Error details:', JSON.stringify(error, null, 2));
+      return res.status(500).json({ success: false, message: 'Failed to create order', error: error.message });
+    }
+    
+    console.log('Order created successfully in database:', { 
+      orderId: data?.id, 
+      status: data?.status 
+    });
+
+    // Send emails to customer, admin, and partner using new template system
+    try {
+      const orderData = {
+        orderId: data.id.slice(0, 8).toUpperCase(),
+        customer_name,
+        customer_email,
+        customer_phone,
+        customer_college,
+        total_amount,
+        items: Array.isArray(items) ? items : JSON.parse(items),
+        partner_phone: 'Contact Soon'
+      };
+      
+      await sendEmailsToAll('orderPlaced', orderData);
+      
+    } catch (emailError) {
+      console.error('Email sending failed:', emailError.message);
+      // Don't fail the order if email fails
+    }
+
+    res.json({ success: true, order: data });
+  } catch (error) {
+    console.error('Error creating order:', error);
+    res.status(500).json({ success: false, message: 'Failed to create order', error: error.message });
+  }
+});
+
+// Get All Orders (for admin/partner)
+app.get('/api/orders', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select('*')
+      .order('order_date', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching orders:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error fetching orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+  }
+});
+
+// Get Orders by Customer ID
+app.get('/api/orders/customer/:customerId', async (req, res) => {
+  try {
+    const { customerId } = req.params;
+
+    const { data, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('customer_id', customerId)
+      .order('order_date', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching customer orders:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error fetching customer orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+  }
+});
+
+// Delete Order by ID
+app.delete('/api/orders/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const { data, error } = await supabase
+      .from('orders')
+      .delete()
+      .eq('id', id)
+      .select();
+
+    if (error) {
+      console.error('Error deleting order:', error);
+      return res.status(500).json({ success: false, message: 'Failed to delete order', error: error.message });
+    }
+
+    if (!data || data.length === 0) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    res.json({ success: true, message: 'Order deleted successfully', data: data[0] });
+  } catch (error) {
+    console.error('Error deleting order:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete order', error: error.message });
+  }
+});
+
+// Subscription Settings Storage (in-memory for now, can be moved to database later)
+let subscriptionSettings = {
+  isOpen: true,
+  nextAvailableDate: null
+};
+
+// Get subscription settings
+app.get('/api/subscription-settings', (req, res) => {
+  try {
+    res.json({ success: true, data: subscriptionSettings });
+  } catch (error) {
+    console.error('Error fetching subscription settings:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch subscription settings' });
+  }
+});
+
+// Update subscription settings (Admin only)
+app.post('/api/subscription-settings', (req, res) => {
+  try {
+    const { isOpen } = req.body;
+    
+    subscriptionSettings.isOpen = isOpen;
+    
+    // If closing, set next available date to 1st of next month
+    if (!isOpen) {
+      const now = new Date();
+      const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      subscriptionSettings.nextAvailableDate = nextMonth.toISOString();
+    } else {
+      subscriptionSettings.nextAvailableDate = null;
+    }
+    
+    console.log('Subscription settings updated:', subscriptionSettings);
+    res.json({ success: true, data: subscriptionSettings });
+  } catch (error) {
+    console.error('Error updating subscription settings:', error);
+    res.status(500).json({ success: false, message: 'Failed to update subscription settings' });
+  }
+});
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'OK', message: 'Server is running' });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server is running on port ${PORT}`);
+});

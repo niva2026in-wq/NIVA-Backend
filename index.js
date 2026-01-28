@@ -12,8 +12,20 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// CORS Configuration for Production
+const corsOptions = {
+  origin: [
+    'http://localhost:3000',
+    'https://niva-frontend.vercel.app',
+    /\.vercel\.app$/  // Allow all Vercel preview deployments
+  ],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true
+};
+
 // Middleware
-app.use(cors());
+app.use(cors(corsOptions));
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
@@ -2754,6 +2766,29 @@ app.post('/api/coupon/validate', async (req, res) => {
 // Health check
 app.get('/health', (req, res) => {
   res.json({ status: 'OK', message: 'Server is running' });
+});
+
+// Root route - helps verify backend is accessible
+app.get('/', (req, res) => {
+  res.json({ 
+    status: 'OK', 
+    message: 'NIVA Backend API is running',
+    version: '1.0.0',
+    endpoints: {
+      health: '/health',
+      customers: '/api/customers/:id',
+      orders: '/api/customer/order'
+    }
+  });
+});
+
+// Handle 404 - Return JSON instead of HTML for API routes
+app.use('/api/*', (req, res) => {
+  res.status(404).json({ 
+    success: false, 
+    error: 'API endpoint not found',
+    path: req.originalUrl 
+  });
 });
 
 app.listen(PORT, () => {

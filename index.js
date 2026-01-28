@@ -35,15 +35,23 @@ const transporter = nodemailer.createTransport({
   }
 });
 
-// Razorpay Instanceconsole.log('Initializing Razorpay with credentials...');
+// Razorpay Instance - LIVE MODE
+console.log('Initializing Razorpay with credentials...');
 console.log('Key ID:', process.env.RAZORPAY_KEY_ID);
 console.log('Key Secret (masked):', process.env.RAZORPAY_KEY_SECRET ? '****' + process.env.RAZORPAY_KEY_SECRET.slice(-4) : 'NOT SET');
+
+if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+  console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env file');
+  process.exit(1);
+}
+
 const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_S01qKJJ0ovAUGa',
-  key_secret: process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLWsecret'
+  key_id: process.env.RAZORPAY_KEY_ID,
+  key_secret: process.env.RAZORPAY_KEY_SECRET
 });
 
-console.log('Razorpay initialized with key_id:', process.env.RAZORPAY_KEY_ID ? 'From ENV' : 'Default');
+console.log('Razorpay initialized successfully in LIVE mode');
+console.log('Mode:', process.env.RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'LIVE' : 'TEST');
 
 // Email Templates
 const emailTemplates = {
@@ -1563,15 +1571,24 @@ app.get('/api/menu/today', async (req, res) => {
 // Test Razorpay connection
 app.get('/api/payment/test', async (req, res) => {
   try {
-    // Try to fetch a non-existent order to test authentication
-    const testKeyId = process.env.RAZORPAY_KEY_ID || 'rzp_test_S01qKJJ0ovAUGa';
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({
+        success: false,
+        error: 'Razorpay credentials not configured'
+      });
+    }
+    
+    const mode = process.env.RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+    
     res.json({
       success: true,
       message: 'Razorpay is configured',
-      keyId: testKeyId,
-      keySecretSet: !!(process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLW')
+      mode: mode,
+      keyId: process.env.RAZORPAY_KEY_ID,
+      keySecretSet: !!process.env.RAZORPAY_KEY_SECRET
     });
   } catch (error) {
+    console.error('Payment test error:', error);
     res.status(500).json({ success: false, error: error.message });
   }
 });
@@ -1581,9 +1598,13 @@ app.post('/api/payment/create-order', async (req, res) => {
   try {
     const { amount, currency = 'INR', receipt } = req.body;
     
+    console.log('====== RAZORPAY ORDER CREATION ======');
     console.log('Received payment request:', { amount, currency, receipt });
+    console.log('Razorpay Mode:', process.env.RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'LIVE' : 'TEST');
+    console.log('Key ID:', process.env.RAZORPAY_KEY_ID);
     
     if (!amount || amount <= 0) {
+      console.error('ERROR: Invalid amount:', amount);
       return res.status(400).json({ success: false, message: 'Invalid amount' });
     }
     
@@ -1598,7 +1619,9 @@ app.post('/api/payment/create-order', async (req, res) => {
     
     const order = await razorpay.orders.create(options);
     
-    console.log('Razorpay order created:', order.id);
+    console.log('SUCCESS: Razorpay order created:', order.id);
+    console.log('Order Amount:', order.amount, 'Currency:', order.currency);
+    console.log('======================================');
     
     res.json({
       success: true,
@@ -1610,9 +1633,17 @@ app.post('/api/payment/create-order', async (req, res) => {
       }
     });
   } catch (error) {
+    console.error('====== RAZORPAY ORDER CREATION FAILED ======');
     console.error('Error creating Razorpay order:', error);
     console.error('Error details:', error.error || error.message);
-    res.status(500).json({ success: false, message: 'Failed to create order', error: error.message });
+    console.error('Status Code:', error.statusCode);
+    console.error('===========================================');
+    res.status(500).json({ 
+      success: false, 
+      message: 'Failed to create order', 
+      error: error.message,
+      details: error.error ? error.error.description : 'Unknown error'
+    });
   }
 });
 
@@ -1621,31 +1652,92 @@ app.post('/api/payment/verify', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
     
+    console.log('Payment verification request:', { razorpay_order_id, razorpay_payment_id });
+    
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ success: false, message: 'Missing payment details' });
+      console.error('Missing payment verification details');
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Missing payment details. All fields are required.' 
+      });
     }
     
-    // Generate signature for verification
-    const keySecret = process.env.RAZORPAY_KEY_SECRET || 'A9jzDEgxF6fQUDObTqxvLWsecret';
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      console.error('CRITICAL: RAZORPAY_KEY_SECRET not configured');
+      return res.status(500).json({ 
+        success: false, 
+        message: 'Payment verification not configured' 
+      });
+    }
+    
+    // Generate signature for verification using HMAC SHA256
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const body = razorpay_order_id + '|' + razorpay_payment_id;
     const generatedSignature = crypto
       .createHmac('sha256', keySecret)
-      .update(razorpay_order_id + '|' + razorpay_payment_id)
+      .update(body)
       .digest('hex');
     
+    console.log('Signature verification:', {
+      generated: generatedSignature.substring(0, 10) + '...',
+      received: razorpay_signature.substring(0, 10) + '...',
+      match: generatedSignature === razorpay_signature
+    });
+    
     if (generatedSignature === razorpay_signature) {
-      // Payment is verified
-      res.json({
-        success: true,
-        message: 'Payment verified successfully',
-        payment_id: razorpay_payment_id,
-        order_id: razorpay_order_id
-      });
+      // Fetch payment details from Razorpay to verify status
+      try {
+        const payment = await razorpay.payments.fetch(razorpay_payment_id);
+        
+        console.log('Payment details fetched:', {
+          status: payment.status,
+          amount: payment.amount,
+          currency: payment.currency
+        });
+        
+        if (payment.status !== 'captured' && payment.status !== 'authorized') {
+          console.error('Payment not successful:', payment.status);
+          return res.status(400).json({ 
+            success: false, 
+            message: 'Payment not completed',
+            status: payment.status
+          });
+        }
+        
+        // Payment is verified and successful
+        res.json({
+          success: true,
+          message: 'Payment verified successfully',
+          payment_id: razorpay_payment_id,
+          order_id: razorpay_order_id,
+          amount: payment.amount / 100, // Convert from paise to rupees
+          currency: payment.currency,
+          status: payment.status
+        });
+      } catch (fetchError) {
+        console.error('Error fetching payment details:', fetchError);
+        // Still return success if signature is valid, but log the error
+        res.json({
+          success: true,
+          message: 'Payment verified successfully',
+          payment_id: razorpay_payment_id,
+          order_id: razorpay_order_id
+        });
+      }
     } else {
-      res.status(400).json({ success: false, message: 'Invalid payment signature' });
+      console.error('Invalid payment signature - potential fraud attempt');
+      res.status(400).json({ 
+        success: false, 
+        message: 'Invalid payment signature. Payment verification failed.' 
+      });
     }
   } catch (error) {
     console.error('Error verifying payment:', error);
-    res.status(500).json({ success: false, message: 'Failed to verify payment', error: error.message });
+    res.status(500).json({ 
+      success: false, 
+      message: 'Failed to verify payment', 
+      error: error.message 
+    });
   }
 });
 
@@ -1659,6 +1751,70 @@ app.get('/api/payment/:paymentId', async (req, res) => {
   } catch (error) {
     console.error('Error fetching payment:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch payment details', error: error.message });
+  }
+});
+
+// Razorpay Webhook Handler - For payment notifications in LIVE mode
+app.post('/api/payment/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    
+    if (!webhookSecret) {
+      console.error('CRITICAL: RAZORPAY_WEBHOOK_SECRET not configured');
+      return res.status(500).json({ error: 'Webhook not configured' });
+    }
+    
+    // Get signature from headers
+    const receivedSignature = req.headers['x-razorpay-signature'];
+    
+    if (!receivedSignature) {
+      console.error('Webhook: Missing signature');
+      return res.status(400).json({ error: 'Missing signature' });
+    }
+    
+    // Verify webhook signature
+    const body = JSON.stringify(req.body);
+    const expectedSignature = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(body)
+      .digest('hex');
+    
+    if (receivedSignature !== expectedSignature) {
+      console.error('Webhook: Invalid signature - potential fraud');
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
+    
+    // Process webhook event
+    const event = req.body.event;
+    const payload = req.body.payload;
+    
+    console.log('Webhook received:', event);
+    
+    switch (event) {
+      case 'payment.captured':
+        console.log('Payment captured:', payload.payment.entity.id);
+        // Update order status in database if needed
+        break;
+        
+      case 'payment.failed':
+        console.log('Payment failed:', payload.payment.entity.id);
+        // Handle failed payment - send notification, update status
+        break;
+        
+      case 'order.paid':
+        console.log('Order paid:', payload.order.entity.id);
+        // Order fully paid
+        break;
+        
+      default:
+        console.log('Unhandled webhook event:', event);
+    }
+    
+    // Always respond with 200 to acknowledge receipt
+    res.json({ status: 'ok' });
+  } catch (error) {
+    console.error('Webhook processing error:', error);
+    res.status(500).json({ error: 'Webhook processing failed' });
   }
 });
 
@@ -1676,7 +1832,10 @@ app.post('/api/orders', async (req, res) => {
       status, 
       order_date,
       payment_id,
-      payment_method 
+      payment_method,
+      is_subscription,
+      subscription_start_date,
+      subscription_end_date
     } = req.body;
     
     console.log('Order creation request received:', {
@@ -1688,7 +1847,8 @@ app.post('/api/orders', async (req, res) => {
       total_amount,
       status,
       payment_id,
-      payment_method
+      payment_method,
+      is_subscription
     });
     
     if (!customer_id || !items || !total_amount) {
@@ -1697,6 +1857,26 @@ app.post('/api/orders', async (req, res) => {
 
     // Ensure items is properly formatted (handle both array and string)
     const itemsData = typeof items === 'string' ? items : JSON.stringify(items);
+
+    // Generate delivery dates if subscription (excluding Sundays)
+    let delivery_dates = [];
+    if (is_subscription && subscription_start_date && subscription_end_date) {
+      const startDate = new Date(subscription_start_date);
+      const endDate = new Date(subscription_end_date);
+      let currentDate = new Date(startDate);
+      
+      while (currentDate <= endDate) {
+        // Skip Sundays (0 = Sunday)
+        if (currentDate.getDay() !== 0) {
+          delivery_dates.push({
+            date: currentDate.toISOString().split('T')[0],
+            status: 'pending', // pending, delivered
+            delivered_at: null
+          });
+        }
+        currentDate.setDate(currentDate.getDate() + 1);
+      }
+    }
 
     // Insert order into database
     const { data, error } = await supabase
@@ -1713,7 +1893,11 @@ app.post('/api/orders', async (req, res) => {
         order_date: order_date || new Date().toISOString(),
         placed_at: new Date().toISOString(),
         payment_id: payment_id || null,
-        payment_method: payment_method || null
+        payment_method: payment_method || null,
+        is_subscription: is_subscription || false,
+        subscription_start_date: subscription_start_date || null,
+        subscription_end_date: subscription_end_date || null,
+        delivery_dates: JSON.stringify(delivery_dates)
       }])
       .select()
       .single();
@@ -1726,28 +1910,26 @@ app.post('/api/orders', async (req, res) => {
     
     console.log('Order created successfully in database:', { 
       orderId: data?.id, 
-      status: data?.status 
+      status: data?.status,
+      is_subscription: data?.is_subscription 
     });
 
-    // Send emails to customer, admin, and partner using new template system
-    try {
-      const orderData = {
-        orderId: data.id.slice(0, 8).toUpperCase(),
-        customer_name,
-        customer_email,
-        customer_phone,
-        customer_college,
-        total_amount,
-        items: Array.isArray(items) ? items : JSON.parse(items),
-        partner_phone: 'Contact Soon'
-      };
-      
-      await sendEmailsToAll('orderPlaced', orderData);
-      
-    } catch (emailError) {
+    // Send emails to customer, admin, and partner using new template system (non-blocking)
+    const orderData = {
+      orderId: data.id.slice(0, 8).toUpperCase(),
+      customer_name,
+      customer_email,
+      customer_phone,
+      customer_college,
+      total_amount,
+      items: Array.isArray(items) ? items : JSON.parse(items),
+      partner_phone: 'Contact Soon'
+    };
+    
+    // Send emails in background without waiting
+    sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
       console.error('Email sending failed:', emailError.message);
-      // Don't fail the order if email fails
-    }
+    });
 
     res.json({ success: true, order: data });
   } catch (error) {
@@ -1863,6 +2045,306 @@ app.post('/api/subscription-settings', (req, res) => {
   } catch (error) {
     console.error('Error updating subscription settings:', error);
     res.status(500).json({ success: false, message: 'Failed to update subscription settings' });
+  }
+});
+
+// Subscription configuration storage
+let subscriptionConfig = {
+  month: '',
+  totalDays: 0
+};
+
+// Get subscription configuration
+app.get('/api/subscription-config', (req, res) => {
+  try {
+    res.json({ success: true, data: subscriptionConfig });
+  } catch (error) {
+    console.error('Error fetching subscription config:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch subscription config' });
+  }
+});
+
+// Save subscription configuration
+app.post('/api/subscription-config', (req, res) => {
+  try {
+    const { month, totalDays } = req.body;
+    
+    subscriptionConfig = {
+      month: month || '',
+      totalDays: parseInt(totalDays) || 0
+    };
+    
+    console.log('Subscription config updated:', subscriptionConfig);
+    res.json({ success: true, data: subscriptionConfig });
+  } catch (error) {
+    console.error('Error saving subscription config:', error);
+    res.status(500).json({ success: false, message: 'Failed to save subscription config' });
+  }
+});
+
+// Mark day as delivered for all active subscriptions
+app.post('/api/subscriptions/mark-day-delivered', async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    
+    // Get all active subscription orders
+    const { data: orders, error: fetchError } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('is_subscription', true)
+      .eq('status', 'dispatched');
+
+    if (fetchError) {
+      throw fetchError;
+    }
+
+    let updatedCount = 0;
+
+    // Update each order's delivery dates
+    for (const order of orders) {
+      let deliveryDates = typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates || [];
+
+      // Find today's delivery and mark it as delivered
+      let updated = false;
+      deliveryDates = deliveryDates.map(d => {
+        if (d.date === today && d.status === 'pending') {
+          updated = true;
+          return { ...d, status: 'delivered' };
+        }
+        return d;
+      });
+
+      // Update the order if any changes were made
+      if (updated) {
+        const { error: updateError } = await supabase
+          .from('orders')
+          .update({
+            delivery_dates: JSON.stringify(deliveryDates)
+          })
+          .eq('id', order.id);
+
+        if (!updateError) {
+          updatedCount++;
+        }
+      }
+    }
+
+    console.log(`Marked ${updatedCount} subscriptions as delivered for ${today}`);
+    res.json({ 
+      success: true, 
+      message: `Successfully marked ${updatedCount} subscription(s) as delivered`,
+      updatedCount,
+      date: today
+    });
+  } catch (error) {
+    console.error('Error marking day delivered:', error);
+    res.status(500).json({ success: false, message: 'Failed to mark deliveries', error: error.message });
+  }
+});
+
+// Mark subscription delivery as delivered
+app.post('/api/orders/:orderId/mark-delivery', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { date } = req.body;
+    
+    if (!date) {
+      return res.status(400).json({ success: false, message: 'Date is required' });
+    }
+
+    // Fetch the order
+    const { data: order, error: fetchError } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', orderId)
+      .single();
+
+    if (fetchError || !order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    // Parse delivery dates
+    let deliveryDates = typeof order.delivery_dates === 'string' 
+      ? JSON.parse(order.delivery_dates) 
+      : order.delivery_dates || [];
+
+    // Find and update the specific date
+    const dateIndex = deliveryDates.findIndex(d => d.date === date);
+    if (dateIndex === -1) {
+      return res.status(404).json({ success: false, message: 'Delivery date not found' });
+    }
+
+    deliveryDates[dateIndex] = {
+      ...deliveryDates[dateIndex],
+      status: 'delivered',
+      delivered_at: new Date().toISOString()
+    };
+
+    // Update the order
+    const { data: updatedOrder, error: updateError } = await supabase
+      .from('orders')
+      .update({ 
+        delivery_dates: JSON.stringify(deliveryDates),
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', orderId)
+      .select()
+      .single();
+
+    if (updateError) {
+      console.error('Error updating delivery status:', updateError);
+      return res.status(500).json({ success: false, message: 'Failed to update delivery status' });
+    }
+
+    res.json({ success: true, data: updatedOrder });
+  } catch (error) {
+    console.error('Error marking delivery:', error);
+    res.status(500).json({ success: false, message: 'Failed to mark delivery', error: error.message });
+  }
+});
+
+// Get next day subscription deliveries for partner
+app.get('/api/orders/partner/next-day-deliveries', async (req, res) => {
+  try {
+    // Get tomorrow's date
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const tomorrowDate = tomorrow.toISOString().split('T')[0];
+
+    // Fetch all active subscription orders
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('is_subscription', true)
+      .gte('subscription_end_date', tomorrowDate)
+      .lte('subscription_start_date', tomorrowDate);
+
+    if (error) {
+      console.error('Error fetching next day deliveries:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
+    }
+
+    // Filter orders that have pending delivery for tomorrow
+    const nextDayDeliveries = orders.filter(order => {
+      const deliveryDates = typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates || [];
+      
+      return deliveryDates.some(d => d.date === tomorrowDate && d.status === 'pending');
+    }).map(order => ({
+      ...order,
+      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
+      delivery_dates: typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates
+    }));
+
+    res.json({ success: true, data: nextDayDeliveries, date: tomorrowDate });
+  } catch (error) {
+    console.error('Error fetching next day deliveries:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch deliveries', error: error.message });
+  }
+});
+
+// Get subscription order details with delivery tracking
+app.get('/api/orders/:orderId/subscription-details', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+
+    const { data: order, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', orderId)
+      .single();
+
+    if (error || !order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    // Parse JSON fields
+    const parsedOrder = {
+      ...order,
+      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
+      delivery_dates: typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates || []
+    };
+
+    // Calculate remaining days (excluding Sundays)
+    const today = new Date().toISOString().split('T')[0];
+    const remainingDeliveries = parsedOrder.delivery_dates.filter(
+      d => d.date >= today && d.status === 'pending'
+    );
+
+    res.json({ 
+      success: true, 
+      data: parsedOrder,
+      remainingDays: remainingDeliveries.length,
+      deliveredDays: parsedOrder.delivery_dates.filter(d => d.status === 'delivered').length
+    });
+  } catch (error) {
+    console.error('Error fetching subscription details:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch subscription details', error: error.message });
+  }
+});
+
+// Get all subscriptions for partner
+app.get('/api/orders/partner/subscriptions', async (req, res) => {
+  try {
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('is_subscription', true)
+      .order('order_date', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching subscriptions:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
+    }
+
+    const parsedOrders = orders.map(order => ({
+      ...order,
+      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
+      delivery_dates: typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates || []
+    }));
+
+    res.json({ success: true, data: parsedOrders });
+  } catch (error) {
+    console.error('Error fetching subscriptions:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
+  }
+});
+
+// Get all subscriptions for admin
+app.get('/api/orders/admin/subscriptions', async (req, res) => {
+  try {
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('is_subscription', true)
+      .order('order_date', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching subscriptions:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
+    }
+
+    const parsedOrders = orders.map(order => ({
+      ...order,
+      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
+      delivery_dates: typeof order.delivery_dates === 'string' 
+        ? JSON.parse(order.delivery_dates) 
+        : order.delivery_dates || []
+    }));
+
+    res.json({ success: true, data: parsedOrders });
+  } catch (error) {
+    console.error('Error fetching subscriptions:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
   }
 });
 

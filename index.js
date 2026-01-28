@@ -1652,10 +1652,12 @@ app.post('/api/payment/verify', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
     
-    console.log('Payment verification request:', { razorpay_order_id, razorpay_payment_id });
+    console.log('====== PAYMENT VERIFICATION ======');
+    console.log('Order ID:', razorpay_order_id);
+    console.log('Payment ID:', razorpay_payment_id);
     
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      console.error('Missing payment verification details');
+      console.error('❌ Missing payment verification details');
       return res.status(400).json({ 
         success: false, 
         message: 'Missing payment details. All fields are required.' 
@@ -1663,7 +1665,7 @@ app.post('/api/payment/verify', async (req, res) => {
     }
     
     if (!process.env.RAZORPAY_KEY_SECRET) {
-      console.error('CRITICAL: RAZORPAY_KEY_SECRET not configured');
+      console.error('❌ CRITICAL: RAZORPAY_KEY_SECRET not configured');
       return res.status(500).json({ 
         success: false, 
         message: 'Payment verification not configured' 
@@ -1684,55 +1686,101 @@ app.post('/api/payment/verify', async (req, res) => {
       match: generatedSignature === razorpay_signature
     });
     
-    if (generatedSignature === razorpay_signature) {
-      // Fetch payment details from Razorpay to verify status
-      try {
-        const payment = await razorpay.payments.fetch(razorpay_payment_id);
-        
-        console.log('Payment details fetched:', {
-          status: payment.status,
-          amount: payment.amount,
-          currency: payment.currency
-        });
-        
-        if (payment.status !== 'captured' && payment.status !== 'authorized') {
-          console.error('Payment not successful:', payment.status);
-          return res.status(400).json({ 
-            success: false, 
-            message: 'Payment not completed',
-            status: payment.status
-          });
-        }
-        
-        // Payment is verified and successful
-        res.json({
-          success: true,
-          message: 'Payment verified successfully',
-          payment_id: razorpay_payment_id,
-          order_id: razorpay_order_id,
-          amount: payment.amount / 100, // Convert from paise to rupees
-          currency: payment.currency,
-          status: payment.status
-        });
-      } catch (fetchError) {
-        console.error('Error fetching payment details:', fetchError);
-        // Still return success if signature is valid, but log the error
-        res.json({
-          success: true,
-          message: 'Payment verified successfully',
-          payment_id: razorpay_payment_id,
-          order_id: razorpay_order_id
-        });
-      }
-    } else {
-      console.error('Invalid payment signature - potential fraud attempt');
-      res.status(400).json({ 
+    if (generatedSignature !== razorpay_signature) {
+      console.error('❌ Invalid payment signature - potential fraud attempt');
+      return res.status(400).json({ 
         success: false, 
         message: 'Invalid payment signature. Payment verification failed.' 
       });
     }
+    
+    // Signature is valid - now fetch payment details from Razorpay
+    try {
+      const payment = await razorpay.payments.fetch(razorpay_payment_id);
+      
+      console.log('Payment details fetched:', {
+        status: payment.status,
+        amount: payment.amount,
+        currency: payment.currency,
+        method: payment.method
+      });
+      
+      // Check payment status
+      if (payment.status === 'captured' || payment.status === 'authorized') {
+        console.log('✅ Payment verified successfully');
+        console.log('=====================================');
+        
+        return res.json({
+          success: true,
+          message: 'Payment verified successfully',
+          payment: {
+            id: razorpay_payment_id,
+            order_id: razorpay_order_id,
+            amount: payment.amount / 100, // Convert from paise to rupees
+            currency: payment.currency,
+            status: payment.status,
+            method: payment.method
+          }
+        });
+      }
+      
+      // Handle failed payments
+      if (payment.status === 'failed') {
+        console.error('❌ Payment failed at gateway');
+        return res.status(400).json({
+          success: false,
+          message: 'Payment failed at gateway',
+          status: payment.status
+        });
+      }
+      
+      // Handle pending payments
+      if (payment.status === 'pending') {
+        console.warn('⏳ Payment is pending confirmation');
+        return res.status(202).json({
+          success: false,
+          message: 'Payment is pending confirmation. Please wait.',
+          status: payment.status
+        });
+      }
+      
+      // Unknown status
+      console.error('❌ Unexpected payment status:', payment.status);
+      return res.status(400).json({ 
+        success: false, 
+        message: `Unexpected payment status: ${payment.status}`,
+        status: payment.status
+      });
+      
+    } catch (fetchError) {
+      console.error('❌ Error fetching payment details:', fetchError);
+      
+      // Check for "order already paid" error
+      if (fetchError.message && fetchError.message.includes('already been paid')) {
+        console.error('❌ ORDER ALREADY PAID - Duplicate payment attempt');
+        return res.status(409).json({
+          success: false,
+          message: 'This order has already been paid. Please create a new order.',
+          error_code: 'ORDER_ALREADY_PAID'
+        });
+      }
+      
+      // If signature was valid but we can't fetch details, still consider it verified
+      // This handles network issues with Razorpay API
+      console.warn('⚠️ Signature valid but payment fetch failed - accepting as verified');
+      return res.json({
+        success: true,
+        message: 'Payment verified successfully (signature valid)',
+        payment: {
+          id: razorpay_payment_id,
+          order_id: razorpay_order_id
+        }
+      });
+    }
+    
   } catch (error) {
-    console.error('Error verifying payment:', error);
+    console.error('❌ Error verifying payment:', error);
+    console.error('=====================================');
     res.status(500).json({ 
       success: false, 
       message: 'Failed to verify payment', 
@@ -2345,6 +2393,361 @@ app.get('/api/orders/admin/subscriptions', async (req, res) => {
   } catch (error) {
     console.error('Error fetching subscriptions:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
+  }
+});
+
+// =======================
+// COUPON ENDPOINTS
+// =======================
+
+// Get all products by category (for coupon management)
+// Returns products from database (fruits, packs) + static bowls
+app.get('/api/products/by-category/:category', async (req, res) => {
+  try {
+    const { category } = req.params;
+    let products = [];
+    
+    if (category === 'fruit') {
+      const { data, error } = await supabase
+        .from('fruits')
+        .select('id, name, price')
+        .order('name');
+      
+      if (error) throw error;
+      products = (data || []).map(f => ({
+        id: String(f.id),
+        name: f.name,
+        price: f.price,
+        type: 'fruit'
+      }));
+    } else if (category === 'pack') {
+      const { data, error } = await supabase
+        .from('packs')
+        .select('id, pack_name, cost')
+        .order('pack_name');
+      
+      if (error) throw error;
+      products = (data || []).map(p => ({
+        id: String(p.id),
+        name: p.pack_name,
+        price: p.cost,
+        type: 'pack'
+      }));
+    } else if (category === 'bowl') {
+      // Bowls are static data (from productsData.js on frontend)
+      // Define them here for the API
+      products = [
+        { id: '101', name: 'Vit C Bowl - Solo', price: 89, type: 'bowl' },
+        { id: '102', name: 'Vit C Bowl - Duo', price: 158, type: 'bowl' },
+        { id: '103', name: 'Standard Bowl - Solo', price: 69, type: 'bowl' },
+        { id: '104', name: 'Standard Bowl - Duo', price: 138, type: 'bowl' }
+      ];
+    } else {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Invalid category. Must be: fruit, pack, or bowl' 
+      });
+    }
+    
+    res.json({ success: true, products });
+  } catch (error) {
+    console.error('Error fetching products by category:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch products' });
+  }
+});
+
+// Get all coupons (Admin)
+app.get('/api/admin/coupons', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('coupons')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    res.json({ success: true, coupons: data });
+  } catch (error) {
+    console.error('Error fetching coupons:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch coupons' });
+  }
+});
+
+// Create coupon (Admin) - SIMPLIFIED for Solo Packs only
+app.post('/api/admin/coupons', async (req, res) => {
+  try {
+    const { couponCode, discountType, discountValue } = req.body;
+    
+    // Validate required fields
+    if (!couponCode || !discountType || !discountValue) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Required fields: couponCode, discountType, discountValue' 
+      });
+    }
+    
+    // Validate discount type
+    if (!['percentage', 'flat'].includes(discountType)) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'discountType must be either "percentage" or "flat"' 
+      });
+    }
+    
+    // Validate discount value
+    const discountVal = parseFloat(discountValue);
+    if (isNaN(discountVal) || discountVal <= 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Discount value must be a positive number' 
+      });
+    }
+    
+    if (discountType === 'percentage' && discountVal > 100) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Percentage discount cannot exceed 100%' 
+      });
+    }
+    
+    // Check if coupon code already exists
+    const { data: existing } = await supabase
+      .from('coupons')
+      .select('coupon_code')
+      .eq('coupon_code', couponCode.toUpperCase())
+      .maybeSingle();
+    
+    if (existing) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Coupon code already exists' 
+      });
+    }
+    
+    // Insert coupon - use only existing columns
+    const { data, error } = await supabase
+      .from('coupons')
+      .insert([{
+        coupon_code: couponCode.toUpperCase(),
+        product_name: 'Vit C Pack - Solo, Standard Pack - Solo',
+        product_type: 'pack',
+        discount_type: discountType,
+        discount_value: discountVal,
+        is_active: true
+      }])
+      .select()
+      .single();
+    
+    if (error) {
+      console.error('Supabase insert error:', error);
+      throw error;
+    }
+    
+    res.json({ success: true, coupon: data, message: 'Coupon created successfully' });
+  } catch (error) {
+    console.error('Error creating coupon:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to create coupon' });
+  }
+});
+
+// Update coupon status (Admin)
+app.put('/api/admin/coupons/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isActive, discountType, discountValue } = req.body;
+    
+    const updateData = { updated_at: new Date().toISOString() };
+    
+    if (typeof isActive === 'boolean') {
+      updateData.is_active = isActive;
+    }
+    
+    if (discountType) {
+      updateData.discount_type = discountType;
+    }
+    
+    if (discountValue) {
+      updateData.discount_value = parseFloat(discountValue);
+    }
+    
+    const { data, error } = await supabase
+      .from('coupons')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) throw error;
+    
+    res.json({ success: true, coupon: data, message: 'Coupon updated successfully' });
+  } catch (error) {
+    console.error('Error updating coupon:', error);
+    res.status(500).json({ success: false, message: 'Failed to update coupon' });
+  }
+});
+
+// Delete coupon (Admin)
+app.delete('/api/admin/coupons/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const { error } = await supabase
+      .from('coupons')
+      .delete()
+      .eq('id', id);
+    
+    if (error) throw error;
+    
+    res.json({ success: true, message: 'Coupon deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting coupon:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete coupon' });
+  }
+});
+
+// Validate coupon (Customer - used during checkout)
+// Coupons apply ONLY to Solo packs (Vit C Pack - Solo, Standard Pack - Solo)
+app.post('/api/coupon/validate', async (req, res) => {
+  try {
+    const { couponCode, cartItems } = req.body;
+    
+    // Solo packs that are eligible for coupons
+    const SOLO_PACK_NAMES = ['Vit C Pack - Solo', 'Standard Pack - Solo'];
+    
+    // Validate input
+    if (!couponCode || typeof couponCode !== 'string') {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Coupon code is required' 
+      });
+    }
+    
+    if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Cart items are required' 
+      });
+    }
+    
+    console.log('Validating coupon:', couponCode.toUpperCase());
+    console.log('Cart items:', JSON.stringify(cartItems, null, 2));
+    
+    // Fetch the coupon
+    const { data: coupon, error } = await supabase
+      .from('coupons')
+      .select('*')
+      .eq('coupon_code', couponCode.toUpperCase())
+      .maybeSingle();
+    
+    if (error) {
+      console.error('Supabase error:', error);
+      throw error;
+    }
+    
+    // Check if coupon exists
+    if (!coupon) {
+      return res.status(404).json({ 
+        success: false, 
+        message: 'Invalid coupon code' 
+      });
+    }
+    
+    console.log('Found coupon:', JSON.stringify(coupon, null, 2));
+    
+    // Check if coupon is active
+    if (!coupon.is_active) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'This coupon is no longer active' 
+      });
+    }
+    
+    // Find all eligible items in cart - ONLY Solo packs
+    const eligibleItems = cartItems.filter(item => {
+      const itemName = item.name || '';
+      
+      // Check if item name matches any Solo pack
+      const isSoloPack = SOLO_PACK_NAMES.some(soloPack => 
+        itemName.toLowerCase() === soloPack.toLowerCase()
+      );
+      
+      console.log(`Item "${itemName}": isSoloPack=${isSoloPack}`);
+      
+      return isSoloPack;
+    });
+    
+    console.log('Eligible items:', eligibleItems.length);
+    
+    if (eligibleItems.length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Coupon valid only for: Vit C Pack - Solo, Standard Pack - Solo. Add a Solo pack to your cart to use this coupon.',
+        eligibleProducts: SOLO_PACK_NAMES
+      });
+    }
+    
+    // Calculate discount for eligible items only
+    const eligibleTotal = eligibleItems.reduce((sum, item) => {
+      const price = parseFloat(item.price) || 0;
+      const quantity = parseInt(item.quantity) || 1;
+      return sum + (price * quantity);
+    }, 0);
+    
+    let discountAmount = 0;
+    
+    if (coupon.discount_type === 'percentage') {
+      discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+    } else {
+      // Flat discount
+      discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+    }
+    
+    // Ensure discount doesn't exceed eligible total
+    discountAmount = Math.min(discountAmount, eligibleTotal);
+    
+    // Calculate totals
+    const originalTotal = cartItems.reduce((sum, item) => {
+      const price = parseFloat(item.price) || 0;
+      const quantity = parseInt(item.quantity) || 1;
+      return sum + (price * quantity);
+    }, 0);
+    const finalTotal = originalTotal - discountAmount;
+    
+    console.log('Coupon validation result:', {
+      eligibleItems: eligibleItems.map(i => i.name),
+      eligibleTotal,
+      discountAmount,
+      originalTotal,
+      finalTotal
+    });
+    
+    res.json({
+      success: true,
+      message: `Coupon applied! ₹${discountAmount} off on ${eligibleItems.map(i => i.name).join(', ')}`,
+      coupon: {
+        code: coupon.coupon_code,
+        category: 'pack',
+        applicableProducts: ['1', '3'],
+        applicableProductNames: SOLO_PACK_NAMES,
+        discountType: coupon.discount_type,
+        discountValue: coupon.discount_value
+      },
+      eligibleItems: eligibleItems.map(item => ({
+        id: item.id,
+        name: item.name,
+        price: item.price,
+        quantity: item.quantity
+      })),
+      pricing: {
+        eligibleTotal,
+        discountAmount,
+        originalTotal,
+        finalTotal
+      }
+    });
+  } catch (error) {
+    console.error('Error validating coupon:', error);
+    res.status(500).json({ success: false, message: 'Failed to validate coupon. Please try again.' });
   }
 });
 

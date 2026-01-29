@@ -148,10 +148,8 @@ const RAZORPAY_TEST_SECRET = 'iDA9jzDEgxF6fQUDObTqxvLW';
 const razorpayKeyId = isLocalhost ? RAZORPAY_TEST_KEY : process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = isLocalhost ? RAZORPAY_TEST_SECRET : process.env.RAZORPAY_KEY_SECRET;
 
-console.log('Initializing Razorpay with credentials...');
+console.log('Initializing Razorpay...');
 console.log('Environment:', isLocalhost ? 'LOCALHOST (TEST MODE)' : 'PRODUCTION (LIVE MODE)');
-console.log('Key ID:', razorpayKeyId);
-console.log('Key Secret (masked):', razorpayKeySecret ? '****' + razorpayKeySecret.slice(-4) : 'NOT SET');
 
 if (!razorpayKeyId || !razorpayKeySecret) {
   console.error('CRITICAL: Razorpay credentials not configured!');
@@ -167,10 +165,7 @@ const razorpay = new Razorpay({
 });
 
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
-console.log(`Razorpay initialized successfully in ${razorpayMode} mode`);
-if (isLocalhost) {
-  console.log('⚠️  LOCALHOST DETECTED - Using TEST keys for safe testing');
-}
+console.log(`Razorpay initialized in ${razorpayMode} mode`);
 
 // Email Templates
 const emailTemplates = {
@@ -2165,11 +2160,6 @@ app.post('/api/payment/create-order', async (req, res) => {
   try {
     const { amount, currency = 'INR', receipt } = req.body;
     
-    console.log('====== RAZORPAY ORDER CREATION ======');
-    console.log('Received payment request:', { amount, currency, receipt });
-    console.log('Razorpay Mode:', razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST');
-    console.log('Key ID:', razorpayKeyId);
-    
     if (!amount || amount <= 0) {
       console.error('ERROR: Invalid amount:', amount);
       return res.status(400).json({ success: false, message: 'Invalid amount' });
@@ -2182,13 +2172,7 @@ app.post('/api/payment/create-order', async (req, res) => {
       payment_capture: 1 // auto capture
     };
     
-    console.log('Creating Razorpay order with options:', options);
-    
     const order = await razorpay.orders.create(options);
-    
-    console.log('SUCCESS: Razorpay order created:', order.id);
-    console.log('Order Amount:', order.amount, 'Currency:', order.currency);
-    console.log('======================================');
     
     res.json({
       success: true,
@@ -2200,11 +2184,7 @@ app.post('/api/payment/create-order', async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('====== RAZORPAY ORDER CREATION FAILED ======');
-    console.error('Error creating Razorpay order:', error);
-    console.error('Error details:', error.error || error.message);
-    console.error('Status Code:', error.statusCode);
-    console.error('===========================================');
+    console.error('Error creating Razorpay order:', error.message);
     res.status(500).json({ 
       success: false, 
       message: 'Failed to create order', 
@@ -2219,12 +2199,7 @@ app.post('/api/payment/verify', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
     
-    console.log('====== PAYMENT VERIFICATION ======');
-    console.log('Order ID:', razorpay_order_id);
-    console.log('Payment ID:', razorpay_payment_id);
-    
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      console.error('❌ Missing payment verification details');
       return res.status(400).json({ 
         success: false, 
         message: 'Missing payment details. All fields are required.' 
@@ -2232,7 +2207,7 @@ app.post('/api/payment/verify', async (req, res) => {
     }
     
     if (!razorpayKeySecret) {
-      console.error('❌ CRITICAL: RAZORPAY_KEY_SECRET not configured');
+      console.error('CRITICAL: RAZORPAY_KEY_SECRET not configured');
       return res.status(500).json({ 
         success: false, 
         message: 'Payment verification not configured' 
@@ -2247,14 +2222,8 @@ app.post('/api/payment/verify', async (req, res) => {
       .update(body)
       .digest('hex');
     
-    console.log('Signature verification:', {
-      generated: generatedSignature.substring(0, 10) + '...',
-      received: razorpay_signature.substring(0, 10) + '...',
-      match: generatedSignature === razorpay_signature
-    });
-    
     if (generatedSignature !== razorpay_signature) {
-      console.error('❌ Invalid payment signature - potential fraud attempt');
+      console.error('Invalid payment signature detected');
       return res.status(400).json({ 
         success: false, 
         message: 'Invalid payment signature. Payment verification failed.' 
@@ -2265,18 +2234,8 @@ app.post('/api/payment/verify', async (req, res) => {
     try {
       const payment = await razorpay.payments.fetch(razorpay_payment_id);
       
-      console.log('Payment details fetched:', {
-        status: payment.status,
-        amount: payment.amount,
-        currency: payment.currency,
-        method: payment.method
-      });
-      
       // Check payment status
       if (payment.status === 'captured' || payment.status === 'authorized') {
-        console.log('✅ Payment verified successfully');
-        console.log('=====================================');
-        
         return res.json({
           success: true,
           message: 'Payment verified successfully',

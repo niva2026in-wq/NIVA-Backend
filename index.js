@@ -159,6 +159,145 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_KEY
 );
 
+// ========================================
+// SECURITY: AUTHENTICATION MIDDLEWARE
+// ========================================
+
+/**
+ * CRITICAL: Authentication Middleware
+ * Verifies Supabase JWT tokens from Authorization header
+ * DENY-BY-DEFAULT: All requests without valid tokens are rejected
+ */
+const authenticateToken = async (req, res, next) => {
+  try {
+    // Extract token from Authorization header
+    const authHeader = req.headers.authorization;
+    
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ 
+        success: false, 
+        error: 'Unauthorized', 
+        message: 'No authentication token provided' 
+      });
+    }
+
+    const token = authHeader.substring(7); // Remove 'Bearer ' prefix
+
+    // Verify token with Supabase
+    const { data: { user }, error } = await supabase.auth.getUser(token);
+
+    if (error || !user) {
+      return res.status(401).json({ 
+        success: false, 
+        error: 'Unauthorized', 
+        message: 'Invalid or expired token' 
+      });
+    }
+
+    // Attach verified user to request object
+    req.user = user;
+    next();
+  } catch (error) {
+    console.error('Authentication error:', error);
+    return res.status(401).json({ 
+      success: false, 
+      error: 'Unauthorized', 
+      message: 'Authentication failed' 
+    });
+  }
+};
+
+/**
+ * CRITICAL: Role-Based Authorization Middleware
+ * Verifies user role from Supabase user metadata
+ * MUST be used after authenticateToken
+ */
+const requireRole = (...allowedRoles) => {
+  return async (req, res, next) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ 
+          success: false, 
+          error: 'Unauthorized', 
+          message: 'Authentication required' 
+        });
+      }
+
+      // Get user role from Supabase metadata
+      const userRole = req.user.user_metadata?.role || req.user.app_metadata?.role;
+
+      if (!userRole) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: 'User role not configured' 
+        });
+      }
+
+      // Check if user has required role
+      if (!allowedRoles.includes(userRole)) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: `Access denied. Required role: ${allowedRoles.join(' or ')}` 
+        });
+      }
+
+      // Attach role to request for downstream use
+      req.userRole = userRole;
+      next();
+    } catch (error) {
+      console.error('Authorization error:', error);
+      return res.status(403).json({ 
+        success: false, 
+        error: 'Forbidden', 
+        message: 'Authorization failed' 
+      });
+    }
+  };
+};
+
+/**
+ * CRITICAL: Customer Order Access Control
+ * Ensures customers can ONLY access their own orders
+ */
+const requireOwnOrder = async (req, res, next) => {
+  try {
+    const customerId = req.params.customerId || req.body.customerId;
+    
+    // Admin and Partner can access all orders
+    if (req.userRole === 'admin' || req.userRole === 'partner') {
+      return next();
+    }
+
+    // Customer can only access their own orders
+    if (req.userRole === 'customer') {
+      // Verify customer ID matches authenticated user
+      if (customerId !== req.user.id) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: 'You can only access your own orders' 
+        });
+      }
+      return next();
+    }
+
+    return res.status(403).json({ 
+      success: false, 
+      error: 'Forbidden', 
+      message: 'Invalid user role' 
+    });
+  } catch (error) {
+    console.error('Order access control error:', error);
+    return res.status(403).json({ 
+      success: false, 
+      error: 'Forbidden', 
+      message: 'Access control failed' 
+    });
+  }
+};
+
 // Email Transporter
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -1494,7 +1633,8 @@ app.post('/api/partner/login', async (req, res) => {
 });
 
 // Get all partners (Admin)
-app.get('/api/admin/partners', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can view partners
+app.get('/api/admin/partners', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('partners')
@@ -1511,7 +1651,8 @@ app.get('/api/admin/partners', async (req, res) => {
 });
 
 // Create partner (Admin)
-app.post('/api/admin/partners', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can create partners
+app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { name, phone, password } = req.body;
     
@@ -1546,7 +1687,8 @@ app.post('/api/admin/partners', async (req, res) => {
 });
 
 // Update partner (Admin)
-app.put('/api/admin/partners/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can update partners
+app.put('/api/admin/partners/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     const { name, phone, password } = req.body;
@@ -1573,7 +1715,8 @@ app.put('/api/admin/partners/:id', async (req, res) => {
 });
 
 // Delete partner (Admin)
-app.delete('/api/admin/partners/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can delete partners
+app.delete('/api/admin/partners/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1592,7 +1735,8 @@ app.delete('/api/admin/partners/:id', async (req, res) => {
 });
 
 // Get all orders (Admin)
-app.get('/api/admin/orders', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Admins can view all orders
+app.get('/api/admin/orders', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('orders')
@@ -1613,7 +1757,8 @@ app.get('/api/admin/orders', async (req, res) => {
 });
 
 // Get dashboard stats (Admin)
-app.get('/api/admin/stats', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can view stats
+app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data: orders } = await supabase.from('orders').select('*');
     const { data: customers } = await supabase.from('customers').select('*');
@@ -1641,7 +1786,8 @@ app.get('/api/admin/stats', async (req, res) => {
 // =======================
 
 // Get all packs
-app.get('/api/admin/packs', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can manage packs
+app.get('/api/admin/packs', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('packs')
@@ -1658,7 +1804,8 @@ app.get('/api/admin/packs', async (req, res) => {
 });
 
 // Create pack
-app.post('/api/admin/packs', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can create packs
+app.post('/api/admin/packs', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { packName, packDescription, usesOfPack, numberOfDays, category, cost, items } = req.body;
     
@@ -1690,7 +1837,8 @@ app.post('/api/admin/packs', async (req, res) => {
 });
 
 // Delete pack
-app.delete('/api/admin/packs/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can delete packs
+app.delete('/api/admin/packs/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1713,7 +1861,8 @@ app.delete('/api/admin/packs/:id', async (req, res) => {
 // =======================
 
 // Get all fruits
-app.get('/api/admin/fruits', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can manage fruits
+app.get('/api/admin/fruits', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('fruits')
@@ -1730,7 +1879,8 @@ app.get('/api/admin/fruits', async (req, res) => {
 });
 
 // Create fruit (with image upload)
-app.post('/api/admin/fruits', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can create fruits
+app.post('/api/admin/fruits', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { name, description, category, price, image } = req.body;
     
@@ -1760,7 +1910,8 @@ app.post('/api/admin/fruits', async (req, res) => {
 });
 
 // Delete fruit
-app.delete('/api/admin/fruits/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can delete fruits
+app.delete('/api/admin/fruits/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1908,7 +2059,8 @@ app.post('/api/customer/order', async (req, res) => {
 });
 
 // Get partner deliveries
-app.get('/api/partner/deliveries', async (req, res) => {
+// SECURITY: Protected - Only authenticated Partners/Admins can view deliveries
+app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     
@@ -1934,7 +2086,8 @@ app.get('/api/partner/deliveries', async (req, res) => {
 });
 
 // Get partner orders (NEW)
-app.get('/api/partner/orders', async (req, res) => {
+// SECURITY: Protected - Only authenticated Partners/Admins can view orders
+app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('orders')
@@ -1951,7 +2104,8 @@ app.get('/api/partner/orders', async (req, res) => {
 });
 
 // Partner takes an order
-app.put('/api/partner/order/:id/take', async (req, res) => {
+// SECURITY: Protected - Only authenticated Partners/Admins can take orders
+app.put('/api/partner/order/:id/take', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { id } = req.params;
     const { partnerId, partnerName, partnerPhone } = req.body;
@@ -2007,7 +2161,8 @@ app.put('/api/partner/order/:id/take', async (req, res) => {
 });
 
 // Partner marks order as out for delivery
-app.put('/api/partner/order/:id/out-for-delivery', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark orders out for delivery
+app.put('/api/partner/order/:id/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -2058,7 +2213,8 @@ app.put('/api/partner/order/:id/out-for-delivery', async (req, res) => {
 });
 
 // Partner marks order as delivered
-app.put('/api/partner/order/:id/delivered', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark orders as delivered
+app.put('/api/partner/order/:id/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -2108,7 +2264,8 @@ app.put('/api/partner/order/:id/delivered', async (req, res) => {
 });
 
 // Update delivery status
-app.put('/api/partner/delivery/:id/status', async (req, res) => {
+// SECURITY: Protected - Only authenticated Partners/Admins can update delivery status
+app.put('/api/partner/delivery/:id/status', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -2608,7 +2765,8 @@ app.post('/api/orders', async (req, res) => {
 });
 
 // Get All Orders (for admin/partner)
-app.get('/api/orders', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Admins/Partners can view all orders
+app.get('/api/orders', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('orders')
@@ -2628,7 +2786,8 @@ app.get('/api/orders', async (req, res) => {
 });
 
 // Get Orders by Customer ID
-app.get('/api/orders/customer/:customerId', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Users can only view their own orders
+app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, async (req, res) => {
   try {
     const { customerId } = req.params;
 
@@ -2666,7 +2825,8 @@ app.get('/api/orders/customer/:customerId', async (req, res) => {
 });
 
 // Delete Order by ID
-app.delete('/api/orders/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can delete orders
+app.delete('/api/orders/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -2709,7 +2869,8 @@ app.get('/api/subscription-settings', (req, res) => {
 });
 
 // Update subscription settings (Admin only)
-app.post('/api/subscription-settings', (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can update settings
+app.post('/api/subscription-settings', authenticateToken, requireRole('admin'), (req, res) => {
   try {
     const { isOpen } = req.body;
     
@@ -2749,7 +2910,8 @@ app.get('/api/subscription-config', (req, res) => {
 });
 
 // Save subscription configuration
-app.post('/api/subscription-config', (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can update config
+app.post('/api/subscription-config', authenticateToken, requireRole('admin'), (req, res) => {
   try {
     const { month, totalDays } = req.body;
     
@@ -2767,7 +2929,8 @@ app.post('/api/subscription-config', (req, res) => {
 });
 
 // Mark day as delivered for all active subscriptions
-app.post('/api/subscriptions/mark-day-delivered', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can mark all deliveries
+app.post('/api/subscriptions/mark-day-delivered', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     
@@ -2829,7 +2992,8 @@ app.post('/api/subscriptions/mark-day-delivered', async (req, res) => {
 });
 
 // Mark subscription delivery as delivered
-app.post('/api/orders/:orderId/mark-delivery', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can mark deliveries
+app.post('/api/orders/:orderId/mark-delivery', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const { orderId } = req.params;
     const { date } = req.body;
@@ -2890,7 +3054,8 @@ app.post('/api/orders/:orderId/mark-delivery', async (req, res) => {
 });
 
 // Get next day subscription deliveries for partner
-app.get('/api/orders/partner/next-day-deliveries', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can view next-day deliveries
+app.get('/api/orders/partner/next-day-deliveries', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     // Get tomorrow's date
     const tomorrow = new Date();
@@ -2933,7 +3098,8 @@ app.get('/api/orders/partner/next-day-deliveries', async (req, res) => {
 });
 
 // Get subscription order details with delivery tracking
-app.get('/api/orders/:orderId/subscription-details', async (req, res) => {
+// Get subscription order details - SECURITY: Customer can view their own order details
+app.get('/api/orders/:orderId/subscription-details', authenticateToken, async (req, res) => {
   try {
     const { orderId } = req.params;
 
@@ -2980,7 +3146,8 @@ app.get('/api/orders/:orderId/subscription-details', async (req, res) => {
 });
 
 // Get all subscriptions for partner
-app.get('/api/orders/partner/subscriptions', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can view subscriptions
+app.get('/api/orders/partner/subscriptions', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const { data: orders, error } = await supabase
       .from('orders')
@@ -3009,7 +3176,8 @@ app.get('/api/orders/partner/subscriptions', async (req, res) => {
 });
 
 // Get all subscriptions for admin
-app.get('/api/orders/admin/subscriptions', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin can view all subscriptions
+app.get('/api/orders/admin/subscriptions', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data: orders, error } = await supabase
       .from('orders')
@@ -3098,7 +3266,8 @@ app.get('/api/products/by-category/:category', async (req, res) => {
 });
 
 // Get all coupons (Admin)
-app.get('/api/admin/coupons', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can view coupons
+app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('coupons')
@@ -3115,7 +3284,8 @@ app.get('/api/admin/coupons', async (req, res) => {
 });
 
 // Create coupon (Admin) - SIMPLIFIED for Solo Packs only
-app.post('/api/admin/coupons', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can create coupons
+app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { couponCode, discountType, discountValue } = req.body;
     
@@ -3192,7 +3362,8 @@ app.post('/api/admin/coupons', async (req, res) => {
 });
 
 // Update coupon status (Admin)
-app.put('/api/admin/coupons/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can update coupons
+app.put('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     const { isActive, discountType, discountValue } = req.body;
@@ -3228,7 +3399,8 @@ app.put('/api/admin/coupons/:id', async (req, res) => {
 });
 
 // Delete coupon (Admin)
-app.delete('/api/admin/coupons/:id', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can delete coupons
+app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -3428,7 +3600,8 @@ function generateSubscriptionDeliveryDates(startDate, endDate) {
 }
 
 // Get today's subscription deliveries for partner (TODAY only, not Sundays)
-app.get('/api/subscription/partner/today-deliveries', async (req, res) => {
+// SECURITY: Protected - Only authenticated Partners/Admins can view deliveries
+app.get('/api/subscription/partner/today-deliveries', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const today = new Date();
     const todayDate = today.toISOString().split('T')[0];
@@ -3493,7 +3666,8 @@ app.get('/api/subscription/partner/today-deliveries', async (req, res) => {
 });
 
 // Partner/Admin marks subscription delivery as "Out for Delivery"
-app.post('/api/subscription/:orderId/out-for-delivery', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark out for delivery
+app.post('/api/subscription/:orderId/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { orderId } = req.params;
     const { date, role, userId, userName } = req.body;
@@ -3622,7 +3796,8 @@ app.post('/api/subscription/:orderId/out-for-delivery', async (req, res) => {
 });
 
 // Partner/Admin marks subscription delivery as "Delivered"
-app.post('/api/subscription/:orderId/delivered', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark as delivered
+app.post('/api/subscription/:orderId/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { orderId } = req.params;
     const { date, role, userId, userName } = req.body;
@@ -3754,7 +3929,8 @@ app.post('/api/subscription/:orderId/delivered', async (req, res) => {
 });
 
 // Admin: Get all subscription orders with delivery details
-app.get('/api/subscription/admin/all', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can view all subscriptions
+app.get('/api/subscription/admin/all', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { data: orders, error } = await supabase
       .from('orders')
@@ -3798,7 +3974,8 @@ app.get('/api/subscription/admin/all', async (req, res) => {
 });
 
 // Admin: Update subscription pack settings (month, year, dates)
-app.post('/api/subscription/admin/pack-settings', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admins can update pack settings
+app.post('/api/subscription/admin/pack-settings', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { packId, subscriptionMonth, subscriptionYear, startDate, endDate } = req.body;
     
@@ -3854,7 +4031,8 @@ app.post('/api/subscription/admin/pack-settings', async (req, res) => {
 });
 
 // Admin: Get subscription pack settings
-app.get('/api/subscription/admin/pack-settings/:packId', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin can view pack settings  
+app.get('/api/subscription/admin/pack-settings/:packId', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { packId } = req.params;
     
@@ -4004,7 +4182,8 @@ app.get('/api/subscription/calendar/february-2026', (req, res) => {
 
 // BATCH: Mark ALL subscription orders as "Out for Delivery" for today
 // This should be used by Admin/Partner to mark the entire batch at once
-app.post('/api/subscription/batch/out-for-delivery', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark batch out for delivery
+app.post('/api/subscription/batch/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { date, role, userName } = req.body;
     const deliveryDate = date || new Date().toISOString().split('T')[0];
@@ -4165,7 +4344,8 @@ app.post('/api/subscription/batch/out-for-delivery', async (req, res) => {
 });
 
 // BATCH: Mark ALL subscription orders as "Delivered" for a date
-app.post('/api/subscription/batch/delivered', async (req, res) => {
+// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark batch as delivered
+app.post('/api/subscription/batch/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const { date, role, userName } = req.body;
     const deliveryDate = date || new Date().toISOString().split('T')[0];
@@ -4380,7 +4560,8 @@ app.post('/api/subscription/batch/delivered', async (req, res) => {
 });
 
 // Get today's delivery status for admin/partner dashboard
-app.get('/api/subscription/batch/today-status', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can view today's status
+app.get('/api/subscription/batch/today-status', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     const isSunday = new Date().getDay() === 0;
@@ -4448,7 +4629,8 @@ app.get('/api/subscription/batch/today-status', async (req, res) => {
 // ============================================
 
 // Get February 2026 calendar with all subscription customers for Admin/Partner
-app.get('/api/subscription/february-2026/calendar', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can view calendar
+app.get('/api/subscription/february-2026/calendar', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     // Fetch ALL active subscription orders
     const { data: subscriptionOrders, error: fetchError } = await supabase
@@ -4540,7 +4722,8 @@ app.get('/api/subscription/february-2026/calendar', async (req, res) => {
 });
 
 // Send next day delivery notifications after today's deliveries are complete
-app.post('/api/subscription/notify-next-day', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can trigger notifications
+app.post('/api/subscription/notify-next-day', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const { todayDate, role, userName } = req.body;
     const today = todayDate || new Date().toISOString().split('T')[0];
@@ -4697,7 +4880,8 @@ app.post('/api/subscription/notify-next-day', async (req, res) => {
 });
 
 // Get next day deliveries for Admin/Partner dashboard
-app.get('/api/subscription/next-day-deliveries', async (req, res) => {
+// SECURITY: Protected - Only authenticated Admin/Partner can view next day deliveries
+app.get('/api/subscription/next-day-deliveries', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
   try {
     const today = new Date();
     let nextDate = new Date(today);

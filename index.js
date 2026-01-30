@@ -46,7 +46,9 @@ const allowedOrigins = [
   'http://localhost:3002',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
-  'https://niva-frontend.vercel.app'
+  'https://niva-frontend.vercel.app',
+  'https://niva2026.in',
+  'https://www.niva2026.in'
 ];
 
 const corsOptions = {

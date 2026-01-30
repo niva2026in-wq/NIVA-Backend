@@ -1757,6 +1757,7 @@ app.get('/api/admin/orders', authenticateToken, requireRole('admin'), async (req
 });
 
 // Get dashboard stats (Admin)
+//chnaged the security
 // SECURITY: Protected - Only authenticated Admins can view stats
 app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req, res) => {
   try {

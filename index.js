@@ -124,6 +124,35 @@ const validateUUID = (uuid) => {
 // Handle favicon.ico requests
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
+// Health check endpoint to verify database connection
+app.get('/api/health', async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('customers').select('count').limit(1);
+    if (error) {
+      return res.status(500).json({ 
+        status: 'unhealthy', 
+        database: 'disconnected',
+        error: error.message,
+        supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
+        supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
+      });
+    }
+    res.json({ 
+      status: 'healthy', 
+      database: 'connected',
+      supabaseUrl: 'configured',
+      supabaseKey: 'configured'
+    });
+  } catch (err) {
+    res.status(500).json({ 
+      status: 'error', 
+      message: err.message,
+      supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
+      supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
+    });
+  }
+});
+
 // Supabase Client
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -1197,16 +1226,29 @@ app.post('/api/customers/upsert', async (req, res) => {
   try {
     const { id, name, email, phone, college } = req.body;
     
+    console.log('Customer upsert request:', { id, email, name, phone: phone ? 'provided' : 'empty' });
+    
     if (!id || !email) {
       return res.status(400).json({ success: false, message: 'Missing required fields: id and email' });
     }
     
+    // Check if supabase is initialized
+    if (!supabase) {
+      console.error('Supabase client not initialized');
+      return res.status(500).json({ success: false, message: 'Database connection not available' });
+    }
+    
     // First check if a record exists with this ID or email
-    const { data: existing } = await supabase
+    const { data: existing, error: fetchError } = await supabase
       .from('customers')
       .select('*')
       .or(`id.eq.${id},email.eq.${email}`)
       .maybeSingle();
+    
+    if (fetchError) {
+      console.error('Error fetching existing customer:', fetchError);
+      return res.status(500).json({ success: false, message: 'Database query failed: ' + fetchError.message });
+    }
     
     let data, error;
     

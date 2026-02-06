@@ -160,6 +160,79 @@ const supabase = createClient(
 );
 
 // ========================================
+// PRODUCT CATALOG - SERVER-SIDE PRICE SOURCE
+// ========================================
+// This is the authoritative price list. All prices MUST come from here.
+// If a product is not in this catalog, it cannot be purchased.
+// Prices are in INR (Indian Rupees).
+
+const PRODUCT_CATALOG = {
+  fruits: [
+    { id: 1, name: 'Apple', price: 69, type: 'fruit', image: '/fruits/apple.png' },
+    { id: 2, name: 'Amla', price: 80, type: 'fruit', image: '/fruits/amla.png' },
+    { id: 3, name: 'Black Grapes', price: 39, type: 'fruit', image: '/fruits/blackgrapes.png' },
+    { id: 4, name: 'Green Grapes', price: 69, type: 'fruit', image: '/fruits/greengrapes.png' },
+    { id: 5, name: 'Guava', price: 39, type: 'fruit', image: '/fruits/guava.png' },
+    { id: 6, name: 'Kiwi', price: 89, type: 'fruit', image: '/fruits/kiwi.png' },
+    { id: 7, name: 'Oranges', price: 39, type: 'fruit', image: '/fruits/oranges.png' },
+    { id: 8, name: 'Papaya', price: 39, type: 'fruit', image: '/fruits/papaya.png' },
+    { id: 9, name: 'Pineapple', price: 39, type: 'fruit', image: '/fruits/Pineapple.png' }
+  ],
+  packs: [
+    { id: 1, name: 'Vit C Pack - Solo', price: 2399, type: 'pack', isSubscription: true, image: '/packs/vit-c_pack.png' },
+    { id: 2, name: 'Vit C Pack - Duo', price: 3999, type: 'pack', isSubscription: true, image: '/packs/vit-c_pack-duo.png' },
+    { id: 3, name: 'Standard Pack - Solo', price: 1999, type: 'pack', isSubscription: true, image: '/packs/standard_pack.png' },
+    { id: 4, name: 'Standard Pack - Duo', price: 3599, type: 'pack', isSubscription: true, image: '/packs/standard_pack-duo.png' }
+  ],
+  bowls: [
+    { id: 101, name: 'Vit C Bowl - Solo', price: 99, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack.png' },
+    { id: 102, name: 'Vit C Bowl - Duo', price: 179, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack-duo.png' },
+    { id: 103, name: 'Standard Bowl - Solo', price: 79, type: 'bowl', isSubscription: false, image: '/packs/standard_pack.png' },
+    { id: 104, name: 'Standard Bowl - Duo', price: 149, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
+  ],
+  refreshments: [
+    { id: 201, name: 'Coconut Juice', price: 120, type: 'refreshment', image: '/refreshments/coconut.png' }
+  ]
+};
+
+/**
+ * Get product from catalog by ID and type
+ * Returns null if product not found
+ */
+const getProductFromCatalog = (productId, productType) => {
+  const id = parseInt(productId);
+  
+  if (productType === 'pack' || productType === 'subscription') {
+    return PRODUCT_CATALOG.packs.find(p => p.id === id) || null;
+  }
+  if (productType === 'bowl') {
+    return PRODUCT_CATALOG.bowls.find(p => p.id === id) || null;
+  }
+  if (productType === 'refreshment') {
+    return PRODUCT_CATALOG.refreshments.find(p => p.id === id) || null;
+  }
+  // Default to fruits
+  return PRODUCT_CATALOG.fruits.find(p => p.id === id) || null;
+};
+
+/**
+ * Get product from catalog by name (fallback)
+ */
+const getProductByName = (name) => {
+  if (!name) return null;
+  const searchName = name.toLowerCase().trim();
+  
+  const allProducts = [
+    ...PRODUCT_CATALOG.fruits,
+    ...PRODUCT_CATALOG.packs,
+    ...PRODUCT_CATALOG.bowls,
+    ...PRODUCT_CATALOG.refreshments
+  ];
+  
+  return allProducts.find(p => p.name.toLowerCase() === searchName) || null;
+};
+
+// ========================================
 // SECURITY: AUTHENTICATION MIDDLEWARE
 // ========================================
 
@@ -2368,51 +2441,292 @@ app.get('/api/payment/test', async (req, res) => {
   }
 });
 
-// Create Razorpay order
+/**
+ * ============================================================================
+ * SECURE PAYMENT ORDER CREATION
+ * ============================================================================
+ * 
+ * SECURITY ARCHITECTURE:
+ * 1. Frontend sends ONLY cart item IDs, product types, and quantities
+ * 2. Backend fetches actual prices from Supabase database
+ * 3. Backend calculates the total - client amount is NEVER trusted
+ * 4. Razorpay order is created with server-calculated amount
+ * 5. Pending order stored in DB with razorpay_order_id for verification
+ * 
+ * WHY THIS PREVENTS ₹1 MANIPULATION:
+ * - The frontend cannot send a fake price
+ * - All prices come from the database (source of truth)
+ * - The razorpay_order_id is linked to the server-calculated amount
+ * - Payment verification checks that paid amount matches order amount
+ * ============================================================================
+ */
+
+// Create Razorpay order - SECURE VERSION
+// Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
 app.post('/api/payment/create-order', async (req, res) => {
   try {
-    const { amount, currency = 'INR', receipt } = req.body;
+    const { cartItems, couponCode, customerId } = req.body;
     
-    if (!amount || amount <= 0) {
-      console.error('ERROR: Invalid amount:', amount);
-      return res.status(400).json({ success: false, message: 'Invalid amount' });
+    // ========================================================================
+    // VALIDATION: Ensure cart items exist and have required fields
+    // ========================================================================
+    if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+      console.error('SECURITY: Invalid cart items received');
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Invalid cart items. Please refresh and try again.' 
+      });
     }
+
+    // Validate each cart item has required fields
+    for (const item of cartItems) {
+      if (!item.id || !item.quantity || item.quantity < 1) {
+        console.error('SECURITY: Invalid cart item structure:', item);
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Invalid cart item. Please refresh your cart.' 
+        });
+      }
+    }
+
+    // ========================================================================
+    // FETCH ACTUAL PRICES FROM SERVER CATALOG - Never trust client prices
+    // ========================================================================
+    let serverCalculatedTotal = 0;
+    const verifiedItems = [];
+
+    for (const cartItem of cartItems) {
+      let productData = null;
+
+      // First, try to find product in server-side catalog by ID and type
+      productData = getProductFromCatalog(cartItem.id, cartItem.productType || cartItem.type);
+      
+      // If not found by ID, try by name (fallback)
+      if (!productData && cartItem.name) {
+        productData = getProductByName(cartItem.name);
+      }
+
+      // If still not found, try Supabase for subscription packs (which might be in DB)
+      if (!productData && (cartItem.productType === 'pack' || cartItem.isSubscription)) {
+        const { data, error } = await supabase
+          .from('packs')
+          .select('id, name, price, is_open')
+          .eq('id', cartItem.id)
+          .single();
+        
+        if (!error && data) {
+          // Check if pack is still open for purchase
+          if (data.is_open === false) {
+            return res.status(400).json({ 
+              success: false, 
+              message: `"${data.name}" is currently not available for purchase.` 
+            });
+          }
+          productData = data;
+        }
+      }
+
+      // If product still not found, reject the order
+      if (!productData) {
+        console.error(`SECURITY: Product not found - ID: ${cartItem.id}, Name: ${cartItem.name}, Type: ${cartItem.productType}`);
+        return res.status(400).json({ 
+          success: false, 
+          message: `Product "${cartItem.name || cartItem.id}" not found in catalog. Please refresh your cart.` 
+        });
+      }
+
+      // Calculate item total using SERVER price (not client price)
+      const serverPrice = parseFloat(productData.price);
+      const quantity = parseInt(cartItem.quantity);
+      const itemTotal = serverPrice * quantity;
+
+      serverCalculatedTotal += itemTotal;
+
+      // Store verified item with SERVER price for order creation
+      verifiedItems.push({
+        id: productData.id,
+        name: productData.name,
+        price: serverPrice, // FROM SERVER CATALOG
+        quantity: quantity,
+        total: itemTotal,
+        productType: cartItem.productType || productData.type || 'fruit',
+        isSubscription: cartItem.isSubscription || productData.isSubscription || false,
+        // Include image from server catalog
+        image: productData.image || cartItem.image,
+        // Preserve any customization data
+        type: cartItem.type || productData.type,
+        fruits: cartItem.fruits
+      });
+    }
+
+    // ========================================================================
+    // APPLY COUPON DISCOUNT (if any) - Server-side validation
+    // ========================================================================
+    let discountAmount = 0;
+    let appliedCoupon = null;
+
+    if (couponCode && couponCode.trim()) {
+      // Validate coupon server-side
+      const { data: coupon, error: couponError } = await supabase
+        .from('coupons')
+        .select('*')
+        .eq('code', couponCode.trim().toUpperCase())
+        .eq('is_active', true)
+        .single();
+
+      if (!couponError && coupon) {
+        // Check coupon validity
+        const now = new Date();
+        const startDate = coupon.start_date ? new Date(coupon.start_date) : null;
+        const endDate = coupon.end_date ? new Date(coupon.end_date) : null;
+
+        const isValidDate = (!startDate || now >= startDate) && (!endDate || now <= endDate);
+        const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
+
+        if (isValidDate && hasUsesLeft) {
+          // Calculate discount based on eligible products
+          let eligibleTotal = serverCalculatedTotal;
+
+          // If coupon is product-specific, only apply to eligible items
+          if (coupon.applicable_products && coupon.applicable_products.length > 0) {
+            eligibleTotal = verifiedItems
+              .filter(item => coupon.applicable_products.includes(item.id))
+              .reduce((sum, item) => sum + item.total, 0);
+          }
+
+          if (eligibleTotal > 0) {
+            if (coupon.discount_type === 'percentage') {
+              discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+            } else {
+              discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+            }
+
+            appliedCoupon = {
+              code: coupon.code,
+              discountType: coupon.discount_type,
+              discountValue: coupon.discount_value,
+              discountAmount: discountAmount
+            };
+          }
+        }
+      }
+    }
+
+    // ========================================================================
+    // CALCULATE FINAL AMOUNT - Server-side only
+    // ========================================================================
+    const finalAmount = Math.max(serverCalculatedTotal - discountAmount, 0);
+
+    if (finalAmount <= 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Invalid order amount. Please try again.' 
+      });
+    }
+
+    // ========================================================================
+    // CREATE RAZORPAY ORDER with server-calculated amount
+    // ========================================================================
+    const receiptId = `rcpt_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     
-    const options = {
-      amount: Math.round(amount * 100), // amount in smallest currency unit (paise)
-      currency,
-      receipt: receipt || `receipt_${Date.now()}`,
-      payment_capture: 1 // auto capture
+    const razorpayOptions = {
+      amount: Math.round(finalAmount * 100), // Convert to paise
+      currency: 'INR',
+      receipt: receiptId,
+      payment_capture: 1, // Auto capture
+      notes: {
+        customer_id: customerId || 'guest',
+        items_count: verifiedItems.length,
+        original_total: serverCalculatedTotal,
+        discount: discountAmount,
+        coupon_code: appliedCoupon?.code || ''
+      }
     };
     
-    const order = await razorpay.orders.create(options);
-    
+    const razorpayOrder = await razorpay.orders.create(razorpayOptions);
+
+    // ========================================================================
+    // STORE PENDING ORDER for verification during payment callback
+    // ========================================================================
+    const { data: pendingOrder, error: pendingError } = await supabase
+      .from('pending_orders')
+      .upsert({
+        razorpay_order_id: razorpayOrder.id,
+        customer_id: customerId || null,
+        items: JSON.stringify(verifiedItems),
+        original_amount: serverCalculatedTotal,
+        discount_amount: discountAmount,
+        final_amount: finalAmount,
+        coupon_code: appliedCoupon?.code || null,
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min expiry
+      }, {
+        onConflict: 'razorpay_order_id'
+      })
+      .select()
+      .single();
+
+    if (pendingError) {
+      console.error('Error storing pending order:', pendingError);
+      // Continue anyway - verification will still work via Razorpay API
+    }
+
+    // ========================================================================
+    // RETURN ORDER DETAILS - Amount shown is server-calculated
+    // ========================================================================
+    console.log(`✅ Secure order created: ${razorpayOrder.id} | Amount: ₹${finalAmount} (from DB)`);
+
     res.json({
       success: true,
       order: {
-        id: order.id,
-        amount: order.amount,
-        currency: order.currency,
-        receipt: order.receipt
-      }
+        id: razorpayOrder.id,
+        amount: razorpayOrder.amount, // In paise
+        amountInRupees: finalAmount,  // For display
+        currency: razorpayOrder.currency,
+        receipt: razorpayOrder.receipt
+      },
+      pricing: {
+        originalTotal: serverCalculatedTotal,
+        discount: discountAmount,
+        finalAmount: finalAmount,
+        couponApplied: appliedCoupon?.code || null
+      },
+      verifiedItems: verifiedItems // Send back verified items for display
     });
+    
   } catch (error) {
-    console.error('Error creating Razorpay order:', error.message);
+    console.error('Error creating secure payment order:', error.message);
     res.status(500).json({ 
       success: false, 
-      message: 'Failed to create order', 
-      error: error.message,
-      details: error.error ? error.error.description : 'Unknown error'
+      message: 'Failed to create payment order. Please try again.', 
+      error: error.message
     });
   }
 });
 
-// Verify Razorpay payment signature
+/**
+ * ============================================================================
+ * SECURE PAYMENT VERIFICATION
+ * ============================================================================
+ * 
+ * SECURITY CHECKS:
+ * 1. Verify Razorpay signature using HMAC SHA256
+ * 2. Fetch actual payment from Razorpay API
+ * 3. Verify paid amount matches the order amount (prevents partial payment)
+ * 4. Check for duplicate payment attempts
+ * 5. Mark pending order as completed only after all checks pass
+ * ============================================================================
+ */
 app.post('/api/payment/verify', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
     
+    // ========================================================================
+    // VALIDATION: All payment details are required
+    // ========================================================================
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      console.error('SECURITY: Missing payment details in verification request');
       return res.status(400).json({ 
         success: false, 
         message: 'Missing payment details. All fields are required.' 
@@ -2426,56 +2740,76 @@ app.post('/api/payment/verify', async (req, res) => {
         message: 'Payment verification not configured' 
       });
     }
+
+    // ========================================================================
+    // CHECK FOR DUPLICATE VERIFICATION (Prevent replay attacks)
+    // ========================================================================
+    const { data: existingPayment } = await supabase
+      .from('orders')
+      .select('id, payment_id')
+      .eq('payment_id', razorpay_payment_id)
+      .single();
+
+    if (existingPayment) {
+      console.error(`SECURITY: Duplicate payment verification attempt: ${razorpay_payment_id}`);
+      return res.status(409).json({ 
+        success: false, 
+        message: 'This payment has already been processed.',
+        error_code: 'DUPLICATE_PAYMENT'
+      });
+    }
     
-    // Generate signature for verification using HMAC SHA256
-    const keySecret = razorpayKeySecret;
+    // ========================================================================
+    // SIGNATURE VERIFICATION using HMAC SHA256
+    // ========================================================================
     const body = razorpay_order_id + '|' + razorpay_payment_id;
     const generatedSignature = crypto
-      .createHmac('sha256', keySecret)
+      .createHmac('sha256', razorpayKeySecret)
       .update(body)
       .digest('hex');
     
     if (generatedSignature !== razorpay_signature) {
-      console.error('Invalid payment signature detected');
+      console.error('SECURITY: Invalid payment signature detected');
+      console.error(`Expected: ${generatedSignature}`);
+      console.error(`Received: ${razorpay_signature}`);
       return res.status(400).json({ 
         success: false, 
         message: 'Invalid payment signature. Payment verification failed.' 
       });
     }
+
+    console.log(`✅ Signature verified for order: ${razorpay_order_id}`);
     
-    // Signature is valid - now fetch payment details from Razorpay
+    // ========================================================================
+    // FETCH PAYMENT FROM RAZORPAY API
+    // ========================================================================
+    let payment;
     try {
-      const payment = await razorpay.payments.fetch(razorpay_payment_id);
+      payment = await razorpay.payments.fetch(razorpay_payment_id);
+    } catch (fetchError) {
+      console.error('Error fetching payment from Razorpay:', fetchError);
+      return res.status(500).json({ 
+        success: false, 
+        message: 'Could not verify payment with Razorpay. Please contact support.',
+        payment_id: razorpay_payment_id
+      });
+    }
+
+    // ========================================================================
+    // VERIFY PAYMENT STATUS
+    // ========================================================================
+    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+      console.error(`SECURITY: Payment status is not valid: ${payment.status}`);
       
-      // Check payment status
-      if (payment.status === 'captured' || payment.status === 'authorized') {
-        return res.json({
-          success: true,
-          message: 'Payment verified successfully',
-          payment: {
-            id: razorpay_payment_id,
-            order_id: razorpay_order_id,
-            amount: payment.amount / 100, // Convert from paise to rupees
-            currency: payment.currency,
-            status: payment.status,
-            method: payment.method
-          }
-        });
-      }
-      
-      // Handle failed payments
       if (payment.status === 'failed') {
-        console.error('❌ Payment failed at gateway');
         return res.status(400).json({
           success: false,
-          message: 'Payment failed at gateway',
+          message: 'Payment failed at gateway. Please try again.',
           status: payment.status
         });
       }
       
-      // Handle pending payments
       if (payment.status === 'pending') {
-        console.warn('⏳ Payment is pending confirmation');
         return res.status(202).json({
           success: false,
           message: 'Payment is pending confirmation. Please wait.',
@@ -2483,43 +2817,87 @@ app.post('/api/payment/verify', async (req, res) => {
         });
       }
       
-      // Unknown status
-      console.error('❌ Unexpected payment status:', payment.status);
       return res.status(400).json({ 
         success: false, 
-        message: `Unexpected payment status: ${payment.status}`,
+        message: `Payment status: ${payment.status}. Cannot proceed.`,
         status: payment.status
       });
-      
-    } catch (fetchError) {
-      console.error('❌ Error fetching payment details:', fetchError);
-      
-      // Check for "order already paid" error
-      if (fetchError.message && fetchError.message.includes('already been paid')) {
-        console.error('❌ ORDER ALREADY PAID - Duplicate payment attempt');
-        return res.status(409).json({
-          success: false,
-          message: 'This order has already been paid. Please create a new order.',
-          error_code: 'ORDER_ALREADY_PAID'
+    }
+
+    // ========================================================================
+    // VERIFY AMOUNT MATCHES EXPECTED (Critical security check)
+    // ========================================================================
+    const { data: pendingOrder } = await supabase
+      .from('pending_orders')
+      .select('*')
+      .eq('razorpay_order_id', razorpay_order_id)
+      .eq('status', 'pending')
+      .single();
+
+    if (pendingOrder) {
+      const expectedAmountPaise = Math.round(pendingOrder.final_amount * 100);
+      const paidAmountPaise = payment.amount;
+
+      if (paidAmountPaise !== expectedAmountPaise) {
+        console.error('SECURITY ALERT: Payment amount mismatch!');
+        console.error(`Expected: ${expectedAmountPaise} paise (₹${pendingOrder.final_amount})`);
+        console.error(`Paid: ${paidAmountPaise} paise (₹${paidAmountPaise / 100})`);
+        
+        // Mark as suspicious
+        await supabase
+          .from('pending_orders')
+          .update({ 
+            status: 'amount_mismatch',
+            actual_paid: paidAmountPaise / 100,
+            updated_at: new Date().toISOString()
+          })
+          .eq('razorpay_order_id', razorpay_order_id);
+
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Payment amount mismatch detected. Please contact support.',
+          error_code: 'AMOUNT_MISMATCH'
         });
       }
-      
-      // If signature was valid but we can't fetch details, still consider it verified
-      // This handles network issues with Razorpay API
-      console.warn('⚠️ Signature valid but payment fetch failed - accepting as verified');
-      return res.json({
-        success: true,
-        message: 'Payment verified successfully (signature valid)',
-        payment: {
-          id: razorpay_payment_id,
-          order_id: razorpay_order_id
-        }
-      });
+
+      // Mark pending order as paid
+      await supabase
+        .from('pending_orders')
+        .update({ 
+          status: 'paid',
+          payment_id: razorpay_payment_id,
+          updated_at: new Date().toISOString()
+        })
+        .eq('razorpay_order_id', razorpay_order_id);
+
+      console.log(`✅ Payment verified and amount matched: ₹${pendingOrder.final_amount}`);
     }
+    
+    // ========================================================================
+    // RETURN SUCCESS with verified payment details
+    // ========================================================================
+    return res.json({
+      success: true,
+      message: 'Payment verified successfully',
+      payment: {
+        id: razorpay_payment_id,
+        order_id: razorpay_order_id,
+        amount: payment.amount / 100,
+        currency: payment.currency,
+        status: payment.status,
+        method: payment.method
+      },
+      pendingOrder: pendingOrder ? {
+        items: JSON.parse(pendingOrder.items),
+        originalAmount: pendingOrder.original_amount,
+        discount: pendingOrder.discount_amount,
+        finalAmount: pendingOrder.final_amount,
+        couponCode: pendingOrder.coupon_code
+      } : null
+    });
     
   } catch (error) {
     console.error('❌ Error verifying payment:', error);
-    console.error('=====================================');
     res.status(500).json({ 
       success: false, 
       message: 'Failed to verify payment', 

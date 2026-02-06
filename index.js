@@ -265,13 +265,17 @@ const requireOwnOrder = async (req, res, next) => {
   try {
     const customerId = req.params.customerId || req.body.customerId;
     
+    // Get user role from Supabase metadata (since requireRole may not have run)
+    const userRole = req.userRole || req.user?.user_metadata?.role || req.user?.app_metadata?.role;
+    
     // Admin and Partner can access all orders
-    if (req.userRole === 'admin' || req.userRole === 'partner') {
+    if (userRole === 'admin' || userRole === 'partner') {
+      req.userRole = userRole;
       return next();
     }
 
     // Customer can only access their own orders
-    if (req.userRole === 'customer') {
+    if (userRole === 'customer') {
       // Verify customer ID matches authenticated user
       if (customerId !== req.user.id) {
         return res.status(403).json({ 
@@ -280,13 +284,20 @@ const requireOwnOrder = async (req, res, next) => {
           message: 'You can only access your own orders' 
         });
       }
+      req.userRole = userRole;
+      return next();
+    }
+
+    // If no role found, default to checking if user ID matches customer ID (for customers without role metadata)
+    if (req.user && customerId === req.user.id) {
+      req.userRole = 'customer';
       return next();
     }
 
     return res.status(403).json({ 
       success: false, 
       error: 'Forbidden', 
-      message: 'Invalid user role' 
+      message: 'Invalid user role or access denied' 
     });
   } catch (error) {
     console.error('Order access control error:', error);

@@ -187,7 +187,7 @@ const PRODUCT_CATALOG = {
   bowls: [
     { id: 101, name: 'Vit C Bowl - Solo', price: 99, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack.png' },
     { id: 102, name: 'Vit C Bowl - Duo', price: 179, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack-duo.png' },
-    { id: 103, name: 'Standard Bowl - Solo', price: 79, type: 'bowl', isSubscription: false, image: '/packs/standard_pack.png' },
+    { id: 103, name: 'Standard Bowl - Solo', price: 89, type: 'bowl', isSubscription: false, image: '/packs/standard_pack.png' },
     { id: 104, name: 'Standard Bowl - Duo', price: 149, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
   ],
   refreshments: [

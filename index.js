@@ -191,7 +191,7 @@ const PRODUCT_CATALOG = {
     { id: 104, name: 'Standard Bowl - Duo', price: 149, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
   ],
   refreshments: [
-    { id: 201, name: 'Coconut Juice', price: 120, type: 'refreshment', image: '/refreshments/coconut.png' }
+    { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' }
   ]
 };
 

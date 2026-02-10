@@ -174,9 +174,9 @@ const PRODUCT_CATALOG = {
     { id: 4, name: 'Green Grapes', price: 69, type: 'fruit', image: '/fruits/greengrapes.png' },
     { id: 5, name: 'Guava', price: 39, type: 'fruit', image: '/fruits/guava.png' },
     { id: 6, name: 'Kiwi', price: 89, type: 'fruit', image: '/fruits/kiwi.png' },
-    { id: 7, name: 'Oranges', price: 39, type: 'fruit', image: '/fruits/oranges.png' },
-    { id: 8, name: 'Papaya', price: 39, type: 'fruit', image: '/fruits/papaya.png' },
-    { id: 9, name: 'Pineapple', price: 39, type: 'fruit', image: '/fruits/Pineapple.png' }
+    { id: 7, name: 'Oranges', price: 49, type: 'fruit', image: '/fruits/oranges.png' },
+    { id: 8, name: 'Papaya', price: 49, type: 'fruit', image: '/fruits/papaya.png' },
+    { id: 9, name: 'Pineapple', price: 49, type: 'fruit', image: '/fruits/Pineapple.png' }
   ],
   packs: [
     { id: 1, name: 'Vit C Pack - Solo', price: 2399, type: 'pack', isSubscription: true, image: '/packs/vit-c_pack.png' },
@@ -188,7 +188,7 @@ const PRODUCT_CATALOG = {
     { id: 101, name: 'Vit C Bowl - Solo', price: 99, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack.png' },
     { id: 102, name: 'Vit C Bowl - Duo', price: 179, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack-duo.png' },
     { id: 103, name: 'Standard Bowl - Solo', price: 89, type: 'bowl', isSubscription: false, image: '/packs/standard_pack.png' },
-    { id: 104, name: 'Standard Bowl - Duo', price: 149, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
+    { id: 104, name: 'Standard Bowl - Duo', price: 159, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
   ],
   refreshments: [
     { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' }

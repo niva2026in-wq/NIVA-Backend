@@ -192,6 +192,27 @@ const PRODUCT_CATALOG = {
   ],
   refreshments: [
     { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' }
+  ],
+  fastfoods: [
+    // Biryani
+    { id: 301, name: 'Dum Biryani', price: 119, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
+    { id: 302, name: 'Fry Biryani', price: 129, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
+    { id: 303, name: 'Biryani Combo', price: 139, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
+    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 119, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
+    // Fried Rice
+    { id: 305, name: 'Chicken Fried Rice', price: 89, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
+    { id: 306, name: 'Egg Fried Rice', price: 79, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
+    { id: 307, name: 'Veg Fried Rice', price: 69, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
+    { id: 308, name: 'Veg Manchurian Fried Rice', price: 79, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
+    // Noodles
+    { id: 309, name: 'Chicken Noodles', price: 89, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
+    { id: 310, name: 'Egg Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
+    { id: 311, name: 'Veg Manchurian Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
+    { id: 312, name: 'Veg Noodles', price: 69, originalPrice: 80, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
+    // Starters
+    { id: 313, name: 'Chicken Manchurian', price: 169, originalPrice: 200, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
+    { id: 314, name: 'Chilli Chicken', price: 169, originalPrice: 200, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
+    { id: 315, name: 'Veg Manchurian', price: 69, originalPrice: 89, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' }
   ]
 };
 
@@ -211,6 +232,9 @@ const getProductFromCatalog = (productId, productType) => {
   if (productType === 'refreshment') {
     return PRODUCT_CATALOG.refreshments.find(p => p.id === id) || null;
   }
+  if (productType === 'fastfood') {
+    return PRODUCT_CATALOG.fastfoods.find(p => p.id === id) || null;
+  }
   // Default to fruits
   return PRODUCT_CATALOG.fruits.find(p => p.id === id) || null;
 };
@@ -226,7 +250,8 @@ const getProductByName = (name) => {
     ...PRODUCT_CATALOG.fruits,
     ...PRODUCT_CATALOG.packs,
     ...PRODUCT_CATALOG.bowls,
-    ...PRODUCT_CATALOG.refreshments
+    ...PRODUCT_CATALOG.refreshments,
+    ...PRODUCT_CATALOG.fastfoods
   ];
   
   return allProducts.find(p => p.name.toLowerCase() === searchName) || null;
@@ -421,62 +446,97 @@ const razorpay = new Razorpay({
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
 console.log(`Razorpay initialized in ${razorpayMode} mode`);
 
+// Common NIVA Footer for all emails - function to generate unique content per email
+// This prevents Gmail from collapsing/trimming the footer as "quoted text"
+const getNivaEmailFooter = () => {
+  const uniqueId = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+  return `
+              <div style="margin-top: 30px; padding-top: 25px; border-top: 2px solid #E5E7EB;">
+                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA 💚</h3>
+                
+                <div style="background-color: #F0FDF4; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
+                  <p style="margin: 0 0 8px 0;">📢 Join our official WhatsApp Channel for updates &amp; offers:</p>
+                  <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #16A34A; font-weight: bold; text-decoration: underline;">https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v</a>
+                </div>
+                
+                <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
+                  <p style="margin: 0 0 5px 0;">📞 For any queries or issues, feel free to contact our partner:</p>
+                  <p style="margin: 0; font-weight: bold;">Supreet Kothuri</p>
+                  <p style="margin: 0; font-weight: bold;">9392178949</p>
+                </div>
+                
+                <p style="text-align: center; color: #6B7280; margin: 15px 0 5px 0;">Thank you for choosing <strong>NIVA</strong></p>
+                <p style="text-align: center; color: #6B7280; margin: 0; font-weight: bold;">Team NIVA</p>
+              </div>
+              <div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">&#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; ${uniqueId}</div>`;
+};
+// Keep backward compat reference
+const nivaEmailFooter = getNivaEmailFooter();
+
+// Email HTML wrapper - generates complete HTML with inline styles (no <style> block)
+// This prevents Gmail from clipping/trimming by reducing email size and avoiding repeated style blocks
+const generateEmailHTML = (headerBg, headerTitle, headerSubtitle, bodyContent) => {
+  const uid = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+  return `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; margin: 0; padding: 0;">
+<div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+<div style="background: ${headerBg}; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+<h1 style="margin: 0; font-size: 24px;">${headerTitle}</h1>
+${headerSubtitle ? `<p style="margin: 5px 0 0 0; font-size: 14px;">${headerSubtitle}</p>` : ''}
+</div>
+<div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+${bodyContent}
+${getNivaEmailFooter()}
+</div>
+</div>
+<div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">${uid}</div>
+</body>
+</html>`;
+};
+
 // Email Templates
 const emailTemplates = {
   orderPlaced: {
     customer: (orderData) => ({
-      subject: 'Order Placed Successfully! - Please Wait for Dispatch',
+      subject: 'Your Order Has Been Placed Successfully | NIVA',
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .alert-box { background-color: #FEF3C7; border-left: 4px solid #F59E0B; padding: 15px; margin: 20px 0; border-radius: 5px; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
-            .footer { text-align: center; padding: 20px; color: #6B7280; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">🎉 Order Placed Successfully!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order Has Been Placed Successfully</p>
             </div>
-            <div class="content">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              <p>Thank you for your order! Your order has been received and is being processed.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Thank you for your order! We've successfully received your request and our team is preparing it.</p>
               
-              <div class="alert-box">
-                <p style="margin: 0; color: #92400E;"><strong>⏳ Please wait until the order is dispatched by our delivery partner.</strong></p>
-                <p style="margin: 10px 0 0 0; color: #92400E;">You will receive an email notification once our partner <strong>Ravindra</strong> accepts your order.</p>
-              </div>
-              
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #4F46E5;">📦 Order Details</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">📦 Order Details</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
-                <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
-                <p><strong>Status:</strong> <span style="color: #F59E0B; font-weight: bold;">Order Placed - Awaiting Partner</span></p>
+                <p><strong>Order Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
+                <p><strong>Payment Method:</strong> ${orderData.payment_method || 'Online Payment'}</p>
+                <p><strong>Delivery Address:</strong> ${orderData.customer_college || 'N/A'}</p>
               </div>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #4F46E5;">🛒 Order Items</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Order Summary</h3>
                 ${orderData.items.map(item => `
-                  <div class="item">
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
                     <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
                   </div>
                 `).join('')}
+                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: ₹${orderData.total_amount}</strong></p>
               </div>
               
-              <p>We appreciate your patience! 🍎🍊🍌</p>
-            </div>
-            <div class="footer">
-              <p>Best regards,<br><strong>Fresh Fruits Delivery Team</strong></p>
+              <p>We'll notify you once a delivery partner accepts your order.</p>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -484,60 +544,43 @@ const emailTemplates = {
       `
     }),
     admin: (orderData) => ({
-      subject: `🔔 New Order Received - #${orderData.orderId}`,
+      subject: `New Order Placed | NIVA | #${orderData.orderId}`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #DC2626 0%, #991B1B 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .alert-box { background-color: #FEE2E2; border-left: 4px solid #DC2626; padding: 15px; margin: 20px 0; border-radius: 5px; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .customer-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">⚠️ New Order Alert</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">New Order Placed</p>
             </div>
-            <div class="content">
-              <p>A new order has been placed and requires partner assignment.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>A new order has been placed.</p>
               
-              <div class="alert-box">
-                <p style="margin: 0; font-weight: bold; color: #991B1B;">Action Required: Assign to delivery partner Ravindra</p>
-              </div>
-              
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #DC2626;">📋 Order Information</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">👤 Customer &amp; Order Info</h3>
+                <p><strong>Customer Name:</strong> ${orderData.customer_name}</p>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
-                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
-                <p><strong>Status:</strong> Placed - Awaiting Partner</p>
-              </div>
-              
-              <div class="customer-box">
-                <h3 style="margin-top: 0; color: #1E40AF;">👤 Customer Details</h3>
-                <p><strong>Name:</strong> ${orderData.customer_name}</p>
-                <p><strong>Email:</strong> ${orderData.customer_email}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
-                <p><strong>College:</strong> ${orderData.customer_college || 'N/A'}</p>
+                <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
+                <p><strong>Payment:</strong> ${orderData.payment_method || 'Online Payment'}</p>
+                <p><strong>Total:</strong> ₹${orderData.total_amount}</p>
               </div>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #DC2626;">🛒 Order Items</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Items</h3>
                 ${orderData.items.map(item => `
-                  <div class="item">
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
                     <span style="color: #6B7280;">Qty: ${item.quantity} | Price: ₹${item.price} | Subtotal: ₹${item.price * item.quantity}</span>
                   </div>
                 `).join('')}
-                <p style="margin-top: 15px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
               </div>
+              
+              <p><strong>Order Time:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -545,55 +588,43 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `🚚 New Delivery Available - #${orderData.orderId}`,
+      subject: `🚚 New Delivery Available - #${orderData.orderId} | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #059669 0%, #047857 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .alert-box { background-color: #D1FAE5; border-left: 4px solid #059669; padding: 15px; margin: 20px 0; border-radius: 5px; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .item { padding: 10px; border-bottom: 1px solid #E5E7EB; }
-            .cta-button { background: #059669; color: white; padding: 15px 30px; text-decoration: none; border-radius: 8px; display: inline-block; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">🚚 New Delivery Order Available!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">New Delivery Order Available</p>
             </div>
-            <div class="content">
-              <p>Hello <strong>Ravindra</strong>,</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
               <p>A new order is ready for delivery. Login to your partner dashboard to accept this order.</p>
               
-              <div class="alert-box">
+              <div style="background-color: #D1FAE5; border-left: 4px solid #059669; padding: 15px; margin: 20px 0; border-radius: 5px;">
                 <p style="margin: 0; font-weight: bold; color: #065F46;">First to accept gets the order!</p>
               </div>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #059669;">📦 Order Summary</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">📦 Order Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
                 <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
               </div>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #059669;">🛒 Items to Deliver</h3>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Items to Deliver</h3>
                 ${orderData.items.map(item => `
-                  <div class="item">
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''} - Qty: ${item.quantity}
                   </div>
                 `).join('')}
               </div>
               
-              <p style="text-align: center;">
-                <a href="http://localhost:3000/partner/login" class="cta-button">Login to Accept Order</a>
-              </p>
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -604,44 +635,35 @@ const emailTemplates = {
   
   orderTaken: {
     customer: (orderData) => ({
-      subject: 'Your Order Has Been Accepted by Ravindra!',
+      subject: 'Your Order is Confirmed & Being Prepared | NIVA',
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #EEF2FF; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .partner-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #2563EB; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Order Accepted for Delivery!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Confirmed &amp; Being Prepared</p>
             </div>
-            <div class="content">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              <p>Great news! Your order has been accepted by our delivery partner <strong>Ravindra</strong> and will be delivered soon.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p><strong>Good news!</strong></p>
+              <p>Your order <strong>#${orderData.orderId}</strong> has been accepted by our delivery partner and is now being prepared.</p>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #2563EB;">📦 Order Details</h3>
-                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
-                <p><strong>Status:</strong> <span style="color: #2563EB; font-weight: bold;">Accepted by Partner</span></p>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Items Ordered</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                  </div>
+                `).join('') : '<p>Order items confirmed</p>'}
               </div>
               
-              <div class="partner-box">
-                <h3 style="margin-top: 0; color: #1E40AF;">🚚 Delivery Partner</h3>
-                <p><strong>Name:</strong> Ravindra</p>
-                <p><strong>Phone:</strong> ${orderData.partner_phone}</p>
-                <p style="color: #1E3A8A; margin-top: 15px;">Your order will be out for delivery shortly. Please keep your phone handy.</p>
-              </div>
+              <p>We'll notify you once your order is out for delivery.</p>
               
-              <p>Thank you for choosing us! 🍎🍊🍌</p>
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -649,34 +671,37 @@ const emailTemplates = {
       `
     }),
     admin: (orderData) => ({
-      subject: `Order #${orderData.orderId} Accepted by Ravindra`,
+      subject: `Order Accepted by Partner | NIVA | #${orderData.orderId}`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Order Accepted</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Accepted by Partner</p>
             </div>
-            <div class="content">
-              <p>Partner <strong>Ravindra</strong> has accepted the order.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> has been accepted by the delivery partner.</p>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0;">Order Information</h3>
-                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">📋 Order Info</h3>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
               </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Items</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: ₹${item.price}</span>
+                  </div>
+                `).join('') : '<p>Order items confirmed</p>'}
+              </div>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -684,29 +709,22 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `Order #${orderData.orderId} Confirmed - Ready for Delivery`,
+      subject: `Order #${orderData.orderId} Confirmed - Ready for Delivery | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #DBEAFE; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Order Accepted Successfully</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Accepted Successfully</p>
             </div>
-            <div class="content">
-              <p>Hello <strong>Ravindra</strong>,</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
               <p>You have successfully accepted this order. Please prepare for delivery.</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0;">Delivery Details</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
@@ -714,6 +732,8 @@ const emailTemplates = {
                 <p><strong>Customer Phone:</strong> ${orderData.customer_phone}</p>
                 <p><strong>Amount to Collect:</strong> ₹${orderData.total_amount}</p>
               </div>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -724,38 +744,46 @@ const emailTemplates = {
   
   orderOutForDelivery: {
     customer: (orderData) => ({
-      subject: 'Your Order is Out for Delivery! 🚚',
+      subject: 'Your Order is Out for Delivery | NIVA',
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #FAF5FF; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #9333EA; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">🚚 Out for Delivery!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order is Out for Delivery</p>
             </div>
-            <div class="content">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              <p>Your order is now out for delivery with <strong>Ravindra</strong> and will reach you shortly!</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order <strong>#${orderData.orderId}</strong> is now out for delivery.</p>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #9333EA;">📦 Order Status</h3>
-                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Status:</strong> <span style="color: #9333EA; font-weight: bold;">Out for Delivery</span></p>
-                <p style="margin-top: 15px;"><strong>📍 Please be available to receive your order.</strong></p>
-                <p><strong>Delivery Partner:</strong> Ravindra</p>
-                <p><strong>Contact:</strong> ${orderData.partner_phone}</p>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">� Your Order</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                  </div>
+                `).join('') : ''}
+                <p style="margin-top: 10px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
               </div>
               
-              <p>Thank you for your patience! 🍎🍊🍌</p>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">�📍 Delivery Address</h3>
+                <p>${orderData.customer_college || 'Your registered address'}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">📞 Delivery Partner Contact</h3>
+                <p><strong>Supreet Kothuri</strong></p>
+                <p>9392178949</p>
+              </div>
+              
+              <p>Please keep your phone available.</p>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -763,32 +791,27 @@ const emailTemplates = {
       `
     }),
     admin: (orderData) => ({
-      subject: `Order #${orderData.orderId} Out for Delivery`,
+      subject: `Order Out for Delivery | NIVA | #${orderData.orderId}`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">🚚 Order Out for Delivery</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Out for Delivery</p>
             </div>
-            <div class="content">
-              <p>Order #${orderData.orderId} is now out for delivery by <strong>Ravindra</strong>.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> is out for delivery.</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Partner:</strong> Ravindra</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
               </div>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -796,34 +819,29 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `Order #${orderData.orderId} - Out for Delivery`,
+      subject: `Order #${orderData.orderId} - Out for Delivery | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #9333EA 0%, #7C3AED 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #FAF5FF; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">🚚 Delivery in Progress</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Delivery in Progress</p>
             </div>
-            <div class="content">
-              <p>Hello <strong>Ravindra</strong>,</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
               <p>Order marked as out for delivery. Safe travels!</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Location:</strong> ${orderData.customer_college}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
               </div>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -834,39 +852,36 @@ const emailTemplates = {
   
   orderDelivered: {
     customer: (orderData) => ({
-      subject: 'Order Delivered Successfully! ✅',
+      subject: 'Your Order Has Been Delivered | NIVA',
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #D1FAE5; padding: 20px; border-radius: 8px; margin: 20px 0; border: 2px solid #10B981; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Order Delivered!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order Has Been Delivered</p>
             </div>
-            <div class="content">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              <p>Your order has been delivered successfully by <strong>Ravindra</strong>! We hope you enjoy your fresh fruits.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order <strong>#${orderData.orderId}</strong> has been successfully delivered.</p>
               
-              <div class="info-box">
-                <h3 style="margin-top: 0; color: #10B981;">📦 Order Summary</h3>
-                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Total Amount:</strong> ₹${orderData.total_amount}</p>
-                <p><strong>Status:</strong> <span style="color: #10B981; font-weight: bold;">✓ Delivered</span></p>
-                <p><strong>Delivered At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">🛒 Your Order</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                  </div>
+                `).join('') : ''}
+                <p style="margin-top: 10px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
               </div>
               
-              <p style="text-align: center; font-size: 18px;">Thank you for your order!</p>
-              <p style="text-align: center;">We appreciate your business and hope to serve you again soon.</p>
-              <p style="text-align: center;">Stay healthy! 🍎🍊🍌🍇🍓</p>
+              <p>We hope you enjoy your meal!</p>
+              <p>If you loved your experience, we'd appreciate your review.</p>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -874,34 +889,27 @@ const emailTemplates = {
       `
     }),
     admin: (orderData) => ({
-      subject: `Order #${orderData.orderId} Delivered Successfully`,
+      subject: `Order Delivered Successfully | NIVA | #${orderData.orderId}`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Order Delivered</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Delivered Successfully</p>
             </div>
-            <div class="content">
-              <p>Order #${orderData.orderId} has been delivered successfully by <strong>Ravindra</strong>.</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> has been delivered successfully.</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
-                <p><strong>Partner:</strong> Ravindra</p>
-                <p><strong>Delivered At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>Total:</strong> ₹${orderData.total_amount}</p>
               </div>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -909,29 +917,22 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `Order #${orderData.orderId} - Delivery Completed`,
+      subject: `Order #${orderData.orderId} - Delivery Completed | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #D1FAE5; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
-              <h1 style="margin: 0;">✅ Delivery Completed!</h1>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Delivery Completed</p>
             </div>
-            <div class="content">
-              <p>Hello <strong>Ravindra</strong>,</p>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
               <p>Great job! You have successfully completed the delivery.</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0; color: #059669;">📦 Delivery Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
@@ -940,6 +941,8 @@ const emailTemplates = {
               </div>
               
               <p style="text-align: center; font-size: 18px;">Thank you for your excellent service!</p>
+              
+              ${getNivaEmailFooter()}
             </div>
           </div>
         </body>
@@ -958,28 +961,18 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .highlight-box { background-color: #F3E8FF; border-left: 4px solid #8B5CF6; padding: 20px; margin: 20px 0; border-radius: 5px; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .calendar-note { background-color: #FEF3C7; padding: 15px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">🎉 Subscription Started!</h1>
               <p style="margin: 10px 0 0 0; font-size: 16px;">Your daily fruit deliveries begin soon</p>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>Dear <strong>${orderData.customer_name}</strong>,</p>
               <p>Thank you for choosing our subscription pack! Your subscription has been successfully activated.</p>
               
-              <div class="highlight-box">
+              <div style="background-color: #F3E8FF; border-left: 4px solid #8B5CF6; padding: 20px; margin: 20px 0; border-radius: 5px;">
                 <h3 style="margin-top: 0; color: #6D28D9;">📅 Your Subscription Details</h3>
                 <p><strong>Pack:</strong> ${orderData.pack_name}</p>
                 <p><strong>Start Date:</strong> ${orderData.start_date}</p>
@@ -987,13 +980,13 @@ const emailTemplates = {
                 <p><strong>Total Delivery Days:</strong> ${orderData.total_days} days</p>
               </div>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0; color: #374151;">🚚 First Delivery</h3>
                 <p style="font-size: 18px; color: #8B5CF6;"><strong>Day 1 delivery on: ${orderData.first_delivery_date}</strong></p>
                 <p>Be ready to receive your fresh fruits!</p>
               </div>
               
-              <div class="calendar-note">
+              <div style="background-color: #FEF3C7; padding: 15px; border-radius: 8px; margin: 20px 0;">
                 <p style="margin: 0;"><strong>📌 Note:</strong> Deliveries are scheduled every day except Sundays. You can track your subscription in the app.</p>
               </div>
               
@@ -1009,24 +1002,16 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">📦 New Subscription Order</h1>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>A new subscription order has been placed.</p>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0;">Order Details</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Pack:</strong> ${orderData.pack_name}</p>
@@ -1053,30 +1038,21 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .day-box { background-color: #FEF3C7; border: 2px solid #F59E0B; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">🚚 Out for Delivery!</h1>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>Dear <strong>${orderData.customer_name}</strong>,</p>
               
-              <div class="day-box">
+              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <h2 style="margin: 0; color: #D97706;">Day ${orderData.day_number}</h2>
                 <p style="margin: 10px 0 0 0; font-size: 16px;">Your subscription order is out for delivery today!</p>
               </div>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Pack:</strong> ${orderData.pack_name}</p>
                 <p><strong>Date:</strong> ${orderData.delivery_date}</p>
                 <p><strong>Remaining Days:</strong> ${orderData.remaining_days}</p>
@@ -1094,22 +1070,14 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">🚚 Subscription Out for Delivery</h1>
             </div>
-            <div class="content">
-              <div class="info-box">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Day:</strong> ${orderData.day_number} of ${orderData.total_days}</p>
                 <p><strong>Pack:</strong> ${orderData.pack_name}</p>
@@ -1130,30 +1098,21 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .day-box { background-color: #D1FAE5; border: 2px solid #10B981; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center; }
-            .progress-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">✅ Delivered!</h1>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>Dear <strong>${orderData.customer_name}</strong>,</p>
               
-              <div class="day-box">
+              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <h2 style="margin: 0; color: #059669;">Day ${orderData.day_number} ✓</h2>
                 <p style="margin: 10px 0 0 0; font-size: 16px;">Your subscription delivery has been completed!</p>
               </div>
               
-              <div class="progress-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0;">📊 Subscription Progress</h3>
                 <p><strong>Delivered:</strong> ${orderData.delivered_days} days</p>
                 <p><strong>Remaining:</strong> ${orderData.remaining_days} days</p>
@@ -1173,22 +1132,14 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">✅ Subscription Delivered</h1>
             </div>
-            <div class="content">
-              <div class="info-box">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Day:</strong> ${orderData.day_number} of ${orderData.total_days}</p>
                 <p><strong>Delivered:</strong> ${orderData.delivered_days} days</p>
@@ -1212,35 +1163,25 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .day-box { background-color: #EDE9FE; border: 2px solid #8B5CF6; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .today-done { background-color: #D1FAE5; border: 2px solid #10B981; padding: 15px; border-radius: 8px; margin: 20px 0; text-align: center; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">📅 Tomorrow's Delivery Reminder</h1>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>Dear <strong>${orderData.customer_name}</strong>,</p>
               
-              <div class="today-done">
+              <div style="background-color: #D1FAE5; border: 2px solid #10B981; padding: 15px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <p style="margin: 0; color: #059669; font-size: 16px;">✅ Today's Day ${orderData.today_day_number} delivery completed!</p>
               </div>
               
-              <div class="day-box">
+              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <h2 style="margin: 0; color: #7C3AED;">Tomorrow: Day ${orderData.next_day_number}</h2>
                 <p style="margin: 10px 0 0 0; font-size: 16px;">${orderData.next_delivery_date}</p>
               </div>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0;">📦 Your Subscription Pack</h3>
                 <p><strong>Pack:</strong> ${orderData.pack_name}</p>
                 <p><strong>Progress:</strong> ${orderData.delivered_days} of ${orderData.total_days} days delivered</p>
@@ -1259,41 +1200,29 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .stat-box { background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center; }
-            .info-box { background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0; }
-            .customer-list { background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0; }
-            .customer-item { padding: 12px 15px; border-bottom: 1px solid #E5E7EB; }
-            .customer-item:last-child { border-bottom: none; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">📅 Tomorrow's Delivery Summary</h1>
               <p style="margin: 10px 0 0 0;">Day ${orderData.next_day_number} • ${orderData.next_delivery_date}</p>
             </div>
-            <div class="content">
-              <div class="stat-box">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <div style="background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <h2 style="margin: 0; color: #7C3AED;">${orderData.total_customers}</h2>
                 <p style="margin: 5px 0 0 0;">Subscription Deliveries Tomorrow</p>
               </div>
               
-              <div class="info-box">
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0;">📊 Today's Summary</h3>
                 <p><strong>Day ${orderData.today_day_number} Completed:</strong> ${orderData.delivered_today} deliveries</p>
                 <p><strong>All Customers Notified:</strong> ✅ Yes</p>
               </div>
               
               <h3>📋 Tomorrow's Customers:</h3>
-              <div class="customer-list">
+              <div style="background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0;">
                 ${orderData.customer_list.map(c => `
-                  <div class="customer-item">
+                  <div style="padding: 12px 15px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${c.name}</strong><br>
                     <span style="color: #6B7280; font-size: 14px;">${c.college} • ${c.phone}</span>
                   </div>
@@ -1310,36 +1239,25 @@ const emailTemplates = {
       html: `
         <!DOCTYPE html>
         <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-            .content { background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; }
-            .stat-box { background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center; }
-            .customer-list { background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0; }
-            .customer-item { padding: 12px 15px; border-bottom: 1px solid #E5E7EB; }
-            .customer-item:last-child { border-bottom: none; }
-          </style>
-        </head>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
         <body>
-          <div class="container">
-            <div class="header">
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
               <h1 style="margin: 0;">📅 Tomorrow's Delivery Schedule</h1>
               <p style="margin: 10px 0 0 0;">Day ${orderData.next_day_number} • ${orderData.next_delivery_date}</p>
             </div>
-            <div class="content">
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
               <p>Hello Partner,</p>
               
-              <div class="stat-box">
+              <div style="background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
                 <h2 style="margin: 0; color: #7C3AED;">${orderData.total_customers}</h2>
                 <p style="margin: 5px 0 0 0;">Subscription Deliveries Tomorrow</p>
               </div>
               
               <h3>📋 Customers to Deliver:</h3>
-              <div class="customer-list">
+              <div style="background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0;">
                 ${orderData.customer_list.map(c => `
-                  <div class="customer-item">
+                  <div style="padding: 12px 15px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${c.name}</strong><br>
                     <span style="color: #6B7280; font-size: 14px;">${c.college}</span><br>
                     <span style="color: #3B82F6;">📞 ${c.phone}</span>
@@ -2229,7 +2147,8 @@ app.put('/api/partner/order/:id/take', authenticateToken, requireRole('partner',
         customer_phone: order.customer_phone,
         customer_college: order.customer_college,
         total_amount: order.total_amount,
-        partner_phone: partnerPhone
+        partner_phone: partnerPhone,
+        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
       };
       
       await sendEmailsToAll('orderTaken', orderData);
@@ -2282,7 +2201,8 @@ app.put('/api/partner/order/:id/out-for-delivery', authenticateToken, requireRol
         customer_phone: order.customer_phone,
         customer_college: order.customer_college,
         total_amount: order.total_amount,
-        partner_phone: order.partner_phone
+        partner_phone: order.partner_phone,
+        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
       };
       
       await sendEmailsToAll('orderOutForDelivery', orderData);
@@ -2333,7 +2253,8 @@ app.put('/api/partner/order/:id/delivered', authenticateToken, requireRole('part
         customer_email: order.customer_email,
         customer_phone: order.customer_phone,
         customer_college: order.customer_college,
-        total_amount: order.total_amount
+        total_amount: order.total_amount,
+        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
       };
       
       await sendEmailsToAll('orderDelivered', orderData);
@@ -3215,11 +3136,78 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
 });
 
 // Delete Order by ID
-// SECURITY: Protected - Only authenticated Admins can delete orders
-app.delete('/api/orders/:id', authenticateToken, requireRole('admin'), async (req, res) => {
+// SECURITY: Protected - Admins can delete any order, customers can delete their own orders
+app.delete('/api/orders/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user.id;
+    const userRole = req.user.user_metadata?.role || req.user.app_metadata?.role;
 
+    // SECURITY LOG: Track deletion attempts (no sensitive data)
+    console.log('Order deletion attempt:', {
+      orderId: id,
+      userId: userId,
+      userRole: userRole || 'no-role-set',
+      timestamp: new Date().toISOString()
+    });
+
+    // First, fetch the order to check ownership
+    const { data: orderData, error: fetchError } = await supabase
+      .from('orders')
+      .select('customer_id, status')
+      .eq('id', id)
+      .single();
+
+    if (fetchError || !orderData) {
+      console.log('Order deletion failed: Order not found', { orderId: id });
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    // SECURITY LOG: Compare IDs for debugging
+    console.log('Ownership check:', {
+      orderCustomerId: orderData.customer_id,
+      authenticatedUserId: userId,
+      idsMatch: orderData.customer_id === userId,
+      typeOrderCustomerId: typeof orderData.customer_id,
+      typeUserId: typeof userId
+    });
+
+    // Authorization Logic:
+    // 1. Admin can delete any order
+    // 2. Customer can delete ONLY their own order (strict ownership check)
+    // 3. Partner cannot delete customer orders
+    // 4. Users without role can delete their own orders (treated as customers)
+    
+    const isAdmin = userRole === 'admin';
+    const isPartner = userRole === 'partner';
+    const ownsOrder = String(orderData.customer_id).toLowerCase() === String(userId).toLowerCase();
+
+    // Partners are explicitly denied
+    if (isPartner) {
+      console.log('Order deletion denied: Partner attempted to delete customer order', {
+        orderId: id,
+        partnerId: userId
+      });
+      return res.status(403).json({ 
+        success: false, 
+        message: 'Partners cannot delete customer orders' 
+      });
+    }
+
+    // If not admin, must own the order
+    if (!isAdmin && !ownsOrder) {
+      console.log('Order deletion denied: Ownership check failed', {
+        orderId: id,
+        orderOwner: orderData.customer_id,
+        attemptedBy: userId
+      });
+      return res.status(403).json({ 
+        success: false, 
+        message: 'Unauthorized: You can only delete your own orders' 
+      });
+    }
+
+    // Delete the order
     const { data, error } = await supabase
       .from('orders')
       .delete()
@@ -3234,6 +3222,12 @@ app.delete('/api/orders/:id', authenticateToken, requireRole('admin'), async (re
     if (!data || data.length === 0) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
+
+    console.log('Order deleted successfully:', {
+      orderId: id,
+      deletedBy: userId,
+      deletedByRole: userRole || 'customer'
+    });
 
     res.json({ success: true, message: 'Order deleted successfully', data: data[0] });
   } catch (error) {

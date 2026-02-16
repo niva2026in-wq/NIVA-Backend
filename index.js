@@ -2487,11 +2487,11 @@ app.post('/api/payment/create-order', async (req, res) => {
     let appliedCoupon = null;
 
     if (couponCode && couponCode.trim()) {
-      // Validate coupon server-side
+      // Validate coupon server-side (fixed: use coupon_code column)
       const { data: coupon, error: couponError } = await supabase
         .from('coupons')
         .select('*')
-        .eq('code', couponCode.trim().toUpperCase())
+        .eq('coupon_code', couponCode.trim().toUpperCase())
         .eq('is_active', true)
         .single();
 
@@ -2505,29 +2505,66 @@ app.post('/api/payment/create-order', async (req, res) => {
         const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
 
         if (isValidDate && hasUsesLeft) {
-          // Calculate discount based on eligible products
-          let eligibleTotal = serverCalculatedTotal;
+          const couponType = coupon.coupon_type || 'pack';
 
-          // If coupon is product-specific, only apply to eligible items
-          if (coupon.applicable_products && coupon.applicable_products.length > 0) {
-            eligibleTotal = verifiedItems
-              .filter(item => coupon.applicable_products.includes(item.id))
-              .reduce((sum, item) => sum + item.total, 0);
-          }
+          if (couponType === 'combo') {
+            // COMBO coupon: fixed price for product combo
+            const comboProductIds = (coupon.applicable_products || []).map(String);
+            const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
 
-          if (eligibleTotal > 0) {
-            if (coupon.discount_type === 'percentage') {
-              discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
-            } else {
-              discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+            if (comboProductIds.length > 0 && !isNaN(fixedComboPrice)) {
+              // Check how many combos can be formed
+              const cartQuantitiesMap = {};
+              for (const pid of comboProductIds) {
+                const matchingItem = verifiedItems.find(item => String(item.id) === pid);
+                cartQuantitiesMap[pid] = matchingItem ? matchingItem.quantity : 0;
+              }
+
+              const numCombos = Math.min(...comboProductIds.map(pid => cartQuantitiesMap[pid]));
+
+              if (numCombos > 0) {
+                const comboOriginalPricePerSet = comboProductIds.reduce((sum, pid) => {
+                  const item = verifiedItems.find(i => String(i.id) === pid);
+                  return sum + (item ? item.price : 0);
+                }, 0);
+
+                const comboOriginalTotal = comboOriginalPricePerSet * numCombos;
+                const comboDiscountedTotal = fixedComboPrice * numCombos;
+                discountAmount = comboOriginalTotal - comboDiscountedTotal;
+
+                appliedCoupon = {
+                  code: coupon.coupon_code,
+                  discountType: 'combo',
+                  discountValue: fixedComboPrice,
+                  discountAmount: discountAmount
+                };
+              }
+            }
+          } else {
+            // PACK coupon: percentage or flat discount (existing logic)
+            let eligibleTotal = serverCalculatedTotal;
+
+            // If coupon is product-specific, only apply to eligible items
+            if (coupon.applicable_products && coupon.applicable_products.length > 0) {
+              eligibleTotal = verifiedItems
+                .filter(item => coupon.applicable_products.includes(String(item.id)))
+                .reduce((sum, item) => sum + item.total, 0);
             }
 
-            appliedCoupon = {
-              code: coupon.code,
-              discountType: coupon.discount_type,
-              discountValue: coupon.discount_value,
-              discountAmount: discountAmount
-            };
+            if (eligibleTotal > 0) {
+              if (coupon.discount_type === 'percentage') {
+                discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+              } else {
+                discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+              }
+
+              appliedCoupon = {
+                code: coupon.coupon_code,
+                discountType: coupon.discount_type,
+                discountValue: coupon.discount_value,
+                discountAmount: discountAmount
+              };
+            }
           }
         }
       }
@@ -3667,42 +3704,90 @@ app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (re
   }
 });
 
-// Create coupon (Admin) - SIMPLIFIED for Solo Packs only
+// Create coupon (Admin) - Supports PACK and COMBO coupon types
 // SECURITY: Protected - Only authenticated Admins can create coupons
 app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const { couponCode, discountType, discountValue } = req.body;
+    const { couponCode, discountType, discountValue, couponType, applicableProducts, applicableProductNames, fixedComboPrice, endDate } = req.body;
+    
+    const type = couponType || 'pack'; // Default to pack for backward compatibility
+
+    // Validate coupon type
+    if (!['pack', 'combo'].includes(type)) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'couponType must be either "pack" or "combo"' 
+      });
+    }
     
     // Validate required fields
-    if (!couponCode || !discountType || !discountValue) {
+    if (!couponCode) {
       return res.status(400).json({ 
         success: false, 
-        message: 'Required fields: couponCode, discountType, discountValue' 
+        message: 'Coupon code is required' 
       });
     }
-    
-    // Validate discount type
-    if (!['percentage', 'flat'].includes(discountType)) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'discountType must be either "percentage" or "flat"' 
-      });
+
+    // --- PACK coupon validation ---
+    if (type === 'pack') {
+      if (!discountType || !discountValue) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Required fields for pack coupon: discountType, discountValue' 
+        });
+      }
+      if (!['percentage', 'flat'].includes(discountType)) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'discountType must be either "percentage" or "flat"' 
+        });
+      }
+      const discountVal = parseFloat(discountValue);
+      if (isNaN(discountVal) || discountVal <= 0) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Discount value must be a positive number' 
+        });
+      }
+      if (discountType === 'percentage' && discountVal > 100) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Percentage discount cannot exceed 100%' 
+        });
+      }
     }
-    
-    // Validate discount value
-    const discountVal = parseFloat(discountValue);
-    if (isNaN(discountVal) || discountVal <= 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Discount value must be a positive number' 
-      });
-    }
-    
-    if (discountType === 'percentage' && discountVal > 100) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Percentage discount cannot exceed 100%' 
-      });
+
+    // --- COMBO coupon validation ---
+    if (type === 'combo') {
+      if (!fixedComboPrice || parseFloat(fixedComboPrice) <= 0) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Fixed combo price is required and must be a positive number' 
+        });
+      }
+      if (!applicableProducts || !Array.isArray(applicableProducts) || applicableProducts.length < 2) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Combo coupon requires at least 2 applicable products' 
+        });
+      }
+      // Validate that all product IDs exist in PRODUCT_CATALOG
+      const allProducts = [
+        ...PRODUCT_CATALOG.fruits,
+        ...PRODUCT_CATALOG.packs,
+        ...PRODUCT_CATALOG.bowls,
+        ...PRODUCT_CATALOG.refreshments,
+        ...PRODUCT_CATALOG.fastfoods
+      ];
+      for (const pid of applicableProducts) {
+        const found = allProducts.find(p => String(p.id) === String(pid));
+        if (!found) {
+          return res.status(400).json({ 
+            success: false, 
+            message: `Product ID ${pid} not found in catalog` 
+          });
+        }
+      }
     }
     
     // Check if coupon code already exists
@@ -3719,17 +3804,51 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
       });
     }
     
-    // Insert coupon - use only existing columns
+    // Build insert data based on type
+    const insertData = {
+      coupon_code: couponCode.toUpperCase(),
+      coupon_type: type,
+      is_active: true
+    };
+
+    if (type === 'pack') {
+      insertData.product_name = 'Vit C Pack - Solo, Standard Pack - Solo';
+      insertData.product_type = 'pack';
+      insertData.discount_type = discountType;
+      insertData.discount_value = parseFloat(discountValue);
+    } else if (type === 'combo') {
+      // Calculate the actual discount amount for combo (original total - combo price)
+      const allProducts = [
+        ...PRODUCT_CATALOG.fruits,
+        ...PRODUCT_CATALOG.packs,
+        ...PRODUCT_CATALOG.bowls,
+        ...PRODUCT_CATALOG.refreshments,
+        ...PRODUCT_CATALOG.fastfoods
+      ];
+      const comboOriginalTotal = applicableProducts.reduce((sum, pid) => {
+        const product = allProducts.find(p => String(p.id) === String(pid));
+        return sum + (product ? product.price : 0);
+      }, 0);
+      const comboDiscount = comboOriginalTotal - parseFloat(fixedComboPrice);
+
+      insertData.product_name = (applicableProductNames || []).join(', ');
+      insertData.product_type = 'combo';
+      insertData.discount_type = 'combo';
+      insertData.discount_value = Math.max(comboDiscount, 0); // Store actual savings amount (≥0)
+      insertData.applicable_products = applicableProducts.map(String);
+      insertData.applicable_product_names = applicableProductNames || [];
+      insertData.fixed_combo_price = parseFloat(fixedComboPrice);
+    }
+
+    if (endDate) {
+      insertData.end_date = endDate;
+    }
+
+    console.log('Creating coupon with data:', JSON.stringify(insertData, null, 2));
+
     const { data, error } = await supabase
       .from('coupons')
-      .insert([{
-        coupon_code: couponCode.toUpperCase(),
-        product_name: 'Vit C Pack - Solo, Standard Pack - Solo',
-        product_type: 'pack',
-        discount_type: discountType,
-        discount_value: discountVal,
-        is_active: true
-      }])
+      .insert([insertData])
       .select()
       .single();
     
@@ -3803,12 +3922,12 @@ app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), as
 });
 
 // Validate coupon (Customer - used during checkout)
-// Coupons apply ONLY to Solo packs (Vit C Pack - Solo, Standard Pack - Solo)
+// Supports PACK coupons (Solo packs) and COMBO coupons (product combos)
 app.post('/api/coupon/validate', async (req, res) => {
   try {
     const { couponCode, cartItems } = req.body;
     
-    // Solo packs that are eligible for coupons
+    // Solo packs that are eligible for pack coupons
     const SOLO_PACK_NAMES = ['Vit C Pack - Solo', 'Standard Pack - Solo'];
     
     // Validate input
@@ -3858,7 +3977,152 @@ app.post('/api/coupon/validate', async (req, res) => {
         message: 'This coupon is no longer active' 
       });
     }
-    
+
+    // Check expiry date if set
+    if (coupon.end_date) {
+      const now = new Date();
+      const endDate = new Date(coupon.end_date);
+      if (now > endDate) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'This coupon has expired' 
+        });
+      }
+    }
+
+    // Determine coupon type (default to 'pack' for backward compatibility)
+    const couponType = coupon.coupon_type || 'pack';
+
+    // ============================
+    // COMBO COUPON VALIDATION
+    // ============================
+    if (couponType === 'combo') {
+      const comboProductIds = (coupon.applicable_products || []).map(String);
+      const comboProductNames = coupon.applicable_product_names || [];
+      const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
+
+      if (!comboProductIds.length || isNaN(fixedComboPrice)) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'Invalid combo coupon configuration' 
+        });
+      }
+
+      // Verify products from server PRODUCT_CATALOG (don't trust frontend prices)
+      const allCatalogProducts = [
+        ...PRODUCT_CATALOG.fruits,
+        ...PRODUCT_CATALOG.packs,
+        ...PRODUCT_CATALOG.bowls,
+        ...PRODUCT_CATALOG.refreshments,
+        ...PRODUCT_CATALOG.fastfoods
+      ];
+
+      // Build a map of combo product IDs to their server prices
+      const comboProductMap = {};
+      for (const pid of comboProductIds) {
+        const catalogProduct = allCatalogProducts.find(p => String(p.id) === pid);
+        if (!catalogProduct) {
+          return res.status(400).json({ 
+            success: false, 
+            message: 'Combo coupon references invalid product' 
+          });
+        }
+        comboProductMap[pid] = catalogProduct;
+      }
+
+      // Check how many valid combos can be formed from the cart
+      // Each combo needs exactly 1 of each applicable product
+      // Find cart items matching each combo product ID
+      const cartQuantities = {};
+      for (const pid of comboProductIds) {
+        const matchingItem = cartItems.find(item => String(item.id) === pid);
+        cartQuantities[pid] = matchingItem ? (parseInt(matchingItem.quantity) || 1) : 0;
+      }
+
+      // Check if at least one of each product is present
+      const missingProducts = comboProductIds.filter(pid => cartQuantities[pid] === 0);
+      if (missingProducts.length > 0) {
+        const missingNames = missingProducts.map(pid => comboProductMap[pid].name);
+        return res.status(400).json({ 
+          success: false, 
+          message: `Coupon applicable only for ${comboProductNames.join(' + ')} combo. Missing: ${missingNames.join(', ')}` 
+        });
+      }
+
+      // Calculate how many complete combos can be formed
+      const numCombos = Math.min(...comboProductIds.map(pid => cartQuantities[pid]));
+
+      // Calculate the original total for combo products (server prices)
+      const comboOriginalPricePerSet = comboProductIds.reduce((sum, pid) => {
+        return sum + comboProductMap[pid].price;
+      }, 0);
+
+      const comboOriginalTotal = comboOriginalPricePerSet * numCombos;
+      const comboDiscountedTotal = fixedComboPrice * numCombos;
+      const discountAmount = comboOriginalTotal - comboDiscountedTotal;
+
+      // Calculate full cart total using SERVER prices
+      let originalTotal = 0;
+      for (const item of cartItems) {
+        const catalogProduct = allCatalogProducts.find(p => String(p.id) === String(item.id));
+        const serverPrice = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
+        const qty = parseInt(item.quantity) || 1;
+        originalTotal += serverPrice * qty;
+      }
+
+      // The remaining units (beyond combos) are at regular price
+      // e.g., 2 Vit C Bowls + 1 Coconut Juice = 1 combo at ₹189 + 1 extra Vit C Bowl at ₹99
+      const finalTotal = originalTotal - discountAmount;
+
+      const eligibleItems = comboProductIds.map(pid => {
+        const cartItem = cartItems.find(item => String(item.id) === pid);
+        return {
+          id: pid,
+          name: comboProductMap[pid].name,
+          price: comboProductMap[pid].price,
+          quantity: parseInt(cartItem.quantity) || 1
+        };
+      });
+
+      console.log('Combo coupon validation result:', {
+        numCombos,
+        comboOriginalPricePerSet,
+        comboOriginalTotal,
+        comboDiscountedTotal,
+        discountAmount,
+        originalTotal,
+        finalTotal
+      });
+
+      return res.json({
+        success: true,
+        message: `Combo applied! ${numCombos} combo${numCombos > 1 ? 's' : ''} at ₹${fixedComboPrice} each. You save ₹${discountAmount}!`,
+        coupon: {
+          code: coupon.coupon_code,
+          category: 'combo',
+          couponType: 'combo',
+          applicableProducts: comboProductIds,
+          applicableProductNames: comboProductNames,
+          discountType: 'combo',
+          discountValue: fixedComboPrice,
+          fixedComboPrice: fixedComboPrice,
+          numCombos: numCombos
+        },
+        eligibleItems: eligibleItems,
+        pricing: {
+          comboOriginalPricePerSet,
+          comboDiscountedTotal,
+          eligibleTotal: comboOriginalTotal,
+          discountAmount,
+          originalTotal,
+          finalTotal
+        }
+      });
+    }
+
+    // ============================
+    // PACK COUPON VALIDATION (existing logic)
+    // ============================
     // Find all eligible items in cart - ONLY Solo packs
     const eligibleItems = cartItems.filter(item => {
       const itemName = item.name || '';
@@ -3883,9 +4147,18 @@ app.post('/api/coupon/validate', async (req, res) => {
       });
     }
     
-    // Calculate discount for eligible items only
+    // Calculate discount for eligible items only using SERVER prices
+    const allCatalogProductsPack = [
+      ...PRODUCT_CATALOG.fruits,
+      ...PRODUCT_CATALOG.packs,
+      ...PRODUCT_CATALOG.bowls,
+      ...PRODUCT_CATALOG.refreshments,
+      ...PRODUCT_CATALOG.fastfoods
+    ];
+
     const eligibleTotal = eligibleItems.reduce((sum, item) => {
-      const price = parseFloat(item.price) || 0;
+      const catalogProduct = allCatalogProductsPack.find(p => String(p.id) === String(item.id));
+      const price = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
       const quantity = parseInt(item.quantity) || 1;
       return sum + (price * quantity);
     }, 0);
@@ -3902,15 +4175,16 @@ app.post('/api/coupon/validate', async (req, res) => {
     // Ensure discount doesn't exceed eligible total
     discountAmount = Math.min(discountAmount, eligibleTotal);
     
-    // Calculate totals
+    // Calculate totals using server prices
     const originalTotal = cartItems.reduce((sum, item) => {
-      const price = parseFloat(item.price) || 0;
+      const catalogProduct = allCatalogProductsPack.find(p => String(p.id) === String(item.id));
+      const price = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
       const quantity = parseInt(item.quantity) || 1;
       return sum + (price * quantity);
     }, 0);
     const finalTotal = originalTotal - discountAmount;
     
-    console.log('Coupon validation result:', {
+    console.log('Pack coupon validation result:', {
       eligibleItems: eligibleItems.map(i => i.name),
       eligibleTotal,
       discountAmount,
@@ -3924,6 +4198,7 @@ app.post('/api/coupon/validate', async (req, res) => {
       coupon: {
         code: coupon.coupon_code,
         category: 'pack',
+        couponType: 'pack',
         applicableProducts: ['1', '3'],
         applicableProductNames: SOLO_PACK_NAMES,
         discountType: coupon.discount_type,

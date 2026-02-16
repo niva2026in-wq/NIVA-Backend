@@ -2665,20 +2665,42 @@ app.post('/api/payment/create-order', async (req, res) => {
 
 /**
  * ============================================================================
- * SECURE PAYMENT VERIFICATION
+ * SECURE PAYMENT VERIFICATION + ATOMIC ORDER CREATION
  * ============================================================================
  * 
+ * This endpoint verifies the Razorpay payment AND creates the order in one
+ * atomic operation. This prevents the retry bug where verification succeeds
+ * but the separate order-creation call fails (e.g., due to network issues
+ * or React re-renders after a payment.failed event).
+ *
  * SECURITY CHECKS:
- * 1. Verify Razorpay signature using HMAC SHA256
- * 2. Fetch actual payment from Razorpay API
- * 3. Verify paid amount matches the order amount (prevents partial payment)
- * 4. Check for duplicate payment attempts
- * 5. Mark pending order as completed only after all checks pass
+ * 1. Duplicate check by razorpay_payment_id (NOT order_id — one order can
+ *    have multiple payment attempts)
+ * 2. Verify Razorpay signature using HMAC SHA256
+ * 3. Fetch actual payment from Razorpay API & confirm captured/authorized
+ * 4. Verify paid amount matches the pending order amount
+ * 5. Save order ONLY after all checks pass — failed payments are never stored
+ * 6. Send confirmation emails
  * ============================================================================
  */
 app.post('/api/payment/verify', async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    console.log('🔄 [VERIFY] Payment verification request received');
+
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      // Order data sent alongside payment details for atomic creation
+      customer_id,
+      customer_name,
+      customer_email,
+      customer_phone,
+      customer_college,
+      is_subscription,
+      subscription_start_date,
+      subscription_end_date
+    } = req.body;
     
     // ========================================================================
     // VALIDATION: All payment details are required
@@ -2700,7 +2722,9 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     // ========================================================================
-    // CHECK FOR DUPLICATE VERIFICATION (Prevent replay attacks)
+    // STEP 1: CHECK FOR DUPLICATE by razorpay_payment_id (NOT order_id)
+    // One Razorpay order can have multiple payment attempts (retries).
+    // We only use payment_id as the unique reference for the orders table.
     // ========================================================================
     const { data: existingPayment } = await supabase
       .from('orders')
@@ -2709,16 +2733,19 @@ app.post('/api/payment/verify', async (req, res) => {
       .single();
 
     if (existingPayment) {
-      console.error(`SECURITY: Duplicate payment verification attempt: ${razorpay_payment_id}`);
+      console.warn(`⚠️ [VERIFY] Duplicate payment_id detected: ${razorpay_payment_id} (order ${existingPayment.id})`);
       return res.status(409).json({ 
         success: false, 
         message: 'This payment has already been processed.',
-        error_code: 'DUPLICATE_PAYMENT'
+        error_code: 'DUPLICATE_PAYMENT',
+        order_id: existingPayment.id
       });
     }
+
+    console.log(`🔍 [VERIFY] No duplicate found for payment_id: ${razorpay_payment_id}`);
     
     // ========================================================================
-    // SIGNATURE VERIFICATION using HMAC SHA256
+    // STEP 2: SIGNATURE VERIFICATION using HMAC SHA256
     // ========================================================================
     const body = razorpay_order_id + '|' + razorpay_payment_id;
     const generatedSignature = crypto
@@ -2727,25 +2754,26 @@ app.post('/api/payment/verify', async (req, res) => {
       .digest('hex');
     
     if (generatedSignature !== razorpay_signature) {
-      console.error('SECURITY: Invalid payment signature detected');
-      console.error(`Expected: ${generatedSignature}`);
-      console.error(`Received: ${razorpay_signature}`);
+      console.error('🚨 [VERIFY] SECURITY: Invalid payment signature detected');
+      console.error(`  Expected: ${generatedSignature}`);
+      console.error(`  Received: ${razorpay_signature}`);
       return res.status(400).json({ 
         success: false, 
         message: 'Invalid payment signature. Payment verification failed.' 
       });
     }
 
-    console.log(`✅ Signature verified for order: ${razorpay_order_id}`);
+    console.log(`✅ [VERIFY] Signature verified for order: ${razorpay_order_id}`);
     
     // ========================================================================
-    // FETCH PAYMENT FROM RAZORPAY API
+    // STEP 3: FETCH PAYMENT FROM RAZORPAY API
     // ========================================================================
     let payment;
     try {
       payment = await razorpay.payments.fetch(razorpay_payment_id);
+      console.log(`📋 [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
     } catch (fetchError) {
-      console.error('Error fetching payment from Razorpay:', fetchError);
+      console.error('❌ [VERIFY] Error fetching payment from Razorpay:', fetchError.message);
       return res.status(500).json({ 
         success: false, 
         message: 'Could not verify payment with Razorpay. Please contact support.',
@@ -2754,12 +2782,14 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     // ========================================================================
-    // VERIFY PAYMENT STATUS
+    // STEP 4: VERIFY PAYMENT STATUS — only captured/authorized are valid
+    // Failed / pending payments are NEVER saved to the orders table.
     // ========================================================================
     if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      console.error(`SECURITY: Payment status is not valid: ${payment.status}`);
+      console.error(`🚨 [VERIFY] Payment status invalid: ${payment.status}`);
       
       if (payment.status === 'failed') {
+        // Do NOT store anything for failed payments
         return res.status(400).json({
           success: false,
           message: 'Payment failed at gateway. Please try again.',
@@ -2783,13 +2813,14 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     // ========================================================================
-    // VERIFY AMOUNT MATCHES EXPECTED (Critical security check)
+    // STEP 5: FETCH PENDING ORDER & VERIFY AMOUNT
+    // Do NOT filter by status='pending' — a retry for the same razorpay_order_id
+    // should still work even if pending_orders was previously updated.
     // ========================================================================
     const { data: pendingOrder } = await supabase
       .from('pending_orders')
       .select('*')
       .eq('razorpay_order_id', razorpay_order_id)
-      .eq('status', 'pending')
       .single();
 
     if (pendingOrder) {
@@ -2797,9 +2828,9 @@ app.post('/api/payment/verify', async (req, res) => {
       const paidAmountPaise = payment.amount;
 
       if (paidAmountPaise !== expectedAmountPaise) {
-        console.error('SECURITY ALERT: Payment amount mismatch!');
-        console.error(`Expected: ${expectedAmountPaise} paise (₹${pendingOrder.final_amount})`);
-        console.error(`Paid: ${paidAmountPaise} paise (₹${paidAmountPaise / 100})`);
+        console.error('🚨 [VERIFY] SECURITY ALERT: Payment amount mismatch!');
+        console.error(`  Expected: ${expectedAmountPaise} paise (₹${pendingOrder.final_amount})`);
+        console.error(`  Paid: ${paidAmountPaise} paise (₹${paidAmountPaise / 100})`);
         
         // Mark as suspicious
         await supabase
@@ -2828,15 +2859,151 @@ app.post('/api/payment/verify', async (req, res) => {
         })
         .eq('razorpay_order_id', razorpay_order_id);
 
-      console.log(`✅ Payment verified and amount matched: ₹${pendingOrder.final_amount}`);
+      console.log(`✅ [VERIFY] Amount matched: ₹${pendingOrder.final_amount}`);
+    } else {
+      console.warn(`⚠️ [VERIFY] No pending order found for razorpay_order_id: ${razorpay_order_id}. Proceeding with Razorpay amount.`);
+    }
+
+    // ========================================================================
+    // STEP 6: SAVE ORDER TO DATABASE (atomic — in the same request as verify)
+    // This is the critical fix: order is ONLY created here, after ALL checks pass.
+    // Failed payments never reach this point.
+    // ========================================================================
+    const orderItems = pendingOrder
+      ? (typeof pendingOrder.items === 'string' ? pendingOrder.items : JSON.stringify(pendingOrder.items))
+      : '[]';
+    const parsedItems = pendingOrder
+      ? (typeof pendingOrder.items === 'string' ? JSON.parse(pendingOrder.items) : pendingOrder.items)
+      : [];
+    const orderTotal = pendingOrder
+      ? pendingOrder.final_amount
+      : payment.amount / 100;
+
+    // Generate delivery dates if subscription
+    let delivery_dates = [];
+    if (is_subscription && subscription_start_date && subscription_end_date) {
+      const startDate = new Date(subscription_start_date);
+      const endDate = new Date(subscription_end_date);
+      let currentDate = new Date(startDate);
+      let dayNumber = 0;
+      
+      while (currentDate <= endDate) {
+        const isSunday = currentDate.getDay() === 0;
+        if (!isSunday) dayNumber++;
+        
+        delivery_dates.push({
+          date: currentDate.toISOString().split('T')[0],
+          day_number: isSunday ? null : dayNumber,
+          is_sunday: isSunday,
+          status: isSunday ? 'NA' : 'pending',
+          marked_at: null,
+          marked_by: null,
+          email_sent: false
+        });
+        
+        currentDate.setDate(currentDate.getDate() + 1);
+      }
+    }
+
+    // Build coupon data from pending order
+    const couponData = {};
+    if (pendingOrder && pendingOrder.coupon_code) {
+      couponData.coupon_code = pendingOrder.coupon_code;
+      couponData.coupon_discount = pendingOrder.discount_amount;
+      couponData.original_amount = pendingOrder.original_amount;
+    }
+
+    const orderRecord = {
+      customer_id: customer_id || pendingOrder?.customer_id || null,
+      customer_name: customer_name || 'Customer',
+      customer_email: customer_email || '',
+      customer_phone: customer_phone || '',
+      customer_college: customer_college || '',
+      items: orderItems,
+      total_amount: orderTotal,
+      status: 'placed',
+      order_date: new Date().toISOString(),
+      placed_at: new Date().toISOString(),
+      payment_id: razorpay_payment_id,
+      payment_method: 'razorpay',
+      is_subscription: is_subscription || false,
+      subscription_start_date: subscription_start_date || null,
+      subscription_end_date: subscription_end_date || null,
+      delivery_dates: JSON.stringify(delivery_dates),
+      ...couponData
+    };
+
+    const { data: savedOrder, error: orderError } = await supabase
+      .from('orders')
+      .insert([orderRecord])
+      .select()
+      .single();
+
+    if (orderError) {
+      console.error('❌ [VERIFY] Failed to save order to database:', orderError.message);
+      console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
+      return res.status(500).json({ 
+        success: false, 
+        message: 'Payment verified but order creation failed. Please contact support with payment ID: ' + razorpay_payment_id,
+        payment_id: razorpay_payment_id,
+        error: orderError.message
+      });
+    }
+
+    console.log(`✅ [VERIFY] Order saved to database: ${savedOrder.id} | payment_id: ${razorpay_payment_id}`);
+
+    // ========================================================================
+    // STEP 7: SEND CONFIRMATION EMAILS (non-blocking)
+    // ========================================================================
+    const orderData = {
+      orderId: savedOrder.id.slice(0, 8).toUpperCase(),
+      customer_name: customer_name || 'Customer',
+      customer_email: customer_email || '',
+      customer_phone: customer_phone || '',
+      customer_college: customer_college || '',
+      total_amount: orderTotal,
+      items: parsedItems,
+      payment_method: 'razorpay',
+      partner_phone: 'Contact Soon'
+    };
+
+    if (is_subscription && subscription_start_date && subscription_end_date) {
+      const packName = parsedItems.map(i => i.name).join(', ');
+      const totalDeliveryDays = delivery_dates.filter(d => !d.is_sunday).length;
+      const firstDeliveryDate = delivery_dates.find(d => !d.is_sunday);
+      
+      const subscriptionEmailData = {
+        ...orderData,
+        pack_name: packName,
+        start_date: new Date(subscription_start_date).toLocaleDateString('en-IN', { 
+          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
+        }),
+        end_date: new Date(subscription_end_date).toLocaleDateString('en-IN', { 
+          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
+        }),
+        first_delivery_date: firstDeliveryDate ? new Date(firstDeliveryDate.date).toLocaleDateString('en-IN', { 
+          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
+        }) : 'Soon',
+        total_days: totalDeliveryDays
+      };
+      
+      sendSubscriptionEmail('subscriptionStarted', subscriptionEmailData).catch(emailError => {
+        console.error('⚠️ [VERIFY] Subscription email failed:', emailError.message);
+      });
+    } else {
+      sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
+        console.error('⚠️ [VERIFY] Order email failed:', emailError.message);
+      });
     }
     
     // ========================================================================
-    // RETURN SUCCESS with verified payment details
+    // STEP 8: RETURN SUCCESS with created order
     // ========================================================================
+    console.log(`🎉 [VERIFY] Complete — Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
+
     return res.json({
       success: true,
-      message: 'Payment verified successfully',
+      message: 'Payment verified and order created successfully',
       payment: {
         id: razorpay_payment_id,
         order_id: razorpay_order_id,
@@ -2845,8 +3012,9 @@ app.post('/api/payment/verify', async (req, res) => {
         status: payment.status,
         method: payment.method
       },
+      order: savedOrder,
       pendingOrder: pendingOrder ? {
-        items: JSON.parse(pendingOrder.items),
+        items: parsedItems,
         originalAmount: pendingOrder.original_amount,
         discount: pendingOrder.discount_amount,
         finalAmount: pendingOrder.final_amount,
@@ -2855,10 +3023,11 @@ app.post('/api/payment/verify', async (req, res) => {
     });
     
   } catch (error) {
-    console.error('❌ Error verifying payment:', error);
+    console.error('❌ [VERIFY] Unhandled error:', error.message);
+    console.error('  Stack:', error.stack);
     res.status(500).json({ 
       success: false, 
-      message: 'Failed to verify payment', 
+      message: 'Failed to verify payment. Please contact support.', 
       error: error.message 
     });
   }
@@ -2941,7 +3110,7 @@ app.post('/api/payment/webhook', express.raw({ type: 'application/json' }), asyn
   }
 });
 
-// Create Order
+// Create Order (backward-compatible fallback — primary flow now uses /api/payment/verify)
 app.post('/api/orders', async (req, res) => {
   try {
     const { 
@@ -2976,6 +3145,21 @@ app.post('/api/orders', async (req, res) => {
     
     if (!customer_id || !items || !total_amount) {
       return res.status(400).json({ success: false, message: 'Missing required fields' });
+    }
+
+    // Duplicate guard: if payment_id exists, check if order was already created
+    // (e.g., by the /api/payment/verify endpoint)
+    if (payment_id) {
+      const { data: existingOrder } = await supabase
+        .from('orders')
+        .select('id')
+        .eq('payment_id', payment_id)
+        .single();
+
+      if (existingOrder) {
+        console.log(`ℹ️ Order already exists for payment_id ${payment_id} — returning existing order`);
+        return res.json({ success: true, order: existingOrder, duplicate: true });
+      }
     }
 
     // Ensure items is properly formatted (handle both array and string)

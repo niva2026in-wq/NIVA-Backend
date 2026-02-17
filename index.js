@@ -160,6 +160,66 @@ const supabase = createClient(
 );
 
 // ========================================
+// DELIVERY SLOT CONFIGURATION & VALIDATION
+// ========================================
+const DELIVERY_SLOTS = {
+  SLOT_12_2: '12:00 PM - 2:00 PM',
+  SLOT_630_9: '6:30 PM - 9:00 PM'
+};
+
+const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9];
+
+/**
+ * Validate delivery slot against cart items.
+ *
+ * BUSINESS RULE (fruit-based restriction):
+ *   If the cart contains ANY fruit item AND the selected slot is 12–2 → reject.
+ *   Fruit + FastFood mixed cart → still rejected for 12–2 (fruit presence is the gate).
+ *   FastFood-only cart → both slots allowed.
+ *
+ * Returns { valid: true } or { valid: false, message: '...' }
+ */
+const validateDeliverySlot = (deliverySlot, cartItems) => {
+  if (!deliverySlot || !VALID_DELIVERY_SLOTS.includes(deliverySlot)) {
+    return { valid: false, message: 'Invalid delivery slot. Please select a valid slot.' };
+  }
+
+  if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+    return { valid: false, message: 'Cart is empty.' };
+  }
+
+  // Check if any item is a fruit
+  const hasFruit = cartItems.some(item => {
+    const itemType = (item.productType || item.type || '').toLowerCase();
+    return itemType === 'fruit';
+  });
+
+  // If cart contains any fruit, the 12–2 slot is not permitted
+  if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && hasFruit) {
+    return {
+      valid: false,
+      message: 'The 12:00 PM - 2:00 PM slot is not available for orders containing fruit items. Please select the 6:30 PM - 9:00 PM slot.'
+    };
+  }
+
+  return { valid: true };
+};
+
+/**
+ * Validate delivery date is present and reasonable
+ */
+const validateDeliveryDate = (deliveryDate) => {
+  if (!deliveryDate) {
+    return { valid: false, message: 'Delivery date is required.' };
+  }
+  const date = new Date(deliveryDate);
+  if (isNaN(date.getTime())) {
+    return { valid: false, message: 'Invalid delivery date.' };
+  }
+  return { valid: true };
+};
+
+// ========================================
 // PRODUCT CATALOG - SERVER-SIDE PRICE SOURCE
 // ========================================
 // This is the authoritative price list. All prices MUST come from here.
@@ -2386,7 +2446,7 @@ app.get('/api/payment/test', async (req, res) => {
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
 app.post('/api/payment/create-order', async (req, res) => {
   try {
-    const { cartItems, couponCode, customerId } = req.body;
+    const { cartItems, couponCode, customerId, deliverySlot, deliveryDate } = req.body;
     
     // ========================================================================
     // VALIDATION: Ensure cart items exist and have required fields
@@ -2396,6 +2456,27 @@ app.post('/api/payment/create-order', async (req, res) => {
       return res.status(400).json({ 
         success: false, 
         message: 'Invalid cart items. Please refresh and try again.' 
+      });
+    }
+
+    // ========================================================================
+    // VALIDATION: Delivery slot is required and must be valid for cart items
+    // ========================================================================
+    const slotValidation = validateDeliverySlot(deliverySlot, cartItems);
+    if (!slotValidation.valid) {
+      console.error('SECURITY: Invalid delivery slot:', deliverySlot);
+      return res.status(400).json({
+        success: false,
+        message: slotValidation.message
+      });
+    }
+
+    const dateValidation = validateDeliveryDate(deliveryDate);
+    if (!dateValidation.valid) {
+      console.error('SECURITY: Invalid delivery date:', deliveryDate);
+      return res.status(400).json({
+        success: false,
+        message: dateValidation.message
       });
     }
 
@@ -2616,6 +2697,8 @@ app.post('/api/payment/create-order', async (req, res) => {
         discount_amount: discountAmount,
         final_amount: finalAmount,
         coupon_code: appliedCoupon?.code || null,
+        delivery_slot: deliverySlot,
+        delivery_date: deliveryDate,
         status: 'pending',
         created_at: new Date().toISOString(),
         expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min expiry
@@ -2926,6 +3009,8 @@ app.post('/api/payment/verify', async (req, res) => {
       placed_at: new Date().toISOString(),
       payment_id: razorpay_payment_id,
       payment_method: 'razorpay',
+      delivery_slot: pendingOrder?.delivery_slot || null,
+      delivery_date: pendingOrder?.delivery_date || null,
       is_subscription: is_subscription || false,
       subscription_start_date: subscription_start_date || null,
       subscription_end_date: subscription_end_date || null,
@@ -3125,6 +3210,8 @@ app.post('/api/orders', async (req, res) => {
       order_date,
       payment_id,
       payment_method,
+      delivery_slot,
+      delivery_date,
       is_subscription,
       subscription_start_date,
       subscription_end_date
@@ -3210,6 +3297,8 @@ app.post('/api/orders', async (req, res) => {
         placed_at: new Date().toISOString(),
         payment_id: payment_id || null,
         payment_method: payment_method || null,
+        delivery_slot: delivery_slot || null,
+        delivery_date: delivery_date || null,
         is_subscription: is_subscription || false,
         subscription_start_date: subscription_start_date || null,
         subscription_end_date: subscription_end_date || null,

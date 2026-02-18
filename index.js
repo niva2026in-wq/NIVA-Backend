@@ -521,9 +521,10 @@ const getNivaEmailFooter = () => {
                 </div>
                 
                 <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 5px 0;">📞 For any queries or issues, feel free to contact our partner:</p>
-                  <p style="margin: 0; font-weight: bold;">Supreet Kothuri</p>
-                  <p style="margin: 0; font-weight: bold;">9392178949</p>
+                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us! 💚</p>
+                  <p style="margin: 0 0 5px 0;">📞 The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
+                  <p style="margin: 0 0 5px 0;">🍎 The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
+                  <p style="margin: 0 0 0 0;">💳 For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
                 </div>
                 
                 <p style="text-align: center; color: #6B7280; margin: 15px 0 5px 0;">Thank you for choosing <strong>NIVA</strong></p>
@@ -837,9 +838,10 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">📞 Delivery Partner Contact</h3>
-                <p><strong>Supreet Kothuri</strong></p>
-                <p>9392178949</p>
+                <h3 style="margin-top: 0; color: #111;">📞 Delivery Partner Contacts</h3>
+                <p>📞 The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
+                <p>🍎 The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
+                <p>💳 For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
               </div>
               
               <p>Please keep your phone available.</p>

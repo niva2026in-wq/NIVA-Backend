@@ -6,6 +6,7 @@ const { createClient } = require('@supabase/supabase-js');
 const nodemailer = require('nodemailer');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 
 dotenv.config();
 
@@ -229,11 +230,11 @@ const validateDeliveryDate = (deliveryDate) => {
 const PRODUCT_CATALOG = {
   fruits: [
     { id: 1, name: 'Apple', price: 69, type: 'fruit', image: '/fruits/apple.png' },
-    { id: 2, name: 'Amla', price: 80, type: 'fruit', image: '/fruits/amla.png' },
+    { id: 2, name: 'Amla', price: 80, type: 'fruit', image: '/fruits/amla.png', outOfStock: true },
     { id: 3, name: 'Black Grapes', price: 39, type: 'fruit', image: '/fruits/blackgrapes.png' },
     { id: 4, name: 'Green Grapes', price: 69, type: 'fruit', image: '/fruits/greengrapes.png' },
     { id: 5, name: 'Guava', price: 39, type: 'fruit', image: '/fruits/guava.png' },
-    { id: 6, name: 'Kiwi', price: 89, type: 'fruit', image: '/fruits/kiwi.png' },
+    { id: 6, name: 'Kiwi', price: 89, type: 'fruit', image: '/fruits/kiwi.png', outOfStock: true },
     { id: 7, name: 'Oranges', price: 49, type: 'fruit', image: '/fruits/oranges.png' },
     { id: 8, name: 'Papaya', price: 49, type: 'fruit', image: '/fruits/papaya.png' },
     { id: 9, name: 'Pineapple', price: 49, type: 'fruit', image: '/fruits/Pineapple.png' }
@@ -255,24 +256,24 @@ const PRODUCT_CATALOG = {
   ],
   fastfoods: [
     // Biryani
-    { id: 301, name: 'Dum Biryani', price: 119, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
-    { id: 302, name: 'Fry Biryani', price: 129, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
-    { id: 303, name: 'Biryani Combo', price: 139, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
-    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 119, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
+    { id: 301, name: 'Dum Biryani', price: 129, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
+    { id: 302, name: 'Fry Biryani', price: 139, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
+    { id: 303, name: 'Biryani Combo', price: 149, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
+    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
-    { id: 305, name: 'Chicken Fried Rice', price: 89, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
-    { id: 306, name: 'Egg Fried Rice', price: 79, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
-    { id: 307, name: 'Veg Fried Rice', price: 69, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
-    { id: 308, name: 'Veg Manchurian Fried Rice', price: 79, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
+    { id: 305, name: 'Chicken Fried Rice', price: 99, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
+    { id: 306, name: 'Egg Fried Rice', price: 89, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
+    { id: 307, name: 'Veg Fried Rice', price: 79, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
+    { id: 308, name: 'Veg Manchurian Fried Rice', price: 89, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
     // Noodles
-    { id: 309, name: 'Chicken Noodles', price: 89, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
-    { id: 310, name: 'Egg Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
-    { id: 311, name: 'Veg Manchurian Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
-    { id: 312, name: 'Veg Noodles', price: 69, originalPrice: 80, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
+    { id: 309, name: 'Chicken Noodles', price: 99, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
+    { id: 310, name: 'Egg Noodles', price: 89, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
+    { id: 311, name: 'Veg Manchurian Noodles', price: 89, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
+    { id: 312, name: 'Veg Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
     // Starters
-    { id: 313, name: 'Chicken Manchurian', price: 169, originalPrice: 200, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
-    { id: 314, name: 'Chilli Chicken', price: 169, originalPrice: 200, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
-    { id: 315, name: 'Veg Manchurian', price: 69, originalPrice: 89, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' }
+    { id: 313, name: 'Chicken Manchurian', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
+    { id: 314, name: 'Chilli Chicken', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
+    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' }
   ]
 };
 
@@ -1662,7 +1663,7 @@ app.post('/api/admin/verify-otp', async (req, res) => {
   }
 });
 
-// Partner Login (Database check)
+// Partner Login (Database check with bcrypt)
 app.post('/api/partner/login', async (req, res) => {
   try {
     const { phone, password } = req.body;
@@ -1675,7 +1676,6 @@ app.post('/api/partner/login', async (req, res) => {
       .from('partners')
       .select('*')
       .eq('phone', phone)
-      .eq('password', password)
       .maybeSingle();
     
     if (error) {
@@ -1683,8 +1683,29 @@ app.post('/api/partner/login', async (req, res) => {
       return res.status(500).json({ success: false, message: 'Login failed' });
     }
     
-    if (partner) {
-      res.json({ success: true, message: 'Login successful', role: 'partner', partner });
+    if (!partner) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+
+    // Check if partner is active
+    if (partner.active === false) {
+      return res.status(401).json({ success: false, message: 'Account is deactivated. Contact admin.' });
+    }
+
+    // Compare password - support both bcrypt hashed and plain text (legacy)
+    let passwordMatch = false;
+    if (partner.password.startsWith('$2')) {
+      // bcrypt hashed password
+      passwordMatch = await bcrypt.compare(password, partner.password);
+    } else {
+      // Plain text password (legacy support)
+      passwordMatch = (partner.password === password);
+    }
+
+    if (passwordMatch) {
+      // Don't expose password in response
+      const { password: _, ...partnerData } = partner;
+      res.json({ success: true, message: 'Login successful', role: 'partner', partner: partnerData });
     } else {
       res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
@@ -1714,6 +1735,7 @@ app.get('/api/admin/partners', authenticateToken, requireRole('admin'), async (r
 
 // Create partner (Admin)
 // SECURITY: Protected - Only authenticated Admins can create partners
+// Creates both Supabase Auth user and partners table entry
 app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { name, phone, password } = req.body;
@@ -1732,16 +1754,55 @@ app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (
     if (existing) {
       return res.status(400).json({ success: false, message: 'Partner with this phone already exists' });
     }
-    
-    const { data, error } = await supabase
+
+    // Create Supabase Auth user — Supabase handles password hashing internally
+    const partnerEmail = `${phone}@partner.com`;
+    const { data: authData, error: authError } = await supabase.auth.admin.createUser({
+      email: partnerEmail,
+      password: password, // Plain text — Supabase hashes internally
+      email_confirm: true,
+      user_metadata: { name, phone, role: 'partner' },
+      app_metadata: { role: 'partner' }
+    });
+
+    if (authError) {
+      console.error('Error creating Supabase Auth user for partner:', authError);
+      return res.status(500).json({ success: false, message: 'Failed to create partner auth account' });
+    }
+
+    // Insert into partners table (try with supabase_id, fallback without)
+    const insertData = { 
+      name, 
+      phone, 
+      password: password, // Plain text for legacy backend route
+      hide_prices: false,
+      lunch_slot_active: true,
+      evening_slot_active: true,
+      active: true,
+      role: 'partner'
+    };
+
+    let data, error;
+    ({ data, error } = await supabase
       .from('partners')
-      .insert([{ name, phone, password }])
+      .insert([{ ...insertData, supabase_id: authData.user.id }])
       .select()
-      .single();
+      .single());
+
+    if (error && error.message && error.message.includes('supabase_id')) {
+      // Column doesn't exist yet — insert without it
+      ({ data, error } = await supabase
+        .from('partners')
+        .insert([insertData])
+        .select()
+        .single());
+    }
     
     if (error) throw error;
     
-    res.json({ success: true, partner: data });
+    // Don't expose password in response
+    const { password: _, ...partnerData } = data;
+    res.json({ success: true, partner: partnerData });
   } catch (error) {
     console.error('Error creating partner:', error);
     res.status(500).json({ success: false, message: 'Failed to create partner' });
@@ -1793,6 +1854,112 @@ app.delete('/api/admin/partners/:id', authenticateToken, requireRole('admin'), a
   } catch (error) {
     console.error('Error deleting partner:', error);
     res.status(500).json({ success: false, message: 'Failed to delete partner' });
+  }
+});
+
+// ========================================
+// PARTNER PROFILE & SLOT CONTROL APIs
+// ========================================
+
+// Get partner profile by phone (for partner dashboard)
+app.get('/api/partner/profile', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
+  try {
+    const userPhone = req.user.user_metadata?.phone || req.query.phone;
+    
+    if (!userPhone) {
+      return res.status(400).json({ success: false, message: 'Phone number required' });
+    }
+
+    const { data: partner, error } = await supabase
+      .from('partners')
+      .select('id, name, phone, hide_prices, lunch_slot_active, evening_slot_active, active, role, created_at')
+      .eq('phone', userPhone)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (!partner) {
+      return res.status(404).json({ success: false, message: 'Partner not found' });
+    }
+
+    res.json({ success: true, partner });
+  } catch (error) {
+    console.error('Error fetching partner profile:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch partner profile' });
+  }
+});
+
+// Update partner slot control (Partner toggles slots on/off)
+app.put('/api/partner/slot-control', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
+  try {
+    const userPhone = req.user.user_metadata?.phone || req.body.phone;
+    const { lunchSlotActive, eveningSlotActive } = req.body;
+    
+    if (!userPhone) {
+      return res.status(400).json({ success: false, message: 'Phone number required' });
+    }
+
+    const updateData = {};
+    if (typeof lunchSlotActive === 'boolean') updateData.lunch_slot_active = lunchSlotActive;
+    if (typeof eveningSlotActive === 'boolean') updateData.evening_slot_active = eveningSlotActive;
+
+    if (Object.keys(updateData).length === 0) {
+      return res.status(400).json({ success: false, message: 'No slot control data provided' });
+    }
+
+    const { data, error } = await supabase
+      .from('partners')
+      .update(updateData)
+      .eq('phone', userPhone)
+      .select('id, name, phone, lunch_slot_active, evening_slot_active')
+      .single();
+
+    if (error) throw error;
+
+    console.log(`✅ Slot control updated for ${userPhone}:`, updateData);
+    res.json({ success: true, partner: data, message: 'Slot availability updated successfully' });
+  } catch (error) {
+    console.error('Error updating slot control:', error);
+    res.status(500).json({ success: false, message: 'Failed to update slot control' });
+  }
+});
+
+// Get slot availability (Public - for customer checkout)
+app.get('/api/slot-availability', async (req, res) => {
+  try {
+    // Get all active partners and their slot controls
+    const { data: partners, error } = await supabase
+      .from('partners')
+      .select('lunch_slot_active, evening_slot_active')
+      .eq('active', true);
+
+    if (error) throw error;
+
+    // A slot is available if ANY active partner has it enabled
+    // If no partners exist or no active partners, default to both slots active
+    let lunchSlotActive = true;
+    let eveningSlotActive = true;
+
+    if (partners && partners.length > 0) {
+      // If ANY partner has the slot disabled, disable it for customers
+      // (Business rule: partner controls slot availability)
+      lunchSlotActive = partners.some(p => p.lunch_slot_active !== false);
+      eveningSlotActive = partners.some(p => p.evening_slot_active !== false);
+    }
+
+    res.json({
+      success: true,
+      slots: {
+        lunchSlotActive,
+        eveningSlotActive
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching slot availability:', error);
+    res.json({
+      success: true,
+      slots: { lunchSlotActive: true, eveningSlotActive: true }
+    });
   }
 });
 
@@ -2480,6 +2647,46 @@ app.post('/api/payment/create-order', async (req, res) => {
       });
     }
 
+    // ========================================================================
+    // VALIDATION: Check if partner has the selected slot active
+    // ========================================================================
+    try {
+      const { data: activePartners } = await supabase
+        .from('partners')
+        .select('lunch_slot_active, evening_slot_active')
+        .eq('active', true);
+
+      if (activePartners && activePartners.length > 0) {
+        const isLunchSlot = deliverySlot === DELIVERY_SLOTS.SLOT_12_2;
+        const isEveningSlot = deliverySlot === DELIVERY_SLOTS.SLOT_630_9;
+
+        if (isLunchSlot) {
+          const anyPartnerHasLunch = activePartners.some(p => p.lunch_slot_active !== false);
+          if (!anyPartnerHasLunch) {
+            return res.status(400).json({
+              success: false,
+              message: 'The selected time slot is currently unavailable. The owner has stopped taking orders. Please try another slot or come tomorrow.',
+              error_code: 'SLOT_UNAVAILABLE'
+            });
+          }
+        }
+
+        if (isEveningSlot) {
+          const anyPartnerHasEvening = activePartners.some(p => p.evening_slot_active !== false);
+          if (!anyPartnerHasEvening) {
+            return res.status(400).json({
+              success: false,
+              message: 'The selected time slot is currently unavailable. The owner has stopped taking orders. Please try another slot or come tomorrow.',
+              error_code: 'SLOT_UNAVAILABLE'
+            });
+          }
+        }
+      }
+    } catch (slotError) {
+      console.error('Error checking slot availability:', slotError);
+      // Continue with order if slot check fails (fail-open for availability)
+    }
+
     // Validate each cart item has required fields
     for (const item of cartItems) {
       if (!item.id || !item.quantity || item.quantity < 1) {
@@ -2534,6 +2741,15 @@ app.post('/api/payment/create-order', async (req, res) => {
         return res.status(400).json({ 
           success: false, 
           message: `Product "${cartItem.name || cartItem.id}" not found in catalog. Please refresh your cart.` 
+        });
+      }
+
+      // SECURITY: Check if product is out of stock
+      if (productData.outOfStock) {
+        console.error(`SECURITY: Out of stock product in cart - ${productData.name}`);
+        return res.status(400).json({
+          success: false,
+          message: `"${productData.name}" is currently out of stock and cannot be ordered. Please remove it from your cart.`
         });
       }
 

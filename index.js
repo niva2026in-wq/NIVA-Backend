@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const compression = require('compression');
 const dotenv = require('dotenv');
 const bodyParser = require('body-parser');
 const { createClient } = require('@supabase/supabase-js');
@@ -88,10 +89,33 @@ const securityHeaders = (req, res, next) => {
 
 // Middleware
 app.use(cors(corsOptions));
+app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
 app.use(bodyParser.json({ limit: '10kb' })); // Limit body size for security
 app.use(bodyParser.urlencoded({ extended: true, limit: '10kb' }));
+
+// Static asset caching - serve with 30-day browser cache
+app.use(express.static('public', {
+  maxAge: '30d',
+  etag: true,
+  lastModified: true,
+  immutable: true
+}));
+
+// API response caching headers for GET product endpoints
+app.use('/api/products', (req, res, next) => {
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=300');
+  }
+  next();
+});
+app.use('/api/subscription-settings', (req, res, next) => {
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+  }
+  next();
+});
 
 // Input Validation & Sanitization Helpers
 const sanitizeString = (str) => {
@@ -252,7 +276,10 @@ const PRODUCT_CATALOG = {
     { id: 104, name: 'Standard Bowl - Duo', price: 159, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
   ],
   refreshments: [
-    { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' }
+    { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' },
+    { id: 202, name: 'Lassi Luxe', price: 59, type: 'refreshment', image: '/refreshments/lassi-luxe.png' },
+    { id: 203, name: 'Mohabbat Ka Sharbat', price: 79, type: 'refreshment', image: '/refreshments/mohabbat-ka-sharbat.png' },
+    { id: 204, name: 'Zafrani Badam', price: 69, type: 'refreshment', image: '/refreshments/zafrani-badam.png' }
   ],
   fastfoods: [
     // Biryani
@@ -273,7 +300,8 @@ const PRODUCT_CATALOG = {
     // Starters
     { id: 313, name: 'Chicken Manchurian', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
     { id: 314, name: 'Chilli Chicken', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
-    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' }
+    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' },
+    { id: 316, name: 'Chicken Haleem', price: 199, originalPrice: 299, type: 'fastfood', category: 'Specials', image: '/Haleem/Haleem.png' }
   ]
 };
 

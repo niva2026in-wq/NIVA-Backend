@@ -2,17 +2,23 @@
   "version": 2,
   "builds": [
     {
+      "src": "api/payment/webhook.js",
+      "use": "@vercel/node"
+    },
+    {
       "src": "index.js",
       "use": "@vercel/node"
     }
   ],
   "routes": [
     {
+      "src": "/api/payment/webhook",
+      "methods": ["POST", "OPTIONS"],
+      "dest": "api/payment/webhook.js"
+    },
+    {
       "src": "/(.*)",
       "dest": "index.js"
     }
-  ],
-  "env": {
-    "PORT": "5000"
-  }
+  ]
 }

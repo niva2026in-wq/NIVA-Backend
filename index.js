@@ -92,13 +92,19 @@ app.use(cors(corsOptions));
 app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
-app.use(bodyParser.json({
-  limit: '10kb',
-  verify: (req, res, buf) => {
-    // Preserve raw body buffer for Razorpay webhook signature verification
-    req.rawBody = buf;
-  }
-}));
+
+// ─── RAW BODY for Razorpay webhook signature verification ───────────────
+// express.raw() MUST be registered BEFORE bodyParser.json() so the webhook
+// route receives req.body as a Buffer (untouched bytes). body-parser then
+// sees req._body === true and skips re-parsing.
+app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
+
+// JSON parsing for every OTHER route (webhook is excluded via _body flag)
+app.use((req, res, next) => {
+  // Double-guard: never JSON-parse the webhook route
+  if (req.originalUrl === '/api/payment/webhook') return next();
+  bodyParser.json({ limit: '10kb' })(req, res, next);
+});
 app.use(bodyParser.urlencoded({ extended: true, limit: '10kb' }));
 
 // Static asset caching - serve with 30-day browser cache
@@ -3884,13 +3890,17 @@ app.post('/api/payment/webhook', async (req, res) => {
       return res.status(400).json({ error: 'Missing signature' });
     }
     
-    // Verify webhook signature using the raw body (preserved by bodyParser verify callback)
-    const rawBody = req.rawBody;
+    // ── Obtain raw bytes ─────────────────────────────────────────────────
+    // express.raw() middleware (registered before body-parser) sets req.body
+    // to a Buffer. Fall back to req.rawBody for local dev / non-Vercel envs.
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : (req.rawBody || null);
     if (!rawBody) {
-      console.error('🚨 [WEBHOOK] Raw body not available for signature verification');
+      console.error('🚨 [WEBHOOK] Raw body not available — bodyParser may have consumed it');
+      console.error('  req.body type:', typeof req.body, '| req.rawBody:', !!req.rawBody);
       return res.status(500).json({ error: 'Raw body not available' });
     }
 
+    // ── HMAC-SHA256 verification ─────────────────────────────────────────
     const expectedSignature = crypto
       .createHmac('sha256', webhookSecret)
       .update(rawBody)
@@ -3898,12 +3908,15 @@ app.post('/api/payment/webhook', async (req, res) => {
     
     if (receivedSignature !== expectedSignature) {
       console.error('🚨 [WEBHOOK] Invalid signature — potential fraud attempt');
+      console.error('  received:', receivedSignature.substring(0, 12) + '...');
+      console.error('  expected:', expectedSignature.substring(0, 12) + '...');
       return res.status(400).json({ error: 'Invalid signature' });
     }
     
-    // Process webhook event
-    const event = req.body.event;
-    const payload = req.body.payload;
+    // ── Parse body (may be Buffer or already-parsed object) ──────────────
+    const body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
+    const event = body.event;
+    const payload = body.payload;
     
     console.log(`🔔 [WEBHOOK] Event received: ${event}`);
     
@@ -6819,3 +6832,7 @@ app.use('/api/*', (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
+
+// ─── Vercel serverless export ───────────────────────────────────────────
+// Required for @vercel/node builder to route requests to Express
+module.exports = app;

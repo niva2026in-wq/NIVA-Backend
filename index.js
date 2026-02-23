@@ -3252,7 +3252,7 @@ app.post('/api/payment/verify', async (req, res) => {
       .from('orders')
       .select('id, payment_id')
       .eq('payment_id', razorpay_payment_id)
-      .single();
+      .maybeSingle();
 
     if (existingPayment) {
       // Fetch full order data so frontend can proceed normally
@@ -3504,6 +3504,15 @@ app.post('/api/payment/verify', async (req, res) => {
       console.error('  Error details:', orderError.details);
       console.error('  Error hint:', orderError.hint);
 
+      // Check if it's a duplicate (unique constraint on payment_id)
+      if (orderError.code === '23505') {
+        const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
+        if (dupOrder) {
+          console.log(`✅ [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
+          return res.json({ success: true, message: 'Order already exists', duplicate: true, order: dupOrder });
+        }
+      }
+
       // Attempt 2: Minimal record without optional columns
       console.log('🔄 [VERIFY] Retrying with minimal columns...');
       const minimalRecord = {
@@ -3538,12 +3547,24 @@ app.post('/api/payment/verify', async (req, res) => {
 
       if (orderError) {
         console.error('❌ [VERIFY] MINIMAL insert also failed:', orderError.message);
-        console.error('  Error code:', orderError.code);
-        console.error('  Error details:', orderError.details);
-        console.error('  Error hint:', orderError.hint);
+
+        // Attempt 3: Bare minimum
+        console.log('🔄 [VERIFY] Trying bare minimum record...');
+        const bareMinimum = {
+          items: orderItems,
+          total_amount: orderTotal,
+          status: 'placed',
+          payment_id: razorpay_payment_id,
+          payment_method: 'razorpay'
+        };
+        const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
+        savedOrder = result3.data;
+        orderError = result3.error;
+        if (orderError) {
+          console.error('❌ [VERIFY] BARE MINIMUM insert also failed:', orderError.message);
+        }
       } else {
-        console.log('✅ [VERIFY] Minimal insert succeeded — some optional columns may be missing in DB schema.');
-        console.log('  ⚠️ MIGRATION NEEDED: Run delivery_slot_migration.sql and security_migration.sql in Supabase SQL Editor');
+        console.log('✅ [VERIFY] Minimal insert succeeded — run CRITICAL_MIGRATION.sql for full schema.');
       }
     }
 
@@ -3694,7 +3715,7 @@ app.post('/api/payment/recover', async (req, res) => {
         .from('orders')
         .select('*')
         .eq('payment_id', razorpay_payment_id)
-        .single();
+        .maybeSingle();
 
       if (existingOrder) {
         console.log(`✅ [RECOVER] Order already exists: ${existingOrder.id}`);
@@ -3738,11 +3759,11 @@ app.post('/api/payment/recover', async (req, res) => {
       .from('orders')
       .select('id')
       .eq('payment_id', payment.id)
-      .single();
+      .maybeSingle();
 
     if (raceCheck) {
       console.log(`✅ [RECOVER] Order was created between checks: ${raceCheck.id}`);
-      const { data: fullOrder } = await supabase.from('orders').select('*').eq('id', raceCheck.id).single();
+      const { data: fullOrder } = await supabase.from('orders').select('*').eq('id', raceCheck.id).maybeSingle();
       return res.json({ success: true, order: fullOrder, recovered: false, message: 'Order already exists' });
     }
 
@@ -3752,7 +3773,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .from('pending_orders')
       .select('*')
       .eq('razorpay_order_id', effectiveOrderId)
-      .single();
+      .maybeSingle();
 
     if (!pendingOrder) {
       console.error(`❌ [RECOVER] No pending_order found for ${effectiveOrderId}`);
@@ -3815,14 +3836,57 @@ app.post('/api/payment/recover', async (req, res) => {
 
     console.log('📦 [RECOVER] Order record payload:', JSON.stringify(orderRecord, null, 2));
 
-    const { data: savedOrder, error: orderError } = await supabase
-      .from('orders')
-      .insert([orderRecord])
-      .select()
-      .single();
+    // ── Fault-tolerant insert: full → minimal → bare minimum ──────
+    let savedOrder = null;
+    let orderError = null;
+
+    // Attempt 1: Full record
+    const result1 = await supabase.from('orders').insert([orderRecord]).select().single();
+    savedOrder = result1.data;
+    orderError = result1.error;
 
     if (orderError) {
-      console.error(`❌ [RECOVER] Failed to create order: ${orderError.message}`);
+      console.error(`⚠️ [RECOVER] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
+
+      // Check duplicate via constraint
+      if (orderError.code === '23505') {
+        const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', payment.id).maybeSingle();
+        if (dupOrder) {
+          console.log(`✅ [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
+          return res.json({ success: true, order: dupOrder, recovered: false, message: 'Order already exists' });
+        }
+      }
+
+      // Attempt 2: Minimal record
+      console.log('🔄 [RECOVER] Retrying with minimal columns...');
+      const minimalRecord = {
+        customer_id: orderRecord.customer_id,
+        customer_name: orderRecord.customer_name || 'Customer',
+        customer_email: orderRecord.customer_email || '',
+        customer_phone: orderRecord.customer_phone || '',
+        items: orderRecord.items,
+        total_amount: orderRecord.total_amount,
+        status: 'placed',
+        order_date: new Date().toISOString(),
+        placed_at: new Date().toISOString(),
+        payment_id: payment.id,
+        payment_method: 'razorpay'
+      };
+      const result2 = await supabase.from('orders').insert([minimalRecord]).select().single();
+      savedOrder = result2.data;
+      orderError = result2.error;
+
+      if (orderError) {
+        console.error(`❌ [RECOVER] Minimal insert also failed: ${orderError.message}`);
+        const bareMinimum = { items: orderRecord.items, total_amount: orderRecord.total_amount, status: 'placed', payment_id: payment.id, payment_method: 'razorpay' };
+        const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
+        savedOrder = result3.data;
+        orderError = result3.error;
+      }
+    }
+
+    if (orderError) {
+      console.error(`❌ [RECOVER] ALL insert attempts failed: ${orderError.message}`);
       return res.status(500).json({
         success: false,
         message: 'Recovery failed. Please contact support with payment ID: ' + payment.id
@@ -3943,7 +4007,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .from('orders')
           .select('id')
           .eq('payment_id', paymentId)
-          .single();
+          .maybeSingle();
 
         if (existingOrder) {
           console.log(`✅ [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} — no action needed`);
@@ -3957,7 +4021,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .from('pending_orders')
           .select('*')
           .eq('razorpay_order_id', razorpayOrderId)
-          .single();
+          .maybeSingle();
 
         if (!pendingOrder) {
           console.error(`❌ [WEBHOOK] No pending_order found for razorpay_order_id: ${razorpayOrderId}`);
@@ -4029,21 +4093,72 @@ app.post('/api/payment/webhook', async (req, res) => {
           .from('orders')
           .select('id')
           .eq('payment_id', paymentId)
-          .single();
+          .maybeSingle();
 
         if (raceCheckOrder) {
           console.log(`✅ [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
           break;
         }
 
-        const { data: savedOrder, error: orderError } = await supabase
-          .from('orders')
-          .insert([orderRecord])
-          .select()
-          .single();
+        // ── Fault-tolerant insert: full → minimal → bare minimum ──────
+        let savedOrder = null;
+        let orderError = null;
+
+        // Attempt 1: Full record
+        const result1 = await supabase.from('orders').insert([orderRecord]).select().single();
+        savedOrder = result1.data;
+        orderError = result1.error;
 
         if (orderError) {
-          console.error(`❌ [WEBHOOK] Failed to create order: ${orderError.message}`);
+          console.error(`⚠️ [WEBHOOK] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
+          
+          // Check for duplicate via unique constraint
+          if (orderError.code === '23505') {
+            const { data: dupOrder } = await supabase.from('orders').select('id').eq('payment_id', paymentId).maybeSingle();
+            if (dupOrder) {
+              console.log(`✅ [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
+              break;
+            }
+          }
+
+          // Attempt 2: Minimal record
+          console.log('🔄 [WEBHOOK] Retrying with minimal columns...');
+          const minimalRecord = {
+            customer_id: orderRecord.customer_id,
+            customer_name: orderRecord.customer_name || 'Customer',
+            customer_email: orderRecord.customer_email || '',
+            customer_phone: orderRecord.customer_phone || '',
+            customer_college: orderRecord.customer_college || '',
+            items: orderRecord.items,
+            total_amount: orderRecord.total_amount,
+            status: 'placed',
+            order_date: new Date().toISOString(),
+            placed_at: new Date().toISOString(),
+            payment_id: paymentId,
+            payment_method: 'razorpay'
+          };
+          const result2 = await supabase.from('orders').insert([minimalRecord]).select().single();
+          savedOrder = result2.data;
+          orderError = result2.error;
+
+          if (orderError) {
+            console.error(`❌ [WEBHOOK] Minimal insert also failed: ${orderError.message}`);
+            // Attempt 3: Bare minimum
+            const bareMinimum = {
+              items: orderRecord.items,
+              total_amount: orderRecord.total_amount,
+              status: 'placed',
+              payment_id: paymentId,
+              payment_method: 'razorpay'
+            };
+            const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
+            savedOrder = result3.data;
+            orderError = result3.error;
+          }
+        }
+
+        if (orderError) {
+          console.error(`❌ [WEBHOOK] ALL INSERT ATTEMPTS FAILED: ${orderError.message}`);
           console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
           break;
         }

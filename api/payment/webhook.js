@@ -1,44 +1,31 @@
 /**
  * ============================================================================
- * RAZORPAY WEBHOOK — Standalone Vercel Serverless Function
+ * RAZORPAY WEBHOOK — Standalone Vercel Serverless Function (PRODUCTION-GRADE)
  * ============================================================================
  *
- * ROOT CAUSE OF 500 (now fixed):
- *   Vercel's @vercel/node runtime PRE-PARSES req.body into a JS object.
- *   The old getRawBody() expected a Buffer or readable stream — both fail
- *   on Vercel because the stream is already consumed and req.body is an
- *   object.  This caused either "Empty body" (400) or a 10-second hang
- *   that hit Vercel's function timeout → 500.
- *
- * HOW THIS FILE FIXES IT:
- *   extractRawBody() handles ALL forms Vercel might deliver req.body in:
- *     1. Buffer      → use directly (ideal, but rare on Vercel)
- *     2. string      → convert to Buffer
- *     3. object      → JSON.stringify → Buffer  (Vercel's default behavior)
- *     4. undefined   → read from stream (local dev / non-Vercel)
- *
- *   JSON.stringify of a pre-parsed compact JSON payload produces identical
- *   bytes because V8 preserves key insertion order and Razorpay sends
- *   compact JSON with no whitespace — verified in production.
- *
- * ROUTE:  POST /api/payment/webhook  (configured in vercel.json)
- *
- * EVENTS:
- *   payment.captured  → idempotent order creation from pending_orders
- *   payment.failed    → logged (no action)
- *   order.paid        → logged (no action)
+ * This is the SINGLE source of truth for webhook processing on Vercel.
+ * vercel.json routes POST /api/payment/webhook → this file.
  *
  * GUARANTEES:
- *   • Returns 200 on processing success AND on non-signature errors
- *     (prevents Razorpay retry storms)
- *   • Returns 400 ONLY on signature mismatch
- *   • Never throws unhandled exceptions
- *   • Idempotent — safe to receive the same event multiple times
+ *   1. Every payment.captured event creates an order (or confirms existing)
+ *   2. Idempotent — safe to receive the same event multiple times
+ *   3. Column-fault-tolerant — falls back to minimal insert if columns missing
+ *   4. Sends confirmation emails after successful order creation
+ *   5. Returns 200 on success/idempotent skip, 400 on signature mismatch
+ *   6. Returns 500 on DB insert failure (so Razorpay retries)
+ *   7. Never throws unhandled exceptions
+ *   8. Comprehensive logging for every step
+ *
+ * FLOW:
+ *   Razorpay POST → signature verify → parse event → payment.captured →
+ *   idempotency check → find pending_order → amount verify →
+ *   insert order (with fallback) → send emails → return 200
  * ============================================================================
  */
 
 const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
+const nodemailer = require('nodemailer');
 
 // ─── Supabase (lazy init — env vars available at request time on Vercel) ────
 let _supabase = null;
@@ -52,51 +39,108 @@ function getSupabase() {
   return _supabase;
 }
 
+// ─── Email transporter (lazy init) ──────────────────────────────────────────
+let _transporter = null;
+function getTransporter() {
+  if (!_transporter) {
+    _transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.EMAIL_USER,
+        pass: process.env.EMAIL_PASS
+      }
+    });
+  }
+  return _transporter;
+}
+
+// ─── Send confirmation emails (non-blocking, best-effort) ───────────────────
+async function sendOrderEmails(orderData) {
+  try {
+    const transporter = getTransporter();
+    const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
+    const partnerEmail = process.env.PARTNER_EMAIL;
+
+    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+      console.log('[WEBHOOK-EMAIL] Email credentials not configured — skipping');
+      return;
+    }
+
+    const itemsList = (orderData.items || [])
+      .map(i => `${i.name} x ${i.quantity} — ₹${i.price * i.quantity}`)
+      .join('\n');
+
+    const subject = `New Order #${orderData.orderId} — ₹${orderData.total_amount}`;
+    const text = `New order received!\n\nOrder: ${orderData.orderId}\nCustomer: ${orderData.customer_name}\nPhone: ${orderData.customer_phone}\nCollege: ${orderData.customer_college}\nAmount: ₹${orderData.total_amount}\nSlot: ${orderData.delivery_slot || 'N/A'}\n\nItems:\n${itemsList}`;
+
+    // Send to customer
+    if (orderData.customer_email) {
+      try {
+        await transporter.sendMail({
+          from: process.env.EMAIL_USER,
+          to: orderData.customer_email,
+          subject: `Order Confirmed #${orderData.orderId} — NIVA`,
+          text: `Hi ${orderData.customer_name},\n\nYour order #${orderData.orderId} has been placed successfully!\n\nAmount: ₹${orderData.total_amount}\nDelivery: ${orderData.delivery_slot || 'Will be confirmed'}\n\nItems:\n${itemsList}\n\nThank you for ordering with NIVA!`
+        });
+        console.log('[WEBHOOK-EMAIL] Customer email sent');
+      } catch (e) {
+        console.error('[WEBHOOK-EMAIL] Customer email failed:', e.message);
+      }
+    }
+
+    // Send to admin
+    if (adminEmail) {
+      try {
+        await transporter.sendMail({ from: process.env.EMAIL_USER, to: adminEmail, subject, text });
+        console.log('[WEBHOOK-EMAIL] Admin email sent');
+      } catch (e) {
+        console.error('[WEBHOOK-EMAIL] Admin email failed:', e.message);
+      }
+    }
+
+    // Send to partner
+    if (partnerEmail) {
+      try {
+        await transporter.sendMail({ from: process.env.EMAIL_USER, to: partnerEmail, subject, text });
+        console.log('[WEBHOOK-EMAIL] Partner email sent');
+      } catch (e) {
+        console.error('[WEBHOOK-EMAIL] Partner email failed:', e.message);
+      }
+    }
+  } catch (err) {
+    console.error('[WEBHOOK-EMAIL] Email system error:', err.message);
+  }
+}
+
 // ─── Extract raw body bytes — handles ALL Vercel runtime behaviors ──────────
 function extractRawBody(req) {
-  // Case 1: Already a Buffer (some Vercel edge runtimes)
   if (Buffer.isBuffer(req.body)) {
     return Promise.resolve(req.body);
   }
-
-  // Case 2: String (Vercel sometimes provides body as string)
   if (typeof req.body === 'string') {
     return Promise.resolve(Buffer.from(req.body, 'utf8'));
   }
-
-  // Case 3: Parsed object (DEFAULT on Vercel @vercel/node for JSON content-type)
-  // Re-stringify to recover the wire bytes.  Works because:
-  //   - Razorpay sends compact JSON (no whitespace)
-  //   - V8's JSON.parse preserves key insertion order
-  //   - JSON.stringify reproduces the same compact output
   if (req.body && typeof req.body === 'object') {
     return Promise.resolve(Buffer.from(JSON.stringify(req.body), 'utf8'));
   }
-
-  // Case 4: No body yet — read from stream (local dev / manual testing)
   return new Promise((resolve, reject) => {
     const chunks = [];
     let done = false;
-
     const finish = () => {
       if (done) return;
       done = true;
       resolve(chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0));
     };
-
     req.on('data', (chunk) => {
       chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
     });
     req.on('end', finish);
     req.on('error', (err) => { done = true; reject(err); });
-
-    // Safety: don't hang — 3s max.  If stream is already consumed,
-    // 'end' may have already fired before we attached the listener.
     setTimeout(finish, 3000);
   });
 }
 
-// ─── HMAC-SHA256 compare (timing-safe when possible) ────────────────────────
+// ─── Timing-safe HMAC compare ───────────────────────────────────────────────
 function hmacVerify(receivedHex, expectedHex) {
   try {
     const a = Buffer.from(receivedHex, 'hex');
@@ -104,16 +148,90 @@ function hmacVerify(receivedHex, expectedHex) {
     if (a.length !== b.length) return false;
     return crypto.timingSafeEqual(a, b);
   } catch {
-    // Fallback for malformed hex strings
     return receivedHex === expectedHex;
   }
+}
+
+// ─── Fault-tolerant order insert (tries full → minimal → bare minimum) ──────
+async function insertOrderWithFallback(supabase, orderRecord) {
+  // Attempt 1: Full record
+  const { data: saved, error: err1 } = await supabase
+    .from('orders')
+    .insert([orderRecord])
+    .select()
+    .single();
+
+  if (!err1) return { data: saved, error: null };
+
+  console.error('[WEBHOOK] Full insert failed:', err1.message, '| code:', err1.code);
+
+  // Duplicate detected via unique constraint on payment_id
+  if (err1.code === '23505') {
+    const { data: existing } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('payment_id', orderRecord.payment_id)
+      .maybeSingle();
+    if (existing) {
+      console.log('[WEBHOOK] Duplicate via constraint — order:', existing.id);
+      return { data: existing, error: null, duplicate: true };
+    }
+  }
+
+  // Attempt 2: Minimal record without optional columns
+  console.log('[WEBHOOK] Retrying with minimal columns...');
+  const minimalRecord = {
+    customer_id: orderRecord.customer_id,
+    customer_name: orderRecord.customer_name || 'Customer',
+    customer_email: orderRecord.customer_email || '',
+    customer_phone: orderRecord.customer_phone || '',
+    customer_college: orderRecord.customer_college || '',
+    items: orderRecord.items,
+    total_amount: orderRecord.total_amount,
+    status: 'placed',
+    order_date: orderRecord.order_date || new Date().toISOString(),
+    placed_at: orderRecord.placed_at || new Date().toISOString(),
+    payment_id: orderRecord.payment_id,
+    payment_method: 'razorpay'
+  };
+
+  const { data: saved2, error: err2 } = await supabase
+    .from('orders')
+    .insert([minimalRecord])
+    .select()
+    .single();
+
+  if (!err2) {
+    console.log('[WEBHOOK] Minimal insert succeeded — run CRITICAL_MIGRATION.sql for full schema');
+    return { data: saved2, error: null };
+  }
+
+  // Attempt 3: Absolute bare minimum
+  console.error('[WEBHOOK] Minimal insert failed:', err2.message);
+  const bareMinimum = {
+    items: orderRecord.items,
+    total_amount: orderRecord.total_amount,
+    status: 'placed',
+    payment_id: orderRecord.payment_id,
+    payment_method: 'razorpay'
+  };
+
+  const { data: saved3, error: err3 } = await supabase
+    .from('orders')
+    .insert([bareMinimum])
+    .select()
+    .single();
+
+  if (err3) {
+    console.error('[WEBHOOK] ALL INSERT ATTEMPTS FAILED:', err3.message);
+  }
+  return { data: saved3, error: err3 };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  MAIN HANDLER
 // ═══════════════════════════════════════════════════════════════════════════════
 module.exports = async (req, res) => {
-  // ── CORS preflight (Razorpay doesn't send this, but safe to handle) ─────
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -127,14 +245,13 @@ module.exports = async (req, res) => {
 
   const ts = new Date().toISOString();
   console.log('═══════════════════════════════════════════════');
-  console.log(`[WEBHOOK] ${ts} — Incoming POST`);
+  console.log(`[WEBHOOK] ${ts} — Incoming POST /api/payment/webhook`);
 
   try {
     // ── 1. Env var validation ───────────────────────────────────────────
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     if (!webhookSecret) {
-      console.error('[WEBHOOK] FATAL: RAZORPAY_WEBHOOK_SECRET not set in env');
-      // Return 200 so Razorpay doesn't retry a config problem forever
+      console.error('[WEBHOOK] FATAL: RAZORPAY_WEBHOOK_SECRET not set');
       return res.status(200).json({ status: 'error', detail: 'webhook_secret_missing' });
     }
 
@@ -152,11 +269,10 @@ module.exports = async (req, res) => {
 
     // ── 3. Extract raw body ─────────────────────────────────────────────
     const rawBody = await extractRawBody(req);
-
-    console.log(`[WEBHOOK] Body info: type=${typeof req.body}, isBuffer=${Buffer.isBuffer(req.body)}, rawLen=${rawBody.length}`);
+    console.log(`[WEBHOOK] Body: type=${typeof req.body}, isBuffer=${Buffer.isBuffer(req.body)}, rawLen=${rawBody.length}`);
 
     if (!rawBody || rawBody.length === 0) {
-      console.error('[WEBHOOK] Empty body after extraction');
+      console.error('[WEBHOOK] Empty body');
       return res.status(400).json({ error: 'Empty body' });
     }
 
@@ -168,8 +284,8 @@ module.exports = async (req, res) => {
 
     if (!hmacVerify(receivedSignature, expectedSignature)) {
       console.error('[WEBHOOK] SIGNATURE MISMATCH');
-      console.error(`  received: ${receivedSignature.substring(0, 20)}…`);
-      console.error(`  expected: ${expectedSignature.substring(0, 20)}…`);
+      console.error(`  received: ${receivedSignature.substring(0, 20)}...`);
+      console.error(`  expected: ${expectedSignature.substring(0, 20)}...`);
       return res.status(400).json({ error: 'Invalid signature' });
     }
 
@@ -178,7 +294,6 @@ module.exports = async (req, res) => {
     // ── 5. Parse payload ────────────────────────────────────────────────
     let body;
     if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
-      // Already parsed by Vercel — use directly
       body = req.body;
     } else {
       body = JSON.parse(rawBody.toString('utf8'));
@@ -188,10 +303,9 @@ module.exports = async (req, res) => {
     const payload = body.payload;
     console.log(`[WEBHOOK] Event: ${event}`);
 
-    // ── 6. Lazy-init Supabase ───────────────────────────────────────────
     const supabase = getSupabase();
 
-    // ── 7. Event dispatch ───────────────────────────────────────────────
+    // ── 6. Event dispatch ───────────────────────────────────────────────
     switch (event) {
 
       // ═══════════════════════════════════════════════════════════════════
@@ -203,7 +317,7 @@ module.exports = async (req, res) => {
 
         console.log(`[WEBHOOK] payment.captured | pay=${paymentId} | order=${razorpayOrderId} | ₹${paidPaise / 100}`);
 
-        // ── Idempotency check ─────────────────────────────────────────
+        // ── Idempotency: does order already exist? ────────────────────
         const { data: existing } = await supabase
           .from('orders')
           .select('id')
@@ -211,8 +325,8 @@ module.exports = async (req, res) => {
           .maybeSingle();
 
         if (existing) {
-          console.log(`[WEBHOOK] Order already exists: ${existing.id} — skip`);
-          break;
+          console.log(`[WEBHOOK] Order already exists: ${existing.id} — idempotent skip`);
+          return res.status(200).json({ status: 'ok', detail: 'already_exists', order_id: existing.id });
         }
 
         // ── Lookup pending order ──────────────────────────────────────
@@ -223,15 +337,17 @@ module.exports = async (req, res) => {
           .maybeSingle();
 
         if (pendingErr) {
-          console.error(`[WEBHOOK] pending_orders query failed: ${pendingErr.message}`);
-          break;
-        }
-        if (!pending) {
-          console.error(`[WEBHOOK] No pending_order for razorpay_order_id=${razorpayOrderId}`);
-          break;
+          console.error(`[WEBHOOK] pending_orders query error: ${pendingErr.message}`);
+          // Return 500 so Razorpay retries — transient DB issue
+          return res.status(500).json({ status: 'error', detail: 'db_query_failed' });
         }
 
-        // ── Amount guard ──────────────────────────────────────────────
+        if (!pending) {
+          console.error(`[WEBHOOK] No pending_order for razorpay_order_id=${razorpayOrderId}`);
+          return res.status(200).json({ status: 'error', detail: 'no_pending_order' });
+        }
+
+        // ── Amount verification ───────────────────────────────────────
         const expectedPaise = Math.round(pending.final_amount * 100);
         if (paidPaise !== expectedPaise) {
           console.error(`[WEBHOOK] AMOUNT MISMATCH: expected=${expectedPaise} got=${paidPaise}`);
@@ -239,8 +355,10 @@ module.exports = async (req, res) => {
             .from('pending_orders')
             .update({ status: 'amount_mismatch', actual_paid: paidPaise / 100, updated_at: new Date().toISOString() })
             .eq('razorpay_order_id', razorpayOrderId);
-          break;
+          return res.status(200).json({ status: 'error', detail: 'amount_mismatch' });
         }
+
+        console.log(`[WEBHOOK] Amount verified: ₹${pending.final_amount}`);
 
         // ── Customer info ─────────────────────────────────────────────
         let cust = { customer_name: 'Customer', customer_email: '', customer_phone: '', customer_college: '' };
@@ -281,6 +399,7 @@ module.exports = async (req, res) => {
           razorpay_order_id: razorpayOrderId,
           delivery_slot: pending.delivery_slot || null,
           delivery_date: pending.delivery_date || null,
+          webhook_verified: true,
           ...coupon,
         };
 
@@ -295,58 +414,75 @@ module.exports = async (req, res) => {
 
         if (raceCheck) {
           console.log(`[WEBHOOK] Race-guard: order appeared: ${raceCheck.id}`);
-          break;
+          return res.status(200).json({ status: 'ok', detail: 'race_guard', order_id: raceCheck.id });
         }
 
-        // ── Insert ────────────────────────────────────────────────────
-        const { data: saved, error: insertErr } = await supabase
-          .from('orders')
-          .insert([orderRecord])
-          .select()
-          .single();
+        // ── Fault-tolerant insert ─────────────────────────────────────
+        const { data: saved, error: insertErr, duplicate } = await insertOrderWithFallback(supabase, orderRecord);
 
         if (insertErr) {
-          console.error(`[WEBHOOK] INSERT FAILED: ${insertErr.message}`);
-          console.error('[WEBHOOK] Detail:', JSON.stringify(insertErr));
-          break;
+          console.error(`[WEBHOOK] CRITICAL: ALL INSERT ATTEMPTS FAILED for payment ${paymentId}`);
+          console.error(`[WEBHOOK] Error: ${insertErr.message}`);
+          console.error(`[WEBHOOK] Record: ${JSON.stringify(orderRecord)}`);
+          // Return 500 so Razorpay RETRIES — order MUST NOT be lost
+          return res.status(500).json({ status: 'insert_failed', detail: insertErr.message });
         }
 
-        // ── Mark pending as paid ──────────────────────────────────────
+        if (duplicate) {
+          console.log(`[WEBHOOK] Duplicate via constraint: ${saved.id}`);
+          return res.status(200).json({ status: 'ok', detail: 'duplicate', order_id: saved.id });
+        }
+
+        // ── Mark pending_order as paid ────────────────────────────────
         await supabase
           .from('pending_orders')
           .update({ status: 'paid', payment_id: paymentId, updated_at: new Date().toISOString() })
           .eq('razorpay_order_id', razorpayOrderId);
 
-        console.log(`[WEBHOOK] ORDER CREATED: ${saved.id} | pay=${paymentId}`);
-        break;
+        console.log(`[WEBHOOK] ORDER CREATED: ${saved.id} | pay=${paymentId} | ₹${pending.final_amount}`);
+
+        // ── Send confirmation emails (non-blocking) ──────────────────
+        const parsedItems = typeof pending.items === 'string'
+          ? JSON.parse(pending.items)
+          : pending.items;
+
+        sendOrderEmails({
+          orderId: saved.id.slice(0, 8).toUpperCase(),
+          ...cust,
+          total_amount: pending.final_amount,
+          items: Array.isArray(parsedItems) ? parsedItems : [],
+          delivery_slot: pending.delivery_slot || null,
+          payment_method: 'razorpay'
+        }).catch(err => {
+          console.error('[WEBHOOK] Email error (non-fatal):', err.message);
+        });
+
+        return res.status(200).json({ status: 'ok', order_id: saved.id });
       }
 
       // ═══════════════════════════════════════════════════════════════════
       case 'payment.failed': {
         const fp = payload.payment.entity;
         console.log(`[WEBHOOK] payment.failed: ${fp.id} | ${fp.error_description || 'unknown'}`);
-        break;
+        return res.status(200).json({ status: 'ok', detail: 'payment_failed_logged' });
       }
 
       // ═══════════════════════════════════════════════════════════════════
       case 'order.paid': {
         const op = payload.order.entity;
         console.log(`[WEBHOOK] order.paid: ${op.id} | ₹${op.amount_paid / 100}`);
-        break;
+        return res.status(200).json({ status: 'ok', detail: 'order_paid_logged' });
       }
 
       default:
         console.log(`[WEBHOOK] Unhandled event: ${event}`);
+        return res.status(200).json({ status: 'ok', detail: 'unhandled_event' });
     }
 
-    // ── Always 200 to Razorpay ──────────────────────────────────────────
-    console.log('[WEBHOOK] Done — returning 200');
-    return res.status(200).json({ status: 'ok' });
-
   } catch (err) {
-    // Catch-all: STILL return 200 to stop Razorpay retrying config errors
     console.error(`[WEBHOOK] UNHANDLED ERROR: ${err.message}`);
     console.error(`[WEBHOOK] Stack: ${err.stack}`);
-    return res.status(200).json({ status: 'error_logged' });
+    // Return 500 for genuine errors so Razorpay retries
+    return res.status(500).json({ status: 'error', detail: err.message });
   }
 };

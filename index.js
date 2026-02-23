@@ -3891,13 +3891,22 @@ app.post('/api/payment/webhook', async (req, res) => {
     }
     
     // ── Obtain raw bytes ─────────────────────────────────────────────────
-    // express.raw() middleware (registered before body-parser) sets req.body
-    // to a Buffer. Fall back to req.rawBody for local dev / non-Vercel envs.
-    const rawBody = Buffer.isBuffer(req.body) ? req.body : (req.rawBody || null);
-    if (!rawBody) {
-      console.error('🚨 [WEBHOOK] Raw body not available — bodyParser may have consumed it');
-      console.error('  req.body type:', typeof req.body, '| req.rawBody:', !!req.rawBody);
-      return res.status(500).json({ error: 'Raw body not available' });
+    // express.raw() middleware sets req.body to a Buffer on this route.
+    // Fall back to req.rawBody, then to JSON.stringify for pre-parsed bodies.
+    let rawBody;
+    if (Buffer.isBuffer(req.body)) {
+      rawBody = req.body;
+    } else if (req.rawBody && Buffer.isBuffer(req.rawBody)) {
+      rawBody = req.rawBody;
+    } else if (typeof req.body === 'string') {
+      rawBody = Buffer.from(req.body, 'utf8');
+    } else if (req.body && typeof req.body === 'object') {
+      rawBody = Buffer.from(JSON.stringify(req.body), 'utf8');
+    }
+    if (!rawBody || rawBody.length === 0) {
+      console.error('🚨 [WEBHOOK-EXPRESS] Raw body not available');
+      console.error('  req.body type:', typeof req.body, '| isBuffer:', Buffer.isBuffer(req.body));
+      return res.status(200).json({ status: 'error', detail: 'raw_body_missing' });
     }
 
     // ── HMAC-SHA256 verification ─────────────────────────────────────────

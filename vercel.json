@@ -13,7 +13,6 @@
   "routes": [
     {
       "src": "/api/payment/webhook",
-      "methods": ["POST", "OPTIONS"],
       "dest": "api/payment/webhook.js"
     },
     {

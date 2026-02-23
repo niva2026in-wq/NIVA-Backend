@@ -191,6 +191,149 @@ const supabase = createClient(
 );
 
 // ========================================
+// DEBUG: Order verification endpoint
+// ========================================
+// Use this to verify the orders table schema and recent orders.
+// Call: GET /api/debug/orders-check
+app.get('/api/debug/orders-check', async (req, res) => {
+  try {
+    console.log('🔍 [DEBUG] Orders check endpoint hit');
+
+    // 1. Check recent orders
+    const { data: recentOrders, error: ordersError } = await supabase
+      .from('orders')
+      .select('id, customer_name, total_amount, status, payment_id, razorpay_order_id, delivery_slot, delivery_date, coupon_code, created_at')
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    // 2. Check recent pending orders
+    const { data: pendingOrders, error: pendingError } = await supabase
+      .from('pending_orders')
+      .select('id, razorpay_order_id, customer_id, final_amount, status, delivery_slot, delivery_date, created_at')
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    // 3. Try inserting and deleting a test record to verify schema
+    let schemaTest = { success: false, message: '' };
+    const testRecord = {
+      customer_id: '00000000-0000-0000-0000-000000000000',
+      customer_name: '__SCHEMA_TEST__',
+      customer_email: 'test@test.com',
+      customer_phone: '0000000000',
+      items: '[]',
+      total_amount: 0,
+      status: 'placed',
+      payment_id: '__test_' + Date.now(),
+      payment_method: 'test',
+      delivery_slot: null,
+      delivery_date: null,
+      razorpay_order_id: '__test_' + Date.now(),
+      coupon_code: null,
+      coupon_discount: 0,
+      is_subscription: false,
+      placed_at: new Date().toISOString(),
+      delivery_dates: '[]'
+    };
+
+    const { data: testInsert, error: testInsertError } = await supabase
+      .from('orders')
+      .insert([testRecord])
+      .select()
+      .single();
+
+    if (testInsertError) {
+      schemaTest = { 
+        success: false, 
+        message: testInsertError.message,
+        code: testInsertError.code,
+        details: testInsertError.details,
+        hint: testInsertError.hint,
+        missingColumns: 'Check the error above — it likely mentions a missing column. Run fix_orders_table_migration.sql in Supabase SQL Editor.'
+      };
+    } else {
+      // Clean up test record
+      await supabase.from('orders').delete().eq('id', testInsert.id);
+      schemaTest = { success: true, message: 'All required columns exist. Schema is correct.' };
+    }
+
+    res.json({
+      success: true,
+      timestamp: new Date().toISOString(),
+      schemaTest,
+      recentOrders: {
+        count: (recentOrders || []).length,
+        error: ordersError?.message || null,
+        orders: recentOrders || []
+      },
+      pendingOrders: {
+        count: (pendingOrders || []).length,
+        error: pendingError?.message || null,
+        orders: pendingOrders || []
+      },
+      config: {
+        razorpayMode: razorpayKeyId?.startsWith('rzp_live_') ? 'LIVE' : 'TEST',
+        razorpayKeyConfigured: !!razorpayKeyId,
+        razorpaySecretConfigured: !!razorpayKeySecret,
+        supabaseConfigured: !!process.env.SUPABASE_URL && !!process.env.SUPABASE_SERVICE_KEY
+      }
+    });
+  } catch (error) {
+    console.error('❌ [DEBUG] Orders check failed:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ========================================
+// DEBUG: Verify a specific payment ID
+// ========================================
+app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    console.log(`🔍 [DEBUG] Checking payment status for: ${paymentId}`);
+
+    // Check orders table
+    const { data: order } = await supabase
+      .from('orders')
+      .select('id, status, payment_id, total_amount, created_at')
+      .eq('payment_id', paymentId)
+      .single();
+
+    // Check pending_orders table
+    const { data: pendingOrder } = await supabase
+      .from('pending_orders')
+      .select('id, razorpay_order_id, status, final_amount, created_at')
+      .eq('payment_id', paymentId)
+      .single();
+
+    // Check Razorpay
+    let razorpayPayment = null;
+    try {
+      razorpayPayment = await razorpay.payments.fetch(paymentId);
+    } catch (e) {
+      razorpayPayment = { error: e.message };
+    }
+
+    res.json({
+      success: true,
+      paymentId,
+      orderInDB: order || null,
+      pendingOrderInDB: pendingOrder || null,
+      razorpayStatus: razorpayPayment ? {
+        status: razorpayPayment.status,
+        amount: razorpayPayment.amount,
+        method: razorpayPayment.method,
+        error: razorpayPayment.error
+      } : null,
+      diagnosis: !order && razorpayPayment?.status === 'captured'
+        ? '⚠️ PAYMENT CAPTURED BUT NO ORDER IN DB — Order creation likely failed. Check server logs.'
+        : order ? '✅ Order exists in database' : 'ℹ️ No order found'
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ========================================
 // DELIVERY SLOT CONFIGURATION & VALIDATION
 // ========================================
 const DELIVERY_SLOTS = {
@@ -2003,7 +2146,11 @@ app.get('/api/slot-availability', async (req, res) => {
 // SECURITY: CRITICAL - Protected - Only authenticated Admins can view all orders
 app.get('/api/admin/orders', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const { data, error } = await supabase
+    // Try with joins first (if foreign keys are configured)
+    let data = null;
+    let error = null;
+
+    const joinResult = await supabase
       .from('orders')
       .select(`
         *,
@@ -2011,13 +2158,28 @@ app.get('/api/admin/orders', authenticateToken, requireRole('admin'), async (req
         delivery_partners (name, phone)
       `)
       .order('created_at', { ascending: false });
-    
-    if (error) throw error;
-    
+
+    data = joinResult.data;
+    error = joinResult.error;
+
+    // Fallback: simple select without joins (if FK relationships don't exist)
+    if (error) {
+      console.warn('[ADMIN ORDERS] Join query failed, falling back to simple select:', error.message);
+      const simpleResult = await supabase
+        .from('orders')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      data = simpleResult.data;
+      error = simpleResult.error;
+      if (error) throw error;
+    }
+
+    console.log(`[ADMIN ORDERS] Returning ${(data || []).length} orders`);
     res.json({ success: true, orders: data });
   } catch (error) {
-    console.error('Error fetching orders:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+    console.error('Error fetching admin orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
   }
 });
 
@@ -3021,7 +3183,12 @@ app.post('/api/payment/create-order', async (req, res) => {
  */
 app.post('/api/payment/verify', async (req, res) => {
   try {
-    console.log('🔄 [VERIFY] Payment verification request received');
+    console.log('========================================================');
+    console.log('🔄 [VERIFY] Payment verification endpoint HIT');
+    console.log('🔄 [VERIFY] Timestamp:', new Date().toISOString());
+    console.log('🔄 [VERIFY] Request body keys:', Object.keys(req.body));
+    console.log('🔄 [VERIFY] Body:', JSON.stringify(req.body, null, 2));
+    console.log('========================================================');
 
     const {
       razorpay_order_id,
@@ -3037,12 +3204,25 @@ app.post('/api/payment/verify', async (req, res) => {
       subscription_start_date,
       subscription_end_date
     } = req.body;
+
+    console.log('🔍 [VERIFY] Parsed fields:', {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature: razorpay_signature ? razorpay_signature.substring(0, 12) + '...' : 'MISSING',
+      customer_id,
+      customer_name,
+      customer_email,
+      is_subscription
+    });
     
     // ========================================================================
     // VALIDATION: All payment details are required
     // ========================================================================
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      console.error('SECURITY: Missing payment details in verification request');
+      console.error('🚨 [VERIFY] SECURITY: Missing payment details in verification request');
+      console.error('  razorpay_order_id:', razorpay_order_id || 'MISSING');
+      console.error('  razorpay_payment_id:', razorpay_payment_id || 'MISSING');
+      console.error('  razorpay_signature:', razorpay_signature ? 'present' : 'MISSING');
       return res.status(400).json({ 
         success: false, 
         message: 'Missing payment details. All fields are required.' 
@@ -3050,7 +3230,7 @@ app.post('/api/payment/verify', async (req, res) => {
     }
     
     if (!razorpayKeySecret) {
-      console.error('CRITICAL: RAZORPAY_KEY_SECRET not configured');
+      console.error('🚨 [VERIFY] CRITICAL: RAZORPAY_KEY_SECRET not configured');
       return res.status(500).json({ 
         success: false, 
         message: 'Payment verification not configured' 
@@ -3249,12 +3429,25 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     // Build coupon data from pending order
+    // IMPORTANT: Only include columns that EXIST in the orders table.
+    // original_amount does NOT exist as a column — store it in coupon_discount context only.
     const couponData = {};
     if (pendingOrder && pendingOrder.coupon_code) {
       couponData.coupon_code = pendingOrder.coupon_code;
-      couponData.coupon_discount = pendingOrder.discount_amount;
-      couponData.original_amount = pendingOrder.original_amount;
+      couponData.coupon_discount = pendingOrder.discount_amount || 0;
+      // NOTE: original_amount is NOT a column in orders table — do NOT spread it.
+      // The original amount can be derived: total_amount + coupon_discount
     }
+
+    console.log('📦 [VERIFY] Building order record...');
+    console.log('  customer_id:', customer_id || pendingOrder?.customer_id || 'NULL');
+    console.log('  customer_name:', customer_name || 'Customer');
+    console.log('  total_amount:', orderTotal);
+    console.log('  delivery_slot:', pendingOrder?.delivery_slot || 'null');
+    console.log('  delivery_date:', pendingOrder?.delivery_date || 'null');
+    console.log('  coupon:', couponData.coupon_code || 'none');
+    console.log('  items count:', parsedItems.length);
+    console.log('  is_subscription:', is_subscription || false);
 
     const orderRecord = {
       customer_id: customer_id || pendingOrder?.customer_id || null,
@@ -3269,6 +3462,7 @@ app.post('/api/payment/verify', async (req, res) => {
       placed_at: new Date().toISOString(),
       payment_id: razorpay_payment_id,
       payment_method: 'razorpay',
+      razorpay_order_id: razorpay_order_id,
       delivery_slot: pendingOrder?.delivery_slot || null,
       delivery_date: pendingOrder?.delivery_date || null,
       is_subscription: is_subscription || false,
@@ -3278,24 +3472,97 @@ app.post('/api/payment/verify', async (req, res) => {
       ...couponData
     };
 
-    const { data: savedOrder, error: orderError } = await supabase
+    console.log('📦 [VERIFY] Full order record payload:', JSON.stringify(orderRecord, null, 2));
+
+    // ========================================================================
+    // DEFENSIVE INSERT: Try full record first, then fall back to minimal
+    // if optional columns (delivery_slot, delivery_date, etc.) don't exist.
+    // ========================================================================
+    let savedOrder = null;
+    let orderError = null;
+
+    // Attempt 1: Full record
+    const result1 = await supabase
       .from('orders')
       .insert([orderRecord])
       .select()
       .single();
 
+    savedOrder = result1.data;
+    orderError = result1.error;
+
+    // If insert failed, try without optional columns that may not exist
     if (orderError) {
-      console.error('❌ [VERIFY] Failed to save order to database:', orderError.message);
+      console.error('⚠️ [VERIFY] Full insert failed:', orderError.message);
+      console.error('  Error code:', orderError.code);
+      console.error('  Error details:', orderError.details);
+      console.error('  Error hint:', orderError.hint);
+
+      // Attempt 2: Minimal record without optional columns
+      console.log('🔄 [VERIFY] Retrying with minimal columns...');
+      const minimalRecord = {
+        customer_id: customer_id || pendingOrder?.customer_id || null,
+        customer_name: customer_name || 'Customer',
+        customer_email: customer_email || '',
+        customer_phone: customer_phone || '',
+        customer_college: customer_college || '',
+        items: orderItems,
+        total_amount: orderTotal,
+        status: 'placed',
+        order_date: new Date().toISOString(),
+        placed_at: new Date().toISOString(),
+        payment_id: razorpay_payment_id,
+        payment_method: 'razorpay',
+        is_subscription: is_subscription || false,
+        subscription_start_date: subscription_start_date || null,
+        subscription_end_date: subscription_end_date || null,
+        delivery_dates: JSON.stringify(delivery_dates)
+      };
+
+      console.log('📦 [VERIFY] Minimal order record:', JSON.stringify(minimalRecord, null, 2));
+
+      const result2 = await supabase
+        .from('orders')
+        .insert([minimalRecord])
+        .select()
+        .single();
+
+      savedOrder = result2.data;
+      orderError = result2.error;
+
+      if (orderError) {
+        console.error('❌ [VERIFY] MINIMAL insert also failed:', orderError.message);
+        console.error('  Error code:', orderError.code);
+        console.error('  Error details:', orderError.details);
+        console.error('  Error hint:', orderError.hint);
+      } else {
+        console.log('✅ [VERIFY] Minimal insert succeeded — some optional columns may be missing in DB schema.');
+        console.log('  ⚠️ MIGRATION NEEDED: Run delivery_slot_migration.sql and security_migration.sql in Supabase SQL Editor');
+      }
+    }
+
+    if (orderError) {
+      console.error('❌ [VERIFY] CRITICAL: Failed to save order to database after all attempts');
+      console.error('  Full error:', JSON.stringify(orderError, null, 2));
       console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
       return res.status(500).json({ 
         success: false, 
         message: 'Payment verified but order creation failed. Please contact support with payment ID: ' + razorpay_payment_id,
         payment_id: razorpay_payment_id,
-        error: orderError.message
+        error: orderError.message,
+        errorCode: orderError.code,
+        errorDetails: orderError.details
       });
     }
 
-    console.log(`✅ [VERIFY] Order saved to database: ${savedOrder.id} | payment_id: ${razorpay_payment_id}`);
+    console.log('========================================================');
+    console.log(`✅ [VERIFY] ORDER SAVED SUCCESSFULLY`);
+    console.log(`  Order ID: ${savedOrder.id}`);
+    console.log(`  Payment ID: ${razorpay_payment_id}`);
+    console.log(`  Amount: ₹${orderTotal}`);
+    console.log(`  Customer: ${customer_name} (${customer_id})`);
+    console.log(`  Status: ${savedOrder.status}`);
+    console.log('========================================================');
 
     // ========================================================================
     // STEP 7: SEND CONFIRMATION EMAILS (non-blocking)
@@ -3344,7 +3611,8 @@ app.post('/api/payment/verify', async (req, res) => {
     // ========================================================================
     // STEP 8: RETURN SUCCESS with created order
     // ========================================================================
-    console.log(`🎉 [VERIFY] Complete — Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
+    console.log(`🎉 [VERIFY] COMPLETE — Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
+    console.log('🎉 [VERIFY] Order will appear in Admin panel at /api/admin/orders and Partner panel at /api/partner/orders');
 
     return res.json({
       success: true,
@@ -3368,8 +3636,12 @@ app.post('/api/payment/verify', async (req, res) => {
     });
     
   } catch (error) {
-    console.error('❌ [VERIFY] Unhandled error:', error.message);
+    console.error('========================================================');
+    console.error('❌ [VERIFY] UNHANDLED ERROR in payment verify endpoint');
+    console.error('  Message:', error.message);
     console.error('  Stack:', error.stack);
+    console.error('  Request body:', JSON.stringify(req.body, null, 2));
+    console.error('========================================================');
     res.status(500).json({ 
       success: false, 
       message: 'Failed to verify payment. Please contact support.', 
@@ -3515,8 +3787,8 @@ app.post('/api/payment/recover', async (req, res) => {
     const couponData = {};
     if (pendingOrder.coupon_code) {
       couponData.coupon_code = pendingOrder.coupon_code;
-      couponData.coupon_discount = pendingOrder.discount_amount;
-      couponData.original_amount = pendingOrder.original_amount;
+      couponData.coupon_discount = pendingOrder.discount_amount || 0;
+      // NOTE: original_amount is NOT a column in orders table — do NOT include it
     }
 
     const orderRecord = {
@@ -3529,10 +3801,13 @@ app.post('/api/payment/recover', async (req, res) => {
       placed_at: new Date().toISOString(),
       payment_id: payment.id,
       payment_method: 'razorpay',
+      razorpay_order_id: effectiveOrderId || null,
       delivery_slot: pendingOrder.delivery_slot || null,
       delivery_date: pendingOrder.delivery_date || null,
       ...couponData
     };
+
+    console.log('📦 [RECOVER] Order record payload:', JSON.stringify(orderRecord, null, 2));
 
     const { data: savedOrder, error: orderError } = await supabase
       .from('orders')
@@ -3702,11 +3977,11 @@ app.post('/api/payment/webhook', async (req, res) => {
           : JSON.stringify(pendingOrder.items);
 
         // Build coupon data
+        // NOTE: original_amount is NOT a column in orders table — do NOT include it
         const couponData = {};
         if (pendingOrder.coupon_code) {
           couponData.coupon_code = pendingOrder.coupon_code;
-          couponData.coupon_discount = pendingOrder.discount_amount;
-          couponData.original_amount = pendingOrder.original_amount;
+          couponData.coupon_discount = pendingOrder.discount_amount || 0;
         }
 
         const orderRecord = {
@@ -3719,10 +3994,13 @@ app.post('/api/payment/webhook', async (req, res) => {
           placed_at: new Date().toISOString(),
           payment_id: paymentId,
           payment_method: 'razorpay',
+          razorpay_order_id: razorpayOrderId || null,
           delivery_slot: pendingOrder.delivery_slot || null,
           delivery_date: pendingOrder.delivery_date || null,
           ...couponData
         };
+
+        console.log('📦 [WEBHOOK] Order record payload:', JSON.stringify(orderRecord, null, 2));
 
         // Double-check no order was created between our check and insert (race condition guard)
         const { data: raceCheckOrder } = await supabase

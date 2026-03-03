@@ -385,9 +385,9 @@ const validateDeliveryDate = (deliveryDate) => {
 const PRODUCT_CATALOG = {
   fastfoods: [
     // Biryani
-    { id: 301, name: 'Dum Biryani', price: 129, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
-    { id: 302, name: 'Fry Biryani', price: 139, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
-    { id: 303, name: 'Biryani Combo', price: 149, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
+    { id: 301, name: 'Dum Biryani', price: 129, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png', outOfStock: true },
+    { id: 302, name: 'Fry Biryani', price: 139, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png', outOfStock: true },
+    { id: 303, name: 'Biryani Combo', price: 149, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png', outOfStock: true },
     { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
     { id: 305, name: 'Chicken Fried Rice', price: 99, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },

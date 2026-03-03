@@ -399,6 +399,11 @@ module.exports = async (req, res) => {
           razorpay_order_id: razorpayOrderId,
           delivery_slot: pending.delivery_slot || null,
           delivery_date: pending.delivery_date || null,
+          delivery_type: pending.delivery_type || 'normal',
+          hostel_type: pending.hostel_type || null,
+          hostel_name: pending.hostel_name || null,
+          room_number: pending.room_number || null,
+          room_delivery_charge: pending.room_delivery_charge || 0,
           webhook_verified: true,
           ...coupon,
         };

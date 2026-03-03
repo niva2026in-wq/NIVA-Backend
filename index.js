@@ -93,7 +93,7 @@ app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
 
-// ─── RAW BODY for Razorpay webhook signature verification ───────────────
+// â”€â”€â”€ RAW BODY for Razorpay webhook signature verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // express.raw() MUST be registered BEFORE bodyParser.json() so the webhook
 // route receives req.body as a Buffer (untouched bytes). body-parser then
 // sees req._body === true and skips re-parsing.
@@ -119,12 +119,6 @@ app.use(express.static('public', {
 app.use('/api/products', (req, res, next) => {
   if (req.method === 'GET') {
     res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=300');
-  }
-  next();
-});
-app.use('/api/subscription-settings', (req, res, next) => {
-  if (req.method === 'GET') {
-    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
   }
   next();
 });
@@ -203,7 +197,7 @@ const supabase = createClient(
 // Call: GET /api/debug/orders-check
 app.get('/api/debug/orders-check', async (req, res) => {
   try {
-    console.log('🔍 [DEBUG] Orders check endpoint hit');
+    console.log('ðŸ” [DEBUG] Orders check endpoint hit');
 
     // 1. Check recent orders
     const { data: recentOrders, error: ordersError } = await supabase
@@ -254,7 +248,7 @@ app.get('/api/debug/orders-check', async (req, res) => {
         code: testInsertError.code,
         details: testInsertError.details,
         hint: testInsertError.hint,
-        missingColumns: 'Check the error above — it likely mentions a missing column. Run fix_orders_table_migration.sql in Supabase SQL Editor.'
+        missingColumns: 'Check the error above â€” it likely mentions a missing column. Run fix_orders_table_migration.sql in Supabase SQL Editor.'
       };
     } else {
       // Clean up test record
@@ -284,7 +278,7 @@ app.get('/api/debug/orders-check', async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('❌ [DEBUG] Orders check failed:', error.message);
+    console.error('âŒ [DEBUG] Orders check failed:', error.message);
     res.status(500).json({ success: false, error: error.message });
   }
 });
@@ -295,7 +289,7 @@ app.get('/api/debug/orders-check', async (req, res) => {
 app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
   try {
     const { paymentId } = req.params;
-    console.log(`🔍 [DEBUG] Checking payment status for: ${paymentId}`);
+    console.log(`ðŸ” [DEBUG] Checking payment status for: ${paymentId}`);
 
     // Check orders table
     const { data: order } = await supabase
@@ -331,8 +325,8 @@ app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
         error: razorpayPayment.error
       } : null,
       diagnosis: !order && razorpayPayment?.status === 'captured'
-        ? '⚠️ PAYMENT CAPTURED BUT NO ORDER IN DB — Order creation likely failed. Check server logs.'
-        : order ? '✅ Order exists in database' : 'ℹ️ No order found'
+        ? 'âš ï¸ PAYMENT CAPTURED BUT NO ORDER IN DB â€” Order creation likely failed. Check server logs.'
+        : order ? 'âœ… Order exists in database' : 'â„¹ï¸ No order found'
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -350,12 +344,8 @@ const DELIVERY_SLOTS = {
 const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9];
 
 /**
- * Validate delivery slot against cart items.
- *
- * BUSINESS RULE (fruit-based restriction):
- *   If the cart contains ANY fruit item AND the selected slot is 12–2 → reject.
- *   Fruit + FastFood mixed cart → still rejected for 12–2 (fruit presence is the gate).
- *   FastFood-only cart → both slots allowed.
+ * Validate delivery slot.
+ * Both slots are always available for fast-food orders.
  *
  * Returns { valid: true } or { valid: false, message: '...' }
  */
@@ -366,20 +356,6 @@ const validateDeliverySlot = (deliverySlot, cartItems) => {
 
   if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
     return { valid: false, message: 'Cart is empty.' };
-  }
-
-  // Check if any item is a fruit
-  const hasFruit = cartItems.some(item => {
-    const itemType = (item.productType || item.type || '').toLowerCase();
-    return itemType === 'fruit';
-  });
-
-  // If cart contains any fruit, the 12–2 slot is not permitted
-  if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && hasFruit) {
-    return {
-      valid: false,
-      message: 'The 12:00 PM - 2:00 PM slot is not available for orders containing fruit items. Please select the 6:30 PM - 9:00 PM slot.'
-    };
   }
 
   return { valid: true };
@@ -407,39 +383,10 @@ const validateDeliveryDate = (deliveryDate) => {
 // Prices are in INR (Indian Rupees).
 
 const PRODUCT_CATALOG = {
-  fruits: [
-    { id: 1, name: 'Apple', price: 69, type: 'fruit', image: '/fruits/apple.png' },
-    { id: 2, name: 'Amla', price: 80, type: 'fruit', image: '/fruits/amla.png', outOfStock: true },
-    { id: 3, name: 'Black Grapes', price: 39, type: 'fruit', image: '/fruits/blackgrapes.png' },
-    { id: 4, name: 'Green Grapes', price: 69, type: 'fruit', image: '/fruits/greengrapes.png' },
-    { id: 5, name: 'Guava', price: 39, type: 'fruit', image: '/fruits/guava.png' },
-    { id: 6, name: 'Kiwi', price: 89, type: 'fruit', image: '/fruits/kiwi.png', outOfStock: true },
-    { id: 7, name: 'Oranges', price: 49, type: 'fruit', image: '/fruits/oranges.png' },
-    { id: 8, name: 'Papaya', price: 49, type: 'fruit', image: '/fruits/papaya.png' },
-    { id: 9, name: 'Pineapple', price: 49, type: 'fruit', image: '/fruits/Pineapple.png' }
-  ],
-  packs: [
-    { id: 1, name: 'Vit C Pack - Solo', price: 2399, type: 'pack', isSubscription: true, image: '/packs/vit-c_pack.png' },
-    { id: 2, name: 'Vit C Pack - Duo', price: 3999, type: 'pack', isSubscription: true, image: '/packs/vit-c_pack-duo.png' },
-    { id: 3, name: 'Standard Pack - Solo', price: 1999, type: 'pack', isSubscription: true, image: '/packs/standard_pack.png' },
-    { id: 4, name: 'Standard Pack - Duo', price: 3599, type: 'pack', isSubscription: true, image: '/packs/standard_pack-duo.png' }
-  ],
-  bowls: [
-    { id: 101, name: 'Vit C Bowl - Solo', price: 99, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack.png' },
-    { id: 102, name: 'Vit C Bowl - Duo', price: 179, type: 'bowl', isSubscription: false, image: '/packs/vit-c_pack-duo.png' },
-    { id: 103, name: 'Standard Bowl - Solo', price: 89, type: 'bowl', isSubscription: false, image: '/packs/standard_pack.png' },
-    { id: 104, name: 'Standard Bowl - Duo', price: 159, type: 'bowl', isSubscription: false, image: '/packs/standard_pack-duo.png' }
-  ],
-  refreshments: [
-    { id: 201, name: 'Coconut Juice', price: 129, type: 'refreshment', image: '/refreshments/coconut.png' },
-    { id: 202, name: 'Lassi Luxe', price: 59, type: 'refreshment', image: '/refreshments/lassi-luxe.png' },
-    { id: 203, name: 'Mohabbat Ka Sharbat', price: 79, type: 'refreshment', image: '/refreshments/mohabbat-ka-sharbat.png' },
-    { id: 204, name: 'Zafrani Badam', price: 69, type: 'refreshment', image: '/refreshments/zafrani-badam.png' }
-  ],
   fastfoods: [
     // Biryani
     { id: 301, name: 'Dum Biryani', price: 129, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
-    { id: 302, name: 'Fry Biryani', price: 139, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png', outOfStock: true },
+    { id: 302, name: 'Fry Biryani', price: 139, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
     { id: 303, name: 'Biryani Combo', price: 149, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
     { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
@@ -466,21 +413,7 @@ const PRODUCT_CATALOG = {
  */
 const getProductFromCatalog = (productId, productType) => {
   const id = parseInt(productId);
-  
-  if (productType === 'pack' || productType === 'subscription') {
-    return PRODUCT_CATALOG.packs.find(p => p.id === id) || null;
-  }
-  if (productType === 'bowl') {
-    return PRODUCT_CATALOG.bowls.find(p => p.id === id) || null;
-  }
-  if (productType === 'refreshment') {
-    return PRODUCT_CATALOG.refreshments.find(p => p.id === id) || null;
-  }
-  if (productType === 'fastfood') {
-    return PRODUCT_CATALOG.fastfoods.find(p => p.id === id) || null;
-  }
-  // Default to fruits
-  return PRODUCT_CATALOG.fruits.find(p => p.id === id) || null;
+  return PRODUCT_CATALOG.fastfoods.find(p => p.id === id) || null;
 };
 
 /**
@@ -489,16 +422,7 @@ const getProductFromCatalog = (productId, productType) => {
 const getProductByName = (name) => {
   if (!name) return null;
   const searchName = name.toLowerCase().trim();
-  
-  const allProducts = [
-    ...PRODUCT_CATALOG.fruits,
-    ...PRODUCT_CATALOG.packs,
-    ...PRODUCT_CATALOG.bowls,
-    ...PRODUCT_CATALOG.refreshments,
-    ...PRODUCT_CATALOG.fastfoods
-  ];
-  
-  return allProducts.find(p => p.name.toLowerCase() === searchName) || null;
+  return PRODUCT_CATALOG.fastfoods.find(p => p.name.toLowerCase() === searchName) || null;
 };
 
 // ========================================
@@ -696,18 +620,18 @@ const getNivaEmailFooter = () => {
   const uniqueId = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
   return `
               <div style="margin-top: 30px; padding-top: 25px; border-top: 2px solid #E5E7EB;">
-                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA 💚</h3>
+                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA ðŸ’š</h3>
                 
                 <div style="background-color: #F0FDF4; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 8px 0;">📢 Join our official WhatsApp Channel for updates &amp; offers:</p>
+                  <p style="margin: 0 0 8px 0;">ðŸ“¢ Join our official WhatsApp Channel for updates &amp; offers:</p>
                   <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #16A34A; font-weight: bold; text-decoration: underline;">https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v</a>
                 </div>
                 
                 <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us! 💚</p>
-                  <p style="margin: 0 0 5px 0;">📞 The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
-                  <p style="margin: 0 0 5px 0;">🍎 The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
-                  <p style="margin: 0 0 0 0;">💳 For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
+                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us! ðŸ’š</p>
+                  <p style="margin: 0 0 5px 0;">ðŸ“ž The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
+                  <p style="margin: 0 0 5px 0;">ðŸŽ The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
+                  <p style="margin: 0 0 0 0;">ðŸ’³ For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
                 </div>
                 
                 <p style="text-align: center; color: #6B7280; margin: 15px 0 5px 0;">Thank you for choosing <strong>NIVA</strong></p>
@@ -761,7 +685,7 @@ const emailTemplates = {
               <p>Thank you for your order! We've successfully received your request and our team is preparing it.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">📦 Order Details</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ“¦ Order Details</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Order Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
                 <p><strong>Payment Method:</strong> ${orderData.payment_method || 'Online Payment'}</p>
@@ -769,14 +693,14 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Order Summary</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Order Summary</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
                   </div>
                 `).join('')}
-                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: ₹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: â‚¹${orderData.total_amount}</strong></p>
               </div>
               
               <p>We'll notify you once a delivery partner accepts your order.</p>
@@ -804,21 +728,21 @@ const emailTemplates = {
               <p>A new order has been placed.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">👤 Customer &amp; Order Info</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ‘¤ Customer &amp; Order Info</h3>
                 <p><strong>Customer Name:</strong> ${orderData.customer_name}</p>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
                 <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
                 <p><strong>Payment:</strong> ${orderData.payment_method || 'Online Payment'}</p>
-                <p><strong>Total:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Total:</strong> â‚¹${orderData.total_amount}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Items</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: ₹${item.price} | Subtotal: ₹${item.price * item.quantity}</span>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: â‚¹${item.price} | Subtotal: â‚¹${item.price * item.quantity}</span>
                   </div>
                 `).join('')}
               </div>
@@ -833,7 +757,7 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `🚚 New Delivery Available - #${orderData.orderId} | NIVA`,
+      subject: `ðŸšš New Delivery Available - #${orderData.orderId} | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
@@ -853,15 +777,15 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">📦 Order Summary</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ“¦ Order Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
-                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Amount:</strong> â‚¹${orderData.total_amount}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Items to Deliver</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items to Deliver</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''} - Qty: ${item.quantity}
@@ -897,11 +821,11 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> has been accepted by our delivery partner and is now being prepared.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Items Ordered</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items Ordered</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
                   </div>
                 `).join('') : '<p>Order items confirmed</p>'}
               </div>
@@ -931,17 +855,17 @@ const emailTemplates = {
               <p>Order <strong>#${orderData.orderId}</strong> has been accepted by the delivery partner.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">📋 Order Info</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ“‹ Order Info</h3>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Items</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: ₹${item.price}</span>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: â‚¹${item.price}</span>
                   </div>
                 `).join('') : '<p>Order items confirmed</p>'}
               </div>
@@ -975,7 +899,7 @@ const emailTemplates = {
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Location:</strong> ${orderData.customer_college}</p>
                 <p><strong>Customer Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Amount to Collect:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Amount to Collect:</strong> â‚¹${orderData.total_amount}</p>
               </div>
               
               ${getNivaEmailFooter()}
@@ -1005,26 +929,26 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> is now out for delivery.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">� Your Order</h3>
+                <h3 style="margin-top: 0; color: #111;">ï¿½ Your Order</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
                   </div>
                 `).join('') : ''}
-                <p style="margin-top: 10px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 10px;"><strong>Total: â‚¹${orderData.total_amount}</strong></p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">�📍 Delivery Address</h3>
+                <h3 style="margin-top: 0; color: #111;">ï¿½ðŸ“ Delivery Address</h3>
                 <p>${orderData.customer_college || 'Your registered address'}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">📞 Delivery Partner Contacts</h3>
-                <p>📞 The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
-                <p>🍎 The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
-                <p>💳 For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
+                <h3 style="margin-top: 0; color: #111;">ðŸ“ž Delivery Partner Contacts</h3>
+                <p>ðŸ“ž The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
+                <p>ðŸŽ The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
+                <p>ðŸ’³ For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
               </div>
               
               <p>Please keep your phone available.</p>
@@ -1114,14 +1038,14 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> has been successfully delivered.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">🛒 Your Order</h3>
+                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Your Order</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: ₹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
                   </div>
                 `).join('') : ''}
-                <p style="margin-top: 10px;"><strong>Total: ₹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 10px;"><strong>Total: â‚¹${orderData.total_amount}</strong></p>
               </div>
               
               <p>We hope you enjoy your meal!</p>
@@ -1152,7 +1076,7 @@ const emailTemplates = {
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
-                <p><strong>Total:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Total:</strong> â‚¹${orderData.total_amount}</p>
               </div>
               
               ${getNivaEmailFooter()}
@@ -1179,10 +1103,10 @@ const emailTemplates = {
               <p>Great job! You have successfully completed the delivery.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #059669;">📦 Delivery Summary</h3>
+                <h3 style="margin-top: 0; color: #059669;">ðŸ“¦ Delivery Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Amount Collected:</strong> ₹${orderData.total_amount}</p>
+                <p><strong>Amount Collected:</strong> â‚¹${orderData.total_amount}</p>
                 <p><strong>Completed At:</strong> ${new Date().toLocaleString('en-IN')}</p>
               </div>
               
@@ -1195,370 +1119,8 @@ const emailTemplates = {
         </html>
       `
     })
-  },
-
-  // =======================
-  // SUBSCRIPTION EMAIL TEMPLATES
-  // =======================
-  
-  subscriptionStarted: {
-    customer: (orderData) => ({
-      subject: '🎉 Subscription Started - Your Daily Deliveries Begin Soon!',
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">🎉 Subscription Started!</h1>
-              <p style="margin: 10px 0 0 0; font-size: 16px;">Your daily fruit deliveries begin soon</p>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              <p>Thank you for choosing our subscription pack! Your subscription has been successfully activated.</p>
-              
-              <div style="background-color: #F3E8FF; border-left: 4px solid #8B5CF6; padding: 20px; margin: 20px 0; border-radius: 5px;">
-                <h3 style="margin-top: 0; color: #6D28D9;">📅 Your Subscription Details</h3>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Start Date:</strong> ${orderData.start_date}</p>
-                <p><strong>End Date:</strong> ${orderData.end_date}</p>
-                <p><strong>Total Delivery Days:</strong> ${orderData.total_days} days</p>
-              </div>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #374151;">🚚 First Delivery</h3>
-                <p style="font-size: 18px; color: #8B5CF6;"><strong>Day 1 delivery on: ${orderData.first_delivery_date}</strong></p>
-                <p>Be ready to receive your fresh fruits!</p>
-              </div>
-              
-              <div style="background-color: #FEF3C7; padding: 15px; border-radius: 8px; margin: 20px 0;">
-                <p style="margin: 0;"><strong>📌 Note:</strong> Deliveries are scheduled every day except Sundays. You can track your subscription in the app.</p>
-              </div>
-              
-              <p style="text-align: center; font-size: 18px;">Stay healthy! 🍎🍊🍌🍇🍓</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    }),
-    admin: (orderData) => ({
-      subject: `📦 New Subscription Order - ${orderData.pack_name} #${orderData.orderId}`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">📦 New Subscription Order</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>A new subscription order has been placed.</p>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0;">Order Details</h3>
-                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Email:</strong> ${orderData.customer_email}</p>
-                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Location:</strong> ${orderData.customer_college}</p>
-                <p><strong>Start Date:</strong> ${orderData.start_date}</p>
-                <p><strong>End Date:</strong> ${orderData.end_date}</p>
-                <p><strong>Total Days:</strong> ${orderData.total_days}</p>
-                <p><strong>Amount:</strong> ₹${orderData.total_amount}</p>
-              </div>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    })
-  },
-
-  subscriptionOutForDelivery: {
-    customer: (orderData) => ({
-      subject: `🚚 Day ${orderData.day_number} - Your Subscription Order is Out for Delivery!`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">🚚 Out for Delivery!</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              
-              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <h2 style="margin: 0; color: #D97706;">Day ${orderData.day_number}</h2>
-                <p style="margin: 10px 0 0 0; font-size: 16px;">Your subscription order is out for delivery today!</p>
-              </div>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Date:</strong> ${orderData.delivery_date}</p>
-                <p><strong>Remaining Days:</strong> ${orderData.remaining_days}</p>
-              </div>
-              
-              <p>Please be available to receive your fresh fruits. 🍎🍊🍌</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    }),
-    admin: (orderData) => ({
-      subject: `🚚 Subscription Day ${orderData.day_number} Out for Delivery - ${orderData.customer_name}`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">🚚 Subscription Out for Delivery</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Day:</strong> ${orderData.day_number} of ${orderData.total_days}</p>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Date:</strong> ${orderData.delivery_date}</p>
-                <p><strong>Marked by:</strong> ${orderData.marked_by}</p>
-              </div>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    })
-  },
-
-  subscriptionDelivered: {
-    customer: (orderData) => ({
-      subject: `✅ Day ${orderData.day_number} Delivered - Have a Nice Day!`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">✅ Delivered!</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              
-              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <h2 style="margin: 0; color: #059669;">Day ${orderData.day_number} ✓</h2>
-                <p style="margin: 10px 0 0 0; font-size: 16px;">Your subscription delivery has been completed!</p>
-              </div>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0;">📊 Subscription Progress</h3>
-                <p><strong>Delivered:</strong> ${orderData.delivered_days} days</p>
-                <p><strong>Remaining:</strong> ${orderData.remaining_days} days</p>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-              </div>
-              
-              <p style="text-align: center; font-size: 20px;">Have a nice day! 🌟</p>
-              <p style="text-align: center;">Enjoy your fresh fruits! 🍎🍊🍌🍇🍓</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    }),
-    admin: (orderData) => ({
-      subject: `✅ Subscription Day ${orderData.day_number} Delivered - ${orderData.customer_name}`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">✅ Subscription Delivered</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Day:</strong> ${orderData.day_number} of ${orderData.total_days}</p>
-                <p><strong>Delivered:</strong> ${orderData.delivered_days} days</p>
-                <p><strong>Remaining:</strong> ${orderData.remaining_days} days</p>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Date:</strong> ${orderData.delivery_date}</p>
-                <p><strong>Marked by:</strong> ${orderData.marked_by}</p>
-              </div>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    })
-  },
-
-  // Next Day Delivery Reminder - sent to customers after today's delivery is completed
-  nextDayReminder: {
-    customer: (orderData) => ({
-      subject: `📅 Tomorrow: Day ${orderData.next_day_number} Subscription Delivery`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">📅 Tomorrow's Delivery Reminder</h1>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>Dear <strong>${orderData.customer_name}</strong>,</p>
-              
-              <div style="background-color: #D1FAE5; border: 2px solid #10B981; padding: 15px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <p style="margin: 0; color: #059669; font-size: 16px;">✅ Today's Day ${orderData.today_day_number} delivery completed!</p>
-              </div>
-              
-              <div style="padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <h2 style="margin: 0; color: #7C3AED;">Tomorrow: Day ${orderData.next_day_number}</h2>
-                <p style="margin: 10px 0 0 0; font-size: 16px;">${orderData.next_delivery_date}</p>
-              </div>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0;">📦 Your Subscription Pack</h3>
-                <p><strong>Pack:</strong> ${orderData.pack_name}</p>
-                <p><strong>Progress:</strong> ${orderData.delivered_days} of ${orderData.total_days} days delivered</p>
-                <p><strong>Remaining:</strong> ${orderData.remaining_days} days</p>
-              </div>
-              
-              <p style="text-align: center;">Get ready for your fresh fruits tomorrow! 🍎🍊🍌</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    }),
-    admin: (orderData) => ({
-      subject: `📅 Tomorrow's Subscription Deliveries - Day ${orderData.next_day_number} (${orderData.total_customers} customers)`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">📅 Tomorrow's Delivery Summary</h1>
-              <p style="margin: 10px 0 0 0;">Day ${orderData.next_day_number} • ${orderData.next_delivery_date}</p>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <div style="background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <h2 style="margin: 0; color: #7C3AED;">${orderData.total_customers}</h2>
-                <p style="margin: 5px 0 0 0;">Subscription Deliveries Tomorrow</p>
-              </div>
-              
-              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0;">📊 Today's Summary</h3>
-                <p><strong>Day ${orderData.today_day_number} Completed:</strong> ${orderData.delivered_today} deliveries</p>
-                <p><strong>All Customers Notified:</strong> ✅ Yes</p>
-              </div>
-              
-              <h3>📋 Tomorrow's Customers:</h3>
-              <div style="background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0;">
-                ${orderData.customer_list.map(c => `
-                  <div style="padding: 12px 15px; border-bottom: 1px solid #E5E7EB;">
-                    <strong>${c.name}</strong><br>
-                    <span style="color: #6B7280; font-size: 14px;">${c.college} • ${c.phone}</span>
-                  </div>
-                `).join('')}
-              </div>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    }),
-    partner: (orderData) => ({
-      subject: `📅 Tomorrow's Subscription Deliveries - Day ${orderData.next_day_number} (${orderData.total_customers} customers)`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
-        <body>
-          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <div style="background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
-              <h1 style="margin: 0;">📅 Tomorrow's Delivery Schedule</h1>
-              <p style="margin: 10px 0 0 0;">Day ${orderData.next_day_number} • ${orderData.next_delivery_date}</p>
-            </div>
-            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
-              <p>Hello Partner,</p>
-              
-              <div style="background-color: #EDE9FE; padding: 20px; border-radius: 8px; margin: 20px 0; text-align: center;">
-                <h2 style="margin: 0; color: #7C3AED;">${orderData.total_customers}</h2>
-                <p style="margin: 5px 0 0 0;">Subscription Deliveries Tomorrow</p>
-              </div>
-              
-              <h3>📋 Customers to Deliver:</h3>
-              <div style="background-color: #ffffff; border: 1px solid #E5E7EB; border-radius: 8px; margin: 20px 0;">
-                ${orderData.customer_list.map(c => `
-                  <div style="padding: 12px 15px; border-bottom: 1px solid #E5E7EB;">
-                    <strong>${c.name}</strong><br>
-                    <span style="color: #6B7280; font-size: 14px;">${c.college}</span><br>
-                    <span style="color: #3B82F6;">📞 ${c.phone}</span>
-                  </div>
-                `).join('')}
-              </div>
-              
-              <p style="text-align: center; margin-top: 20px;">Please prepare for tomorrow's deliveries! 🚚</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    })
   }
 };
-
-// Helper function to send subscription emails (only to customer and admin, not partner)
-async function sendSubscriptionEmail(templateType, orderData) {
-  const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
-  const templates = emailTemplates[templateType];
-  
-  if (!templates) {
-    console.error(`Email template '${templateType}' not found`);
-    return;
-  }
-  
-  try {
-    // Send to customer
-    if (orderData.customer_email) {
-      const customerEmail = templates.customer(orderData);
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: orderData.customer_email,
-        subject: customerEmail.subject,
-        html: customerEmail.html
-      });
-      console.log(`✅ Subscription customer email sent for ${templateType}`);
-    }
-    
-    // Send to admin
-    if (templates.admin) {
-      const adminEmailTemplate = templates.admin(orderData);
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: adminEmail,
-        subject: adminEmailTemplate.subject,
-        html: adminEmailTemplate.html
-      });
-      console.log(`✅ Subscription admin email sent for ${templateType}`);
-    }
-  } catch (error) {
-    console.error(`❌ Error sending subscription emails for ${templateType}:`, error.message);
-  }
-}
 
 // Helper function to send emails to all stakeholders
 async function sendEmailsToAll(templateType, orderData) {
@@ -1577,7 +1139,7 @@ async function sendEmailsToAll(templateType, orderData) {
         subject: customerEmail.subject,
         html: customerEmail.html
       });
-      console.log(`✅ Customer email sent for ${templateType}`);
+      console.log(`âœ… Customer email sent for ${templateType}`);
     }
     
     // Send to admin
@@ -1588,7 +1150,7 @@ async function sendEmailsToAll(templateType, orderData) {
       subject: adminEmailTemplate.subject,
       html: adminEmailTemplate.html
     });
-    console.log(`✅ Admin email sent for ${templateType}`);
+    console.log(`âœ… Admin email sent for ${templateType}`);
     
     // Send to partner
     if (partnerEmail) {
@@ -1599,10 +1161,10 @@ async function sendEmailsToAll(templateType, orderData) {
         subject: partnerEmailTemplate.subject,
         html: partnerEmailTemplate.html
       });
-      console.log(`✅ Partner email sent for ${templateType}`);
+      console.log(`âœ… Partner email sent for ${templateType}`);
     }
   } catch (error) {
-    console.error(`❌ Error sending emails for ${templateType}:`, error.message);
+    console.error(`âŒ Error sending emails for ${templateType}:`, error.message);
   }
 }
 
@@ -1802,8 +1364,8 @@ app.post('/api/admin/send-otp', async (req, res) => {
             <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; font-size: 36px; font-weight: bold; text-align: center; padding: 20px; border-radius: 8px; letter-spacing: 8px; margin: 30px 0;">
               ${otp}
             </div>
-            <p style="color: #666; font-size: 14px; margin-top: 20px;">⏱️ This OTP is valid for <strong>5 minutes</strong> only.</p>
-            <p style="color: #666; font-size: 14px;">🔒 If you didn't request this OTP, please ignore this email.</p>
+            <p style="color: #666; font-size: 14px; margin-top: 20px;">â±ï¸ This OTP is valid for <strong>5 minutes</strong> only.</p>
+            <p style="color: #666; font-size: 14px;">ðŸ”’ If you didn't request this OTP, please ignore this email.</p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
             <p style="color: #999; font-size: 12px; text-align: center;">Fruit Bowl Delivery Admin System</p>
           </div>
@@ -1940,11 +1502,11 @@ app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (
       return res.status(400).json({ success: false, message: 'Partner with this phone already exists' });
     }
 
-    // Create Supabase Auth user — Supabase handles password hashing internally
+    // Create Supabase Auth user â€” Supabase handles password hashing internally
     const partnerEmail = `${phone}@partner.com`;
     const { data: authData, error: authError } = await supabase.auth.admin.createUser({
       email: partnerEmail,
-      password: password, // Plain text — Supabase hashes internally
+      password: password, // Plain text â€” Supabase hashes internally
       email_confirm: true,
       user_metadata: { name, phone, role: 'partner' },
       app_metadata: { role: 'partner' }
@@ -1975,7 +1537,7 @@ app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (
       .single());
 
     if (error && error.message && error.message.includes('supabase_id')) {
-      // Column doesn't exist yet — insert without it
+      // Column doesn't exist yet â€” insert without it
       ({ data, error } = await supabase
         .from('partners')
         .insert([insertData])
@@ -2101,7 +1663,7 @@ app.put('/api/partner/slot-control', authenticateToken, requireRole('partner', '
 
     if (error) throw error;
 
-    console.log(`✅ Slot control updated for ${userPhone}:`, updateData);
+    console.log(`âœ… Slot control updated for ${userPhone}:`, updateData);
     res.json({ success: true, partner: data, message: 'Slot availability updated successfully' });
   } catch (error) {
     console.error('Error updating slot control:', error);
@@ -2198,15 +1760,13 @@ app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req,
     const { data: customers } = await supabase.from('customers').select('*');
     
     const totalRevenue = orders.reduce((sum, order) => sum + (order.amount || 0), 0);
-    const activeSubscriptions = orders.filter(o => o.status === 'active').length;
     
     res.json({
       success: true,
       stats: {
         totalOrders: orders.length,
         totalCustomers: customers.length,
-        totalRevenue,
-        activeSubscriptions
+        totalRevenue
       }
     });
   } catch (error) {
@@ -2215,283 +1775,6 @@ app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req,
   }
 });
 
-// =======================
-// PACKS ENDPOINTS (Admin)
-// =======================
-
-// Get all packs
-// SECURITY: Protected - Only authenticated Admins can manage packs
-app.get('/api/admin/packs', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('packs')
-      .select('*')
-      .order('created_at', { ascending: false });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, packs: data });
-  } catch (error) {
-    console.error('Error fetching packs:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
-  }
-});
-
-// Create pack
-// SECURITY: Protected - Only authenticated Admins can create packs
-app.post('/api/admin/packs', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { packName, packDescription, usesOfPack, numberOfDays, category, cost, items } = req.body;
-    
-    if (!packName || !packDescription || !usesOfPack || !numberOfDays || !category || !cost || !items) {
-      return res.status(400).json({ success: false, message: 'All fields are required' });
-    }
-    
-    const { data, error } = await supabase
-      .from('packs')
-      .insert([{
-        pack_name: packName,
-        pack_description: packDescription,
-        uses_of_pack: usesOfPack,
-        number_of_days: parseInt(numberOfDays),
-        category: category,
-        cost: parseFloat(cost),
-        items: items
-      }])
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    res.json({ success: true, pack: data, message: 'Pack created successfully' });
-  } catch (error) {
-    console.error('Error creating pack:', error);
-    res.status(500).json({ success: false, message: error.message || 'Failed to create pack' });
-  }
-});
-
-// Delete pack
-// SECURITY: Protected - Only authenticated Admins can delete packs
-app.delete('/api/admin/packs/:id', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    const { error } = await supabase
-      .from('packs')
-      .delete()
-      .eq('id', id);
-    
-    if (error) throw error;
-    
-    res.json({ success: true, message: 'Pack deleted successfully' });
-  } catch (error) {
-    console.error('Error deleting pack:', error);
-    res.status(500).json({ success: false, message: 'Failed to delete pack' });
-  }
-});
-
-// =======================
-// FRUITS ENDPOINTS (Admin)
-// =======================
-
-// Get all fruits
-// SECURITY: Protected - Only authenticated Admins can manage fruits
-app.get('/api/admin/fruits', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('fruits')
-      .select('*')
-      .order('created_at', { ascending: false });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, fruits: data });
-  } catch (error) {
-    console.error('Error fetching fruits:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
-  }
-});
-
-// Create fruit (with image upload)
-// SECURITY: Protected - Only authenticated Admins can create fruits
-app.post('/api/admin/fruits', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { name, description, category, price, image } = req.body;
-    
-    if (!name || !description || !category || !price) {
-      return res.status(400).json({ success: false, message: 'Name, description, category and price are required' });
-    }
-    
-    const { data, error } = await supabase
-      .from('fruits')
-      .insert([{
-        name: name,
-        description: description,
-        category: category,
-        price: parseFloat(price),
-        image_url: image || null
-      }])
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    res.json({ success: true, fruit: data, message: 'Fruit added successfully' });
-  } catch (error) {
-    console.error('Error creating fruit:', error);
-    res.status(500).json({ success: false, message: error.message || 'Failed to add fruit' });
-  }
-});
-
-// Delete fruit
-// SECURITY: Protected - Only authenticated Admins can delete fruits
-app.delete('/api/admin/fruits/:id', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    const { error } = await supabase
-      .from('fruits')
-      .delete()
-      .eq('id', id);
-    
-    if (error) throw error;
-    
-    res.json({ success: true, message: 'Fruit deleted successfully' });
-  } catch (error) {
-    console.error('Error deleting fruit:', error);
-    res.status(500).json({ success: false, message: 'Failed to delete fruit' });
-  }
-});
-
-// =======================
-// CUSTOMER ENDPOINTS
-// =======================
-
-// Get packs for customers
-app.get('/api/customer/packs', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('packs')
-      .select('*')
-      .order('cost', { ascending: true });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, packs: data });
-  } catch (error) {
-    console.error('Error fetching packs:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
-  }
-});
-
-// Get fruits for customers
-app.get('/api/customer/fruits', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('fruits')
-      .select('*')
-      .order('name', { ascending: true });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, fruits: data });
-  } catch (error) {
-    console.error('Error fetching fruits:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
-  }
-});
-
-// Get fruits (public endpoint for search)
-app.get('/api/fruits', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('fruits')
-      .select('*')
-      .order('name', { ascending: true });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error fetching fruits:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch fruits' });
-  }
-});
-
-// Get packs (public endpoint for search)
-app.get('/api/packs', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('packs')
-      .select('*')
-      .order('cost', { ascending: true });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error fetching packs:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch packs' });
-  }
-});
-
-// Create order (Customer)
-// SECURITY: Protected - Only authenticated users can create orders
-app.post('/api/customer/order', authenticateToken, async (req, res) => {
-  try {
-    const { customerId, subscriptionDays, amount } = req.body;
-    
-    const { data, error } = await supabase
-      .from('orders')
-      .insert([
-        {
-          customer_id: customerId,
-          subscription_days: subscriptionDays,
-          amount: amount,
-          status: 'pending',
-          start_date: new Date().toISOString()
-        }
-      ])
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    // Get customer email
-    const { data: customer } = await supabase
-      .from('customers')
-      .select('email, name')
-      .eq('id', customerId)
-      .single();
-    
-    // Send confirmation email
-    if (customer && customer.email) {
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: customer.email,
-        subject: 'Order Confirmation - Fruit Bowl Delivery',
-        html: `
-          <h2>Order Confirmed!</h2>
-          <p>Hi ${customer.name},</p>
-          <p>Your fruit bowl subscription order has been placed successfully.</p>
-          <p><strong>Order Details:</strong></p>
-          <ul>
-            <li>Order ID: ${data.id}</li>
-            <li>Subscription: ${subscriptionDays} days</li>
-            <li>Amount: ₹${amount}</li>
-          </ul>
-          <p>You will receive fresh fruit bowls daily (except Sundays).</p>
-          <p>Thank you for choosing our service!</p>
-        `
-      });
-    }
-    
-    res.json({ success: true, order: data, message: 'Order placed successfully' });
-  } catch (error) {
-    console.error('Error creating order:', error);
-    res.status(500).json({ success: false, message: 'Failed to create order' });
-  }
-});
 
 // Get partner deliveries
 // SECURITY: Protected - Only authenticated Partners/Admins can view deliveries
@@ -2733,7 +2016,7 @@ app.put('/api/partner/delivery/:id/status', authenticateToken, requireRole('part
           <h2>Delivery Completed</h2>
           <p>Hi ${customer.name},</p>
           <p>Your fruit bowl has been delivered successfully!</p>
-          <p>Enjoy your fresh fruits. 🍎🍊🍌🍇🍓</p>
+          <p>Enjoy your fresh fruits. ðŸŽðŸŠðŸŒðŸ‡ðŸ“</p>
           <p>See you tomorrow!</p>
         `
       });
@@ -2806,7 +2089,7 @@ app.get('/api/payment/test', async (req, res) => {
  * 4. Razorpay order is created with server-calculated amount
  * 5. Pending order stored in DB with razorpay_order_id for verification
  * 
- * WHY THIS PREVENTS ₹1 MANIPULATION:
+ * WHY THIS PREVENTS â‚¹1 MANIPULATION:
  * - The frontend cannot send a fake price
  * - All prices come from the database (source of truth)
  * - The razorpay_order_id is linked to the server-calculated amount
@@ -2818,7 +2101,7 @@ app.get('/api/payment/test', async (req, res) => {
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
 app.post('/api/payment/create-order', async (req, res) => {
   try {
-    const { cartItems, couponCode, customerId, deliverySlot, deliveryDate } = req.body;
+    const { cartItems, couponCode, customerId, deliverySlot, deliveryDate, deliveryType, hostelType, hostelName, roomNumber, roomDeliveryCharge } = req.body;
     
     // ========================================================================
     // VALIDATION: Ensure cart items exist and have required fields
@@ -2850,6 +2133,33 @@ app.post('/api/payment/create-order', async (req, res) => {
         success: false,
         message: dateValidation.message
       });
+    }
+
+    // ========================================================================
+    // VALIDATION: Room delivery fields
+    // ========================================================================
+    const VALID_HOSTEL_TYPES = ['girls', 'boys'];
+    const VALID_HOSTELS = { girls: ['Narmada', 'Krishna', 'Yamuna', 'Godavari', 'Ganga'], boys: ['Ganga-A', 'Vedhavathi', 'Ganga-B', 'New Hostel'] };
+    let serverRoomDeliveryCharge = 0;
+
+    if (deliveryType === 'room') {
+      if (!hostelType || !VALID_HOSTEL_TYPES.includes(hostelType)) {
+        return res.status(400).json({ success: false, message: 'Invalid hostel type for room delivery.' });
+      }
+      if (!hostelName || !VALID_HOSTELS[hostelType].includes(hostelName)) {
+        return res.status(400).json({ success: false, message: 'Invalid hostel name for room delivery.' });
+      }
+      if (hostelType === 'boys' && (!roomNumber || !roomNumber.trim())) {
+        return res.status(400).json({ success: false, message: 'Room number is required for boys hostel delivery.' });
+      }
+
+      // Server-side room delivery charge calculation (never trust client)
+      const totalQty = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
+      if (totalQty <= 2) serverRoomDeliveryCharge = 29;
+      else if (totalQty <= 4) serverRoomDeliveryCharge = 49;
+      else if (totalQty <= 6) serverRoomDeliveryCharge = 55;
+      else if (totalQty <= 8) serverRoomDeliveryCharge = 59;
+      else serverRoomDeliveryCharge = 65;
     }
 
     // ========================================================================
@@ -2920,26 +2230,6 @@ app.post('/api/payment/create-order', async (req, res) => {
         productData = getProductByName(cartItem.name);
       }
 
-      // If still not found, try Supabase for subscription packs (which might be in DB)
-      if (!productData && (cartItem.productType === 'pack' || cartItem.isSubscription)) {
-        const { data, error } = await supabase
-          .from('packs')
-          .select('id, name, price, is_open')
-          .eq('id', cartItem.id)
-          .single();
-        
-        if (!error && data) {
-          // Check if pack is still open for purchase
-          if (data.is_open === false) {
-            return res.status(400).json({ 
-              success: false, 
-              message: `"${data.name}" is currently not available for purchase.` 
-            });
-          }
-          productData = data;
-        }
-      }
-
       // If product still not found, reject the order
       if (!productData) {
         console.error(`SECURITY: Product not found - ID: ${cartItem.id}, Name: ${cartItem.name}, Type: ${cartItem.productType}`);
@@ -2972,13 +2262,9 @@ app.post('/api/payment/create-order', async (req, res) => {
         price: serverPrice, // FROM SERVER CATALOG
         quantity: quantity,
         total: itemTotal,
-        productType: cartItem.productType || productData.type || 'fruit',
-        isSubscription: cartItem.isSubscription || productData.isSubscription || false,
-        // Include image from server catalog
+        productType: cartItem.productType || productData.type || 'fastfood',
         image: productData.image || cartItem.image,
-        // Preserve any customization data
-        type: cartItem.type || productData.type,
-        fruits: cartItem.fruits
+        type: cartItem.type || productData.type
       });
     }
 
@@ -3073,9 +2359,9 @@ app.post('/api/payment/create-order', async (req, res) => {
     }
 
     // ========================================================================
-    // CALCULATE FINAL AMOUNT - Server-side only
+    // CALCULATE FINAL AMOUNT - Server-side only (includes room delivery charge)
     // ========================================================================
-    const finalAmount = Math.max(serverCalculatedTotal - discountAmount, 0);
+    const finalAmount = Math.max(serverCalculatedTotal - discountAmount, 0) + serverRoomDeliveryCharge;
 
     if (finalAmount <= 0) {
       return res.status(400).json({ 
@@ -3099,7 +2385,9 @@ app.post('/api/payment/create-order', async (req, res) => {
         items_count: verifiedItems.length,
         original_total: serverCalculatedTotal,
         discount: discountAmount,
-        coupon_code: appliedCoupon?.code || ''
+        coupon_code: appliedCoupon?.code || '',
+        delivery_type: deliveryType || 'normal',
+        room_delivery_charge: serverRoomDeliveryCharge
       }
     };
     
@@ -3120,6 +2408,11 @@ app.post('/api/payment/create-order', async (req, res) => {
         coupon_code: appliedCoupon?.code || null,
         delivery_slot: deliverySlot,
         delivery_date: deliveryDate,
+        delivery_type: deliveryType || 'normal',
+        hostel_type: deliveryType === 'room' ? hostelType : null,
+        hostel_name: deliveryType === 'room' ? hostelName : null,
+        room_number: deliveryType === 'room' && hostelType === 'boys' ? roomNumber : null,
+        room_delivery_charge: serverRoomDeliveryCharge,
         status: 'pending',
         created_at: new Date().toISOString(),
         expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min expiry
@@ -3137,7 +2430,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     // ========================================================================
     // RETURN ORDER DETAILS - Amount shown is server-calculated
     // ========================================================================
-    console.log(`✅ Secure order created: ${razorpayOrder.id} | Amount: ₹${finalAmount} (from DB)`);
+    console.log(`âœ… Secure order created: ${razorpayOrder.id} | Amount: â‚¹${finalAmount} (from DB)`);
 
     res.json({
       success: true,
@@ -3178,22 +2471,22 @@ app.post('/api/payment/create-order', async (req, res) => {
  * or React re-renders after a payment.failed event).
  *
  * SECURITY CHECKS:
- * 1. Duplicate check by razorpay_payment_id (NOT order_id — one order can
+ * 1. Duplicate check by razorpay_payment_id (NOT order_id â€” one order can
  *    have multiple payment attempts)
  * 2. Verify Razorpay signature using HMAC SHA256
  * 3. Fetch actual payment from Razorpay API & confirm captured/authorized
  * 4. Verify paid amount matches the pending order amount
- * 5. Save order ONLY after all checks pass — failed payments are never stored
+ * 5. Save order ONLY after all checks pass â€” failed payments are never stored
  * 6. Send confirmation emails
  * ============================================================================
  */
 app.post('/api/payment/verify', async (req, res) => {
   try {
     console.log('========================================================');
-    console.log('🔄 [VERIFY] Payment verification endpoint HIT');
-    console.log('🔄 [VERIFY] Timestamp:', new Date().toISOString());
-    console.log('🔄 [VERIFY] Request body keys:', Object.keys(req.body));
-    console.log('🔄 [VERIFY] Body:', JSON.stringify(req.body, null, 2));
+    console.log('ðŸ”„ [VERIFY] Payment verification endpoint HIT');
+    console.log('ðŸ”„ [VERIFY] Timestamp:', new Date().toISOString());
+    console.log('ðŸ”„ [VERIFY] Request body keys:', Object.keys(req.body));
+    console.log('ðŸ”„ [VERIFY] Body:', JSON.stringify(req.body, null, 2));
     console.log('========================================================');
 
     const {
@@ -3205,27 +2498,23 @@ app.post('/api/payment/verify', async (req, res) => {
       customer_name,
       customer_email,
       customer_phone,
-      customer_college,
-      is_subscription,
-      subscription_start_date,
-      subscription_end_date
+      customer_college
     } = req.body;
 
-    console.log('🔍 [VERIFY] Parsed fields:', {
+    console.log('ðŸ” [VERIFY] Parsed fields:', {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature: razorpay_signature ? razorpay_signature.substring(0, 12) + '...' : 'MISSING',
       customer_id,
       customer_name,
-      customer_email,
-      is_subscription
+      customer_email
     });
     
     // ========================================================================
     // VALIDATION: All payment details are required
     // ========================================================================
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      console.error('🚨 [VERIFY] SECURITY: Missing payment details in verification request');
+      console.error('ðŸš¨ [VERIFY] SECURITY: Missing payment details in verification request');
       console.error('  razorpay_order_id:', razorpay_order_id || 'MISSING');
       console.error('  razorpay_payment_id:', razorpay_payment_id || 'MISSING');
       console.error('  razorpay_signature:', razorpay_signature ? 'present' : 'MISSING');
@@ -3236,7 +2525,7 @@ app.post('/api/payment/verify', async (req, res) => {
     }
     
     if (!razorpayKeySecret) {
-      console.error('🚨 [VERIFY] CRITICAL: RAZORPAY_KEY_SECRET not configured');
+      console.error('ðŸš¨ [VERIFY] CRITICAL: RAZORPAY_KEY_SECRET not configured');
       return res.status(500).json({ 
         success: false, 
         message: 'Payment verification not configured' 
@@ -3262,7 +2551,7 @@ app.post('/api/payment/verify', async (req, res) => {
         .eq('payment_id', razorpay_payment_id)
         .single();
 
-      console.warn(`⚠️ [VERIFY] Duplicate payment_id detected: ${razorpay_payment_id} (order ${existingPayment.id}) — returning existing order`);
+      console.warn(`âš ï¸ [VERIFY] Duplicate payment_id detected: ${razorpay_payment_id} (order ${existingPayment.id}) â€” returning existing order`);
       return res.json({ 
         success: true, 
         message: 'Payment already processed. Order exists.',
@@ -3271,7 +2560,7 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
-    console.log(`🔍 [VERIFY] No duplicate found for payment_id: ${razorpay_payment_id}`);
+    console.log(`ðŸ” [VERIFY] No duplicate found for payment_id: ${razorpay_payment_id}`);
     
     // ========================================================================
     // STEP 2: SIGNATURE VERIFICATION using HMAC SHA256
@@ -3283,7 +2572,7 @@ app.post('/api/payment/verify', async (req, res) => {
       .digest('hex');
     
     if (generatedSignature !== razorpay_signature) {
-      console.error('🚨 [VERIFY] SECURITY: Invalid payment signature detected');
+      console.error('ðŸš¨ [VERIFY] SECURITY: Invalid payment signature detected');
       console.error(`  Expected: ${generatedSignature}`);
       console.error(`  Received: ${razorpay_signature}`);
       return res.status(400).json({ 
@@ -3292,7 +2581,7 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
-    console.log(`✅ [VERIFY] Signature verified for order: ${razorpay_order_id}`);
+    console.log(`âœ… [VERIFY] Signature verified for order: ${razorpay_order_id}`);
     
     // ========================================================================
     // STEP 3: FETCH PAYMENT FROM RAZORPAY API
@@ -3300,9 +2589,9 @@ app.post('/api/payment/verify', async (req, res) => {
     let payment;
     try {
       payment = await razorpay.payments.fetch(razorpay_payment_id);
-      console.log(`📋 [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
+      console.log(`ðŸ“‹ [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
     } catch (fetchError) {
-      console.error('❌ [VERIFY] Error fetching payment from Razorpay:', fetchError.message);
+      console.error('âŒ [VERIFY] Error fetching payment from Razorpay:', fetchError.message);
       return res.status(500).json({ 
         success: false, 
         message: 'Could not verify payment with Razorpay. Please contact support.',
@@ -3311,11 +2600,11 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     // ========================================================================
-    // STEP 4: VERIFY PAYMENT STATUS — only captured/authorized are valid
+    // STEP 4: VERIFY PAYMENT STATUS â€” only captured/authorized are valid
     // Failed / pending payments are NEVER saved to the orders table.
     // ========================================================================
     if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      console.error(`🚨 [VERIFY] Payment status invalid: ${payment.status}`);
+      console.error(`ðŸš¨ [VERIFY] Payment status invalid: ${payment.status}`);
       
       if (payment.status === 'failed') {
         // Do NOT store anything for failed payments
@@ -3343,7 +2632,7 @@ app.post('/api/payment/verify', async (req, res) => {
 
     // ========================================================================
     // STEP 5: FETCH PENDING ORDER & VERIFY AMOUNT
-    // Do NOT filter by status='pending' — a retry for the same razorpay_order_id
+    // Do NOT filter by status='pending' â€” a retry for the same razorpay_order_id
     // should still work even if pending_orders was previously updated.
     // ========================================================================
     const { data: pendingOrder } = await supabase
@@ -3357,9 +2646,9 @@ app.post('/api/payment/verify', async (req, res) => {
       const paidAmountPaise = payment.amount;
 
       if (paidAmountPaise !== expectedAmountPaise) {
-        console.error('🚨 [VERIFY] SECURITY ALERT: Payment amount mismatch!');
-        console.error(`  Expected: ${expectedAmountPaise} paise (₹${pendingOrder.final_amount})`);
-        console.error(`  Paid: ${paidAmountPaise} paise (₹${paidAmountPaise / 100})`);
+        console.error('ðŸš¨ [VERIFY] SECURITY ALERT: Payment amount mismatch!');
+        console.error(`  Expected: ${expectedAmountPaise} paise (â‚¹${pendingOrder.final_amount})`);
+        console.error(`  Paid: ${paidAmountPaise} paise (â‚¹${paidAmountPaise / 100})`);
         
         // Mark as suspicious
         await supabase
@@ -3388,13 +2677,13 @@ app.post('/api/payment/verify', async (req, res) => {
         })
         .eq('razorpay_order_id', razorpay_order_id);
 
-      console.log(`✅ [VERIFY] Amount matched: ₹${pendingOrder.final_amount}`);
+      console.log(`âœ… [VERIFY] Amount matched: â‚¹${pendingOrder.final_amount}`);
     } else {
-      console.warn(`⚠️ [VERIFY] No pending order found for razorpay_order_id: ${razorpay_order_id}. Proceeding with Razorpay amount.`);
+      console.warn(`âš ï¸ [VERIFY] No pending order found for razorpay_order_id: ${razorpay_order_id}. Proceeding with Razorpay amount.`);
     }
 
     // ========================================================================
-    // STEP 6: SAVE ORDER TO DATABASE (atomic — in the same request as verify)
+    // STEP 6: SAVE ORDER TO DATABASE (atomic â€” in the same request as verify)
     // This is the critical fix: order is ONLY created here, after ALL checks pass.
     // Failed payments never reach this point.
     // ========================================================================
@@ -3408,44 +2697,18 @@ app.post('/api/payment/verify', async (req, res) => {
       ? pendingOrder.final_amount
       : payment.amount / 100;
 
-    // Generate delivery dates if subscription
-    let delivery_dates = [];
-    if (is_subscription && subscription_start_date && subscription_end_date) {
-      const startDate = new Date(subscription_start_date);
-      const endDate = new Date(subscription_end_date);
-      let currentDate = new Date(startDate);
-      let dayNumber = 0;
-      
-      while (currentDate <= endDate) {
-        const isSunday = currentDate.getDay() === 0;
-        if (!isSunday) dayNumber++;
-        
-        delivery_dates.push({
-          date: currentDate.toISOString().split('T')[0],
-          day_number: isSunday ? null : dayNumber,
-          is_sunday: isSunday,
-          status: isSunday ? 'NA' : 'pending',
-          marked_at: null,
-          marked_by: null,
-          email_sent: false
-        });
-        
-        currentDate.setDate(currentDate.getDate() + 1);
-      }
-    }
-
     // Build coupon data from pending order
     // IMPORTANT: Only include columns that EXIST in the orders table.
-    // original_amount does NOT exist as a column — store it in coupon_discount context only.
+    // original_amount does NOT exist as a column â€” store it in coupon_discount context only.
     const couponData = {};
     if (pendingOrder && pendingOrder.coupon_code) {
       couponData.coupon_code = pendingOrder.coupon_code;
       couponData.coupon_discount = pendingOrder.discount_amount || 0;
-      // NOTE: original_amount is NOT a column in orders table — do NOT spread it.
+      // NOTE: original_amount is NOT a column in orders table â€” do NOT spread it.
       // The original amount can be derived: total_amount + coupon_discount
     }
 
-    console.log('📦 [VERIFY] Building order record...');
+    console.log('ðŸ“¦ [VERIFY] Building order record...');
     console.log('  customer_id:', customer_id || pendingOrder?.customer_id || 'NULL');
     console.log('  customer_name:', customer_name || 'Customer');
     console.log('  total_amount:', orderTotal);
@@ -3453,7 +2716,6 @@ app.post('/api/payment/verify', async (req, res) => {
     console.log('  delivery_date:', pendingOrder?.delivery_date || 'null');
     console.log('  coupon:', couponData.coupon_code || 'none');
     console.log('  items count:', parsedItems.length);
-    console.log('  is_subscription:', is_subscription || false);
 
     const orderRecord = {
       customer_id: customer_id || pendingOrder?.customer_id || null,
@@ -3471,14 +2733,15 @@ app.post('/api/payment/verify', async (req, res) => {
       razorpay_order_id: razorpay_order_id,
       delivery_slot: pendingOrder?.delivery_slot || null,
       delivery_date: pendingOrder?.delivery_date || null,
-      is_subscription: is_subscription || false,
-      subscription_start_date: subscription_start_date || null,
-      subscription_end_date: subscription_end_date || null,
-      delivery_dates: JSON.stringify(delivery_dates),
+      delivery_type: pendingOrder?.delivery_type || 'normal',
+      hostel_type: pendingOrder?.hostel_type || null,
+      hostel_name: pendingOrder?.hostel_name || null,
+      room_number: pendingOrder?.room_number || null,
+      room_delivery_charge: pendingOrder?.room_delivery_charge || 0,
       ...couponData
     };
 
-    console.log('📦 [VERIFY] Full order record payload:', JSON.stringify(orderRecord, null, 2));
+    console.log('ðŸ“¦ [VERIFY] Full order record payload:', JSON.stringify(orderRecord, null, 2));
 
     // ========================================================================
     // DEFENSIVE INSERT: Try full record first, then fall back to minimal
@@ -3499,7 +2762,7 @@ app.post('/api/payment/verify', async (req, res) => {
 
     // If insert failed, try without optional columns that may not exist
     if (orderError) {
-      console.error('⚠️ [VERIFY] Full insert failed:', orderError.message);
+      console.error('âš ï¸ [VERIFY] Full insert failed:', orderError.message);
       console.error('  Error code:', orderError.code);
       console.error('  Error details:', orderError.details);
       console.error('  Error hint:', orderError.hint);
@@ -3508,13 +2771,13 @@ app.post('/api/payment/verify', async (req, res) => {
       if (orderError.code === '23505') {
         const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
         if (dupOrder) {
-          console.log(`✅ [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
+          console.log(`âœ… [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
           return res.json({ success: true, message: 'Order already exists', duplicate: true, order: dupOrder });
         }
       }
 
       // Attempt 2: Minimal record without optional columns
-      console.log('🔄 [VERIFY] Retrying with minimal columns...');
+      console.log('ðŸ”„ [VERIFY] Retrying with minimal columns...');
       const minimalRecord = {
         customer_id: customer_id || pendingOrder?.customer_id || null,
         customer_name: customer_name || 'Customer',
@@ -3527,14 +2790,10 @@ app.post('/api/payment/verify', async (req, res) => {
         order_date: new Date().toISOString(),
         placed_at: new Date().toISOString(),
         payment_id: razorpay_payment_id,
-        payment_method: 'razorpay',
-        is_subscription: is_subscription || false,
-        subscription_start_date: subscription_start_date || null,
-        subscription_end_date: subscription_end_date || null,
-        delivery_dates: JSON.stringify(delivery_dates)
+        payment_method: 'razorpay'
       };
 
-      console.log('📦 [VERIFY] Minimal order record:', JSON.stringify(minimalRecord, null, 2));
+      console.log('ðŸ“¦ [VERIFY] Minimal order record:', JSON.stringify(minimalRecord, null, 2));
 
       const result2 = await supabase
         .from('orders')
@@ -3546,10 +2805,10 @@ app.post('/api/payment/verify', async (req, res) => {
       orderError = result2.error;
 
       if (orderError) {
-        console.error('❌ [VERIFY] MINIMAL insert also failed:', orderError.message);
+        console.error('âŒ [VERIFY] MINIMAL insert also failed:', orderError.message);
 
         // Attempt 3: Bare minimum
-        console.log('🔄 [VERIFY] Trying bare minimum record...');
+        console.log('ðŸ”„ [VERIFY] Trying bare minimum record...');
         const bareMinimum = {
           items: orderItems,
           total_amount: orderTotal,
@@ -3561,15 +2820,15 @@ app.post('/api/payment/verify', async (req, res) => {
         savedOrder = result3.data;
         orderError = result3.error;
         if (orderError) {
-          console.error('❌ [VERIFY] BARE MINIMUM insert also failed:', orderError.message);
+          console.error('âŒ [VERIFY] BARE MINIMUM insert also failed:', orderError.message);
         }
       } else {
-        console.log('✅ [VERIFY] Minimal insert succeeded — run CRITICAL_MIGRATION.sql for full schema.');
+        console.log('âœ… [VERIFY] Minimal insert succeeded â€” run CRITICAL_MIGRATION.sql for full schema.');
       }
     }
 
     if (orderError) {
-      console.error('❌ [VERIFY] CRITICAL: Failed to save order to database after all attempts');
+      console.error('âŒ [VERIFY] CRITICAL: Failed to save order to database after all attempts');
       console.error('  Full error:', JSON.stringify(orderError, null, 2));
       console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
       return res.status(500).json({ 
@@ -3583,10 +2842,10 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     console.log('========================================================');
-    console.log(`✅ [VERIFY] ORDER SAVED SUCCESSFULLY`);
+    console.log(`âœ… [VERIFY] ORDER SAVED SUCCESSFULLY`);
     console.log(`  Order ID: ${savedOrder.id}`);
     console.log(`  Payment ID: ${razorpay_payment_id}`);
-    console.log(`  Amount: ₹${orderTotal}`);
+    console.log(`  Amount: â‚¹${orderTotal}`);
     console.log(`  Customer: ${customer_name} (${customer_id})`);
     console.log(`  Status: ${savedOrder.status}`);
     console.log('========================================================');
@@ -3606,40 +2865,16 @@ app.post('/api/payment/verify', async (req, res) => {
       partner_phone: 'Contact Soon'
     };
 
-    if (is_subscription && subscription_start_date && subscription_end_date) {
-      const packName = parsedItems.map(i => i.name).join(', ');
-      const totalDeliveryDays = delivery_dates.filter(d => !d.is_sunday).length;
-      const firstDeliveryDate = delivery_dates.find(d => !d.is_sunday);
-      
-      const subscriptionEmailData = {
-        ...orderData,
-        pack_name: packName,
-        start_date: new Date(subscription_start_date).toLocaleDateString('en-IN', { 
-          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
-        }),
-        end_date: new Date(subscription_end_date).toLocaleDateString('en-IN', { 
-          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
-        }),
-        first_delivery_date: firstDeliveryDate ? new Date(firstDeliveryDate.date).toLocaleDateString('en-IN', { 
-          weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
-        }) : 'Soon',
-        total_days: totalDeliveryDays
-      };
-      
-      sendSubscriptionEmail('subscriptionStarted', subscriptionEmailData).catch(emailError => {
-        console.error('⚠️ [VERIFY] Subscription email failed:', emailError.message);
-      });
-    } else {
-      sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
-        console.error('⚠️ [VERIFY] Order email failed:', emailError.message);
-      });
-    }
-    
+    // Send order confirmation emails
+    sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
+      console.error('Order email failed:', emailError.message);
+    });
+
     // ========================================================================
     // STEP 8: RETURN SUCCESS with created order
     // ========================================================================
-    console.log(`🎉 [VERIFY] COMPLETE — Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
-    console.log('🎉 [VERIFY] Order will appear in Admin panel at /api/admin/orders and Partner panel at /api/partner/orders');
+    console.log(`ðŸŽ‰ [VERIFY] COMPLETE â€” Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
+    console.log('ðŸŽ‰ [VERIFY] Order will appear in Admin panel at /api/admin/orders and Partner panel at /api/partner/orders');
 
     return res.json({
       success: true,
@@ -3664,7 +2899,7 @@ app.post('/api/payment/verify', async (req, res) => {
     
   } catch (error) {
     console.error('========================================================');
-    console.error('❌ [VERIFY] UNHANDLED ERROR in payment verify endpoint');
+    console.error('âŒ [VERIFY] UNHANDLED ERROR in payment verify endpoint');
     console.error('  Message:', error.message);
     console.error('  Stack:', error.stack);
     console.error('  Request body:', JSON.stringify(req.body, null, 2));
@@ -3703,7 +2938,7 @@ app.post('/api/payment/recover', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, customer_id } = req.body;
 
-    console.log(`🔄 [RECOVER] Recovery request for payment: ${razorpay_payment_id}, order: ${razorpay_order_id}`);
+    console.log(`ðŸ”„ [RECOVER] Recovery request for payment: ${razorpay_payment_id}, order: ${razorpay_order_id}`);
 
     if (!razorpay_order_id && !razorpay_payment_id) {
       return res.status(400).json({ success: false, message: 'Missing payment or order ID' });
@@ -3718,7 +2953,7 @@ app.post('/api/payment/recover', async (req, res) => {
         .maybeSingle();
 
       if (existingOrder) {
-        console.log(`✅ [RECOVER] Order already exists: ${existingOrder.id}`);
+        console.log(`âœ… [RECOVER] Order already exists: ${existingOrder.id}`);
         return res.json({ success: true, order: existingOrder, recovered: false, message: 'Order already exists' });
       }
     }
@@ -3729,7 +2964,7 @@ app.post('/api/payment/recover', async (req, res) => {
       try {
         payment = await razorpay.payments.fetch(razorpay_payment_id);
       } catch (fetchErr) {
-        console.error(`❌ [RECOVER] Could not fetch payment ${razorpay_payment_id}:`, fetchErr.message);
+        console.error(`âŒ [RECOVER] Could not fetch payment ${razorpay_payment_id}:`, fetchErr.message);
         return res.status(404).json({ success: false, message: 'Payment not found in Razorpay' });
       }
     } else {
@@ -3743,14 +2978,14 @@ app.post('/api/payment/recover', async (req, res) => {
         }
         payment = capturedPayment;
       } catch (fetchErr) {
-        console.error(`❌ [RECOVER] Could not fetch order ${razorpay_order_id}:`, fetchErr.message);
+        console.error(`âŒ [RECOVER] Could not fetch order ${razorpay_order_id}:`, fetchErr.message);
         return res.status(404).json({ success: false, message: 'Order not found in Razorpay' });
       }
     }
 
     // Only recover captured/authorized payments
     if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      console.log(`ℹ️ [RECOVER] Payment ${payment.id} status is ${payment.status} — not recoverable`);
+      console.log(`â„¹ï¸ [RECOVER] Payment ${payment.id} status is ${payment.status} â€” not recoverable`);
       return res.json({ success: false, message: `Payment status: ${payment.status}. Not eligible for recovery.` });
     }
 
@@ -3762,7 +2997,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .maybeSingle();
 
     if (raceCheck) {
-      console.log(`✅ [RECOVER] Order was created between checks: ${raceCheck.id}`);
+      console.log(`âœ… [RECOVER] Order was created between checks: ${raceCheck.id}`);
       const { data: fullOrder } = await supabase.from('orders').select('*').eq('id', raceCheck.id).maybeSingle();
       return res.json({ success: true, order: fullOrder, recovered: false, message: 'Order already exists' });
     }
@@ -3776,7 +3011,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .maybeSingle();
 
     if (!pendingOrder) {
-      console.error(`❌ [RECOVER] No pending_order found for ${effectiveOrderId}`);
+      console.error(`âŒ [RECOVER] No pending_order found for ${effectiveOrderId}`);
       return res.status(404).json({
         success: false,
         message: 'Pending order data not found. Please contact support with payment ID: ' + payment.id
@@ -3786,7 +3021,7 @@ app.post('/api/payment/recover', async (req, res) => {
     // Verify amount
     const expectedPaise = Math.round(pendingOrder.final_amount * 100);
     if (payment.amount !== expectedPaise) {
-      console.error(`🚨 [RECOVER] Amount mismatch: expected ${expectedPaise}, got ${payment.amount}`);
+      console.error(`ðŸš¨ [RECOVER] Amount mismatch: expected ${expectedPaise}, got ${payment.amount}`);
       return res.status(400).json({ success: false, message: 'Payment amount mismatch' });
     }
 
@@ -3815,7 +3050,7 @@ app.post('/api/payment/recover', async (req, res) => {
     if (pendingOrder.coupon_code) {
       couponData.coupon_code = pendingOrder.coupon_code;
       couponData.coupon_discount = pendingOrder.discount_amount || 0;
-      // NOTE: original_amount is NOT a column in orders table — do NOT include it
+      // NOTE: original_amount is NOT a column in orders table â€” do NOT include it
     }
 
     const orderRecord = {
@@ -3834,9 +3069,9 @@ app.post('/api/payment/recover', async (req, res) => {
       ...couponData
     };
 
-    console.log('📦 [RECOVER] Order record payload:', JSON.stringify(orderRecord, null, 2));
+    console.log('ðŸ“¦ [RECOVER] Order record payload:', JSON.stringify(orderRecord, null, 2));
 
-    // ── Fault-tolerant insert: full → minimal → bare minimum ──────
+    // â”€â”€ Fault-tolerant insert: full â†’ minimal â†’ bare minimum â”€â”€â”€â”€â”€â”€
     let savedOrder = null;
     let orderError = null;
 
@@ -3846,19 +3081,19 @@ app.post('/api/payment/recover', async (req, res) => {
     orderError = result1.error;
 
     if (orderError) {
-      console.error(`⚠️ [RECOVER] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
+      console.error(`âš ï¸ [RECOVER] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
 
       // Check duplicate via constraint
       if (orderError.code === '23505') {
         const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', payment.id).maybeSingle();
         if (dupOrder) {
-          console.log(`✅ [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
+          console.log(`âœ… [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
           return res.json({ success: true, order: dupOrder, recovered: false, message: 'Order already exists' });
         }
       }
 
       // Attempt 2: Minimal record
-      console.log('🔄 [RECOVER] Retrying with minimal columns...');
+      console.log('ðŸ”„ [RECOVER] Retrying with minimal columns...');
       const minimalRecord = {
         customer_id: orderRecord.customer_id,
         customer_name: orderRecord.customer_name || 'Customer',
@@ -3877,7 +3112,7 @@ app.post('/api/payment/recover', async (req, res) => {
       orderError = result2.error;
 
       if (orderError) {
-        console.error(`❌ [RECOVER] Minimal insert also failed: ${orderError.message}`);
+        console.error(`âŒ [RECOVER] Minimal insert also failed: ${orderError.message}`);
         const bareMinimum = { items: orderRecord.items, total_amount: orderRecord.total_amount, status: 'placed', payment_id: payment.id, payment_method: 'razorpay' };
         const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
         savedOrder = result3.data;
@@ -3886,7 +3121,7 @@ app.post('/api/payment/recover', async (req, res) => {
     }
 
     if (orderError) {
-      console.error(`❌ [RECOVER] ALL insert attempts failed: ${orderError.message}`);
+      console.error(`âŒ [RECOVER] ALL insert attempts failed: ${orderError.message}`);
       return res.status(500).json({
         success: false,
         message: 'Recovery failed. Please contact support with payment ID: ' + payment.id
@@ -3899,7 +3134,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .update({ status: 'paid', payment_id: payment.id, updated_at: new Date().toISOString() })
       .eq('razorpay_order_id', effectiveOrderId);
 
-    console.log(`✅ [RECOVER] Order recovered: ${savedOrder.id} | payment: ${payment.id}`);
+    console.log(`âœ… [RECOVER] Order recovered: ${savedOrder.id} | payment: ${payment.id}`);
 
     // Send confirmation emails (non-blocking)
     try {
@@ -3911,30 +3146,30 @@ app.post('/api/payment/recover', async (req, res) => {
         items: parsedItems,
         payment_method: 'razorpay',
         partner_phone: 'Contact Soon'
-      }).catch(err => console.error('⚠️ [RECOVER] Email failed:', err.message));
+      }).catch(err => console.error('âš ï¸ [RECOVER] Email failed:', err.message));
     } catch (emailErr) {
-      console.error('⚠️ [RECOVER] Email preparation failed:', emailErr.message);
+      console.error('âš ï¸ [RECOVER] Email preparation failed:', emailErr.message);
     }
 
     return res.json({ success: true, order: savedOrder, recovered: true, message: 'Order recovered successfully' });
 
   } catch (error) {
-    console.error('❌ [RECOVER] Unhandled error:', error.message);
+    console.error('âŒ [RECOVER] Unhandled error:', error.message);
     res.status(500).json({ success: false, message: 'Recovery failed. Please contact support.' });
   }
 });
 
 /**
  * ============================================================================
- * RAZORPAY WEBHOOK HANDLER — Safety net for order creation
+ * RAZORPAY WEBHOOK HANDLER â€” Safety net for order creation
  * ============================================================================
  * If the frontend /api/payment/verify call fails (network timeout, browser crash,
  * user closes tab after payment), this webhook ensures the order is still created.
  *
  * Events handled:
- *   payment.captured  → Create order from pending_order if not already created
- *   payment.failed    → Log for debugging (no order created)
- *   order.paid        → Log confirmation
+ *   payment.captured  â†’ Create order from pending_order if not already created
+ *   payment.failed    â†’ Log for debugging (no order created)
+ *   order.paid        â†’ Log confirmation
  * ============================================================================
  */
 app.post('/api/payment/webhook', async (req, res) => {
@@ -3942,7 +3177,7 @@ app.post('/api/payment/webhook', async (req, res) => {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     
     if (!webhookSecret) {
-      console.error('🚨 [WEBHOOK] CRITICAL: RAZORPAY_WEBHOOK_SECRET not configured');
+      console.error('ðŸš¨ [WEBHOOK] CRITICAL: RAZORPAY_WEBHOOK_SECRET not configured');
       return res.status(500).json({ error: 'Webhook not configured' });
     }
     
@@ -3950,11 +3185,11 @@ app.post('/api/payment/webhook', async (req, res) => {
     const receivedSignature = req.headers['x-razorpay-signature'];
     
     if (!receivedSignature) {
-      console.error('🚨 [WEBHOOK] Missing x-razorpay-signature header');
+      console.error('ðŸš¨ [WEBHOOK] Missing x-razorpay-signature header');
       return res.status(400).json({ error: 'Missing signature' });
     }
     
-    // ── Obtain raw bytes ─────────────────────────────────────────────────
+    // â”€â”€ Obtain raw bytes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // express.raw() middleware sets req.body to a Buffer on this route.
     // Fall back to req.rawBody, then to JSON.stringify for pre-parsed bodies.
     let rawBody;
@@ -3968,30 +3203,30 @@ app.post('/api/payment/webhook', async (req, res) => {
       rawBody = Buffer.from(JSON.stringify(req.body), 'utf8');
     }
     if (!rawBody || rawBody.length === 0) {
-      console.error('🚨 [WEBHOOK-EXPRESS] Raw body not available');
+      console.error('ðŸš¨ [WEBHOOK-EXPRESS] Raw body not available');
       console.error('  req.body type:', typeof req.body, '| isBuffer:', Buffer.isBuffer(req.body));
       return res.status(200).json({ status: 'error', detail: 'raw_body_missing' });
     }
 
-    // ── HMAC-SHA256 verification ─────────────────────────────────────────
+    // â”€â”€ HMAC-SHA256 verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     const expectedSignature = crypto
       .createHmac('sha256', webhookSecret)
       .update(rawBody)
       .digest('hex');
     
     if (receivedSignature !== expectedSignature) {
-      console.error('🚨 [WEBHOOK] Invalid signature — potential fraud attempt');
+      console.error('ðŸš¨ [WEBHOOK] Invalid signature â€” potential fraud attempt');
       console.error('  received:', receivedSignature.substring(0, 12) + '...');
       console.error('  expected:', expectedSignature.substring(0, 12) + '...');
       return res.status(400).json({ error: 'Invalid signature' });
     }
     
-    // ── Parse body (may be Buffer or already-parsed object) ──────────────
+    // â”€â”€ Parse body (may be Buffer or already-parsed object) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     const body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
     const event = body.event;
     const payload = body.payload;
     
-    console.log(`🔔 [WEBHOOK] Event received: ${event}`);
+    console.log(`ðŸ”” [WEBHOOK] Event received: ${event}`);
     
     switch (event) {
       case 'payment.captured': {
@@ -4000,7 +3235,7 @@ app.post('/api/payment/webhook', async (req, res) => {
         const razorpayOrderId = paymentEntity.order_id;
         const paidAmountPaise = paymentEntity.amount;
 
-        console.log(`🔔 [WEBHOOK] payment.captured: ${paymentId} | order: ${razorpayOrderId} | amount: ${paidAmountPaise} paise`);
+        console.log(`ðŸ”” [WEBHOOK] payment.captured: ${paymentId} | order: ${razorpayOrderId} | amount: ${paidAmountPaise} paise`);
 
         // Check if order already exists (created by frontend verify call)
         const { data: existingOrder } = await supabase
@@ -4010,12 +3245,12 @@ app.post('/api/payment/webhook', async (req, res) => {
           .maybeSingle();
 
         if (existingOrder) {
-          console.log(`✅ [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} — no action needed`);
+          console.log(`âœ… [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} â€” no action needed`);
           break;
         }
 
-        // Order doesn't exist — frontend verify likely failed. Create from pending_order.
-        console.log(`⚠️ [WEBHOOK] No order found for payment ${paymentId}. Creating from pending_order...`);
+        // Order doesn't exist â€” frontend verify likely failed. Create from pending_order.
+        console.log(`âš ï¸ [WEBHOOK] No order found for payment ${paymentId}. Creating from pending_order...`);
 
         const { data: pendingOrder } = await supabase
           .from('pending_orders')
@@ -4024,14 +3259,14 @@ app.post('/api/payment/webhook', async (req, res) => {
           .maybeSingle();
 
         if (!pendingOrder) {
-          console.error(`❌ [WEBHOOK] No pending_order found for razorpay_order_id: ${razorpayOrderId}`);
+          console.error(`âŒ [WEBHOOK] No pending_order found for razorpay_order_id: ${razorpayOrderId}`);
           break;
         }
 
         // Verify amount matches
         const expectedAmountPaise = Math.round(pendingOrder.final_amount * 100);
         if (paidAmountPaise !== expectedAmountPaise) {
-          console.error(`🚨 [WEBHOOK] AMOUNT MISMATCH: expected ${expectedAmountPaise} paise, got ${paidAmountPaise} paise`);
+          console.error(`ðŸš¨ [WEBHOOK] AMOUNT MISMATCH: expected ${expectedAmountPaise} paise, got ${paidAmountPaise} paise`);
           await supabase
             .from('pending_orders')
             .update({ status: 'amount_mismatch', actual_paid: paidAmountPaise / 100, updated_at: new Date().toISOString() })
@@ -4063,7 +3298,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           : JSON.stringify(pendingOrder.items);
 
         // Build coupon data
-        // NOTE: original_amount is NOT a column in orders table — do NOT include it
+        // NOTE: original_amount is NOT a column in orders table â€” do NOT include it
         const couponData = {};
         if (pendingOrder.coupon_code) {
           couponData.coupon_code = pendingOrder.coupon_code;
@@ -4086,7 +3321,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           ...couponData
         };
 
-        console.log('📦 [WEBHOOK] Order record payload:', JSON.stringify(orderRecord, null, 2));
+        console.log('ðŸ“¦ [WEBHOOK] Order record payload:', JSON.stringify(orderRecord, null, 2));
 
         // Double-check no order was created between our check and insert (race condition guard)
         const { data: raceCheckOrder } = await supabase
@@ -4096,11 +3331,11 @@ app.post('/api/payment/webhook', async (req, res) => {
           .maybeSingle();
 
         if (raceCheckOrder) {
-          console.log(`✅ [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
+          console.log(`âœ… [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
           break;
         }
 
-        // ── Fault-tolerant insert: full → minimal → bare minimum ──────
+        // â”€â”€ Fault-tolerant insert: full â†’ minimal â†’ bare minimum â”€â”€â”€â”€â”€â”€
         let savedOrder = null;
         let orderError = null;
 
@@ -4110,19 +3345,19 @@ app.post('/api/payment/webhook', async (req, res) => {
         orderError = result1.error;
 
         if (orderError) {
-          console.error(`⚠️ [WEBHOOK] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
+          console.error(`âš ï¸ [WEBHOOK] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
           
           // Check for duplicate via unique constraint
           if (orderError.code === '23505') {
             const { data: dupOrder } = await supabase.from('orders').select('id').eq('payment_id', paymentId).maybeSingle();
             if (dupOrder) {
-              console.log(`✅ [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
+              console.log(`âœ… [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
               break;
             }
           }
 
           // Attempt 2: Minimal record
-          console.log('🔄 [WEBHOOK] Retrying with minimal columns...');
+          console.log('ðŸ”„ [WEBHOOK] Retrying with minimal columns...');
           const minimalRecord = {
             customer_id: orderRecord.customer_id,
             customer_name: orderRecord.customer_name || 'Customer',
@@ -4142,7 +3377,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           orderError = result2.error;
 
           if (orderError) {
-            console.error(`❌ [WEBHOOK] Minimal insert also failed: ${orderError.message}`);
+            console.error(`âŒ [WEBHOOK] Minimal insert also failed: ${orderError.message}`);
             // Attempt 3: Bare minimum
             const bareMinimum = {
               items: orderRecord.items,
@@ -4158,7 +3393,7 @@ app.post('/api/payment/webhook', async (req, res) => {
         }
 
         if (orderError) {
-          console.error(`❌ [WEBHOOK] ALL INSERT ATTEMPTS FAILED: ${orderError.message}`);
+          console.error(`âŒ [WEBHOOK] ALL INSERT ATTEMPTS FAILED: ${orderError.message}`);
           console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
           break;
         }
@@ -4169,7 +3404,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .update({ status: 'paid', payment_id: paymentId, updated_at: new Date().toISOString() })
           .eq('razorpay_order_id', razorpayOrderId);
 
-        console.log(`✅ [WEBHOOK] Order created via webhook: ${savedOrder.id} | payment: ${paymentId}`);
+        console.log(`âœ… [WEBHOOK] Order created via webhook: ${savedOrder.id} | payment: ${paymentId}`);
 
         // Send confirmation emails (non-blocking)
         try {
@@ -4187,10 +3422,10 @@ app.post('/api/payment/webhook', async (req, res) => {
           };
 
           sendEmailsToAll('orderPlaced', emailData).catch(err => {
-            console.error('⚠️ [WEBHOOK] Email send failed:', err.message);
+            console.error('âš ï¸ [WEBHOOK] Email send failed:', err.message);
           });
         } catch (emailErr) {
-          console.error('⚠️ [WEBHOOK] Email preparation failed:', emailErr.message);
+          console.error('âš ï¸ [WEBHOOK] Email preparation failed:', emailErr.message);
         }
 
         break;
@@ -4198,32 +3433,32 @@ app.post('/api/payment/webhook', async (req, res) => {
 
       case 'payment.failed': {
         const failedPayment = payload.payment.entity;
-        console.log(`❌ [WEBHOOK] payment.failed: ${failedPayment.id} | reason: ${failedPayment.error_description || 'unknown'}`);
-        // No order created for failed payments — this is correct behavior
+        console.log(`âŒ [WEBHOOK] payment.failed: ${failedPayment.id} | reason: ${failedPayment.error_description || 'unknown'}`);
+        // No order created for failed payments â€” this is correct behavior
         break;
       }
 
       case 'order.paid': {
         const paidOrder = payload.order.entity;
-        console.log(`✅ [WEBHOOK] order.paid: ${paidOrder.id} | amount: ${paidOrder.amount_paid} paise`);
+        console.log(`âœ… [WEBHOOK] order.paid: ${paidOrder.id} | amount: ${paidOrder.amount_paid} paise`);
         break;
       }
 
       default:
-        console.log(`ℹ️ [WEBHOOK] Unhandled event: ${event}`);
+        console.log(`â„¹ï¸ [WEBHOOK] Unhandled event: ${event}`);
     }
     
     // Always respond with 200 to acknowledge receipt (Razorpay requires this)
     res.json({ status: 'ok' });
   } catch (error) {
-    console.error('❌ [WEBHOOK] Processing error:', error.message);
+    console.error('âŒ [WEBHOOK] Processing error:', error.message);
     console.error('  Stack:', error.stack);
     // Still return 200 to prevent Razorpay from retrying endlessly
     res.status(200).json({ status: 'error_logged' });
   }
 });
 
-// Create Order (backward-compatible fallback — primary flow now uses /api/payment/verify)
+// Create Order (backward-compatible fallback â€” primary flow now uses /api/payment/verify)
 // SECURITY: Protected - Only authenticated users can create orders
 app.post('/api/orders', authenticateToken, async (req, res) => {
   try {
@@ -4240,10 +3475,7 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
       payment_id,
       payment_method,
       delivery_slot,
-      delivery_date,
-      is_subscription,
-      subscription_start_date,
-      subscription_end_date
+      delivery_date
     } = req.body;
     
     console.log('Order creation request received:', {
@@ -4255,8 +3487,7 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
       total_amount,
       status,
       payment_id,
-      payment_method,
-      is_subscription
+      payment_method
     });
     
     if (!customer_id || !items || !total_amount) {
@@ -4273,7 +3504,7 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
         .single();
 
       if (existingOrder) {
-        console.log(`ℹ️ Order already exists for payment_id ${payment_id} — returning existing order`);
+        console.log(`â„¹ï¸ Order already exists for payment_id ${payment_id} â€” returning existing order`);
         return res.json({ success: true, order: existingOrder, duplicate: true });
       }
     }
@@ -4281,34 +3512,6 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     // Ensure items is properly formatted (handle both array and string)
     const itemsData = typeof items === 'string' ? items : JSON.stringify(items);
 
-    // Generate delivery dates if subscription (including Sundays marked as NA)
-    let delivery_dates = [];
-    if (is_subscription && subscription_start_date && subscription_end_date) {
-      const startDate = new Date(subscription_start_date);
-      const endDate = new Date(subscription_end_date);
-      let currentDate = new Date(startDate);
-      let dayNumber = 0;
-      
-      while (currentDate <= endDate) {
-        const isSunday = currentDate.getDay() === 0;
-        
-        if (!isSunday) {
-          dayNumber++;
-        }
-        
-        delivery_dates.push({
-          date: currentDate.toISOString().split('T')[0],
-          day_number: isSunday ? null : dayNumber,
-          is_sunday: isSunday,
-          status: isSunday ? 'NA' : 'pending',
-          marked_at: null,
-          marked_by: null,
-          email_sent: false
-        });
-        
-        currentDate.setDate(currentDate.getDate() + 1);
-      }
-    }
 
     // Insert order into database
     const { data, error } = await supabase
@@ -4328,10 +3531,6 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
         payment_method: payment_method || null,
         delivery_slot: delivery_slot || null,
         delivery_date: delivery_date || null,
-        is_subscription: is_subscription || false,
-        subscription_start_date: subscription_start_date || null,
-        subscription_end_date: subscription_end_date || null,
-        delivery_dates: JSON.stringify(delivery_dates)
       }])
       .select()
       .single();
@@ -4345,7 +3544,6 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     console.log('Order created successfully in database:', { 
       orderId: data?.id, 
       status: data?.status,
-      is_subscription: data?.is_subscription 
     });
 
     // Send emails to customer, admin, and partner using new template system (non-blocking)
@@ -4361,51 +3559,9 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     };
     
     // Send emails in background without waiting
-    if (is_subscription) {
-      // Send subscription started email instead of regular order placed email
-      const itemsList = Array.isArray(items) ? items : JSON.parse(items);
-      const packName = itemsList.map(i => i.name).join(', ');
-      const totalDeliveryDays = delivery_dates.filter(d => !d.is_sunday).length;
-      const firstDeliveryDate = delivery_dates.find(d => !d.is_sunday);
-      
-      const subscriptionEmailData = {
-        orderId: data.id.slice(0, 8).toUpperCase(),
-        customer_name,
-        customer_email,
-        customer_phone,
-        customer_college,
-        total_amount,
-        pack_name: packName,
-        start_date: new Date(subscription_start_date).toLocaleDateString('en-IN', { 
-          weekday: 'long', 
-          year: 'numeric', 
-          month: 'long', 
-          day: 'numeric' 
-        }),
-        end_date: new Date(subscription_end_date).toLocaleDateString('en-IN', { 
-          weekday: 'long', 
-          year: 'numeric', 
-          month: 'long', 
-          day: 'numeric' 
-        }),
-        first_delivery_date: firstDeliveryDate ? new Date(firstDeliveryDate.date).toLocaleDateString('en-IN', { 
-          weekday: 'long', 
-          year: 'numeric', 
-          month: 'long', 
-          day: 'numeric' 
-        }) : 'Soon',
-        total_days: totalDeliveryDays
-      };
-      
-      sendSubscriptionEmail('subscriptionStarted', subscriptionEmailData).catch(emailError => {
-        console.error('Subscription email sending failed:', emailError.message);
-      });
-    } else {
-      // Regular order - send standard order placed email
-      sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
-        console.error('Email sending failed:', emailError.message);
-      });
-    }
+    sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
+      console.error('Email sending failed:', emailError.message);
+    });
 
     res.json({ success: true, order: data });
   } catch (error) {
@@ -4452,18 +3608,12 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       return res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
     }
 
-    // Parse JSON fields and ensure is_subscription flag is set
+    // Parse JSON fields
     const parsedOrders = (data || []).map(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
       const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-      
       return {
         ...order,
-        items,
-        delivery_dates: deliveryDates,
-        is_subscription: order.is_subscription || deliveryDates.length > 0
+        items
       };
     });
 
@@ -4575,413 +3725,29 @@ app.delete('/api/orders/:id', authenticateToken, async (req, res) => {
   }
 });
 
-// Subscription Settings Storage (in-memory for now, can be moved to database later)
-let subscriptionSettings = {
-  isOpen: true,
-  nextAvailableDate: null
-};
-
-// Get subscription settings
-app.get('/api/subscription-settings', (req, res) => {
-  try {
-    res.json({ success: true, data: subscriptionSettings });
-  } catch (error) {
-    console.error('Error fetching subscription settings:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscription settings' });
-  }
-});
-
-// Update subscription settings (Admin only)
-// SECURITY: Protected - Only authenticated Admins can update settings
-app.post('/api/subscription-settings', authenticateToken, requireRole('admin'), (req, res) => {
-  try {
-    const { isOpen } = req.body;
-    
-    subscriptionSettings.isOpen = isOpen;
-    
-    // If closing, set next available date to 1st of next month
-    if (!isOpen) {
-      const now = new Date();
-      const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-      subscriptionSettings.nextAvailableDate = nextMonth.toISOString();
-    } else {
-      subscriptionSettings.nextAvailableDate = null;
-    }
-    
-    console.log('Subscription settings updated:', subscriptionSettings);
-    res.json({ success: true, data: subscriptionSettings });
-  } catch (error) {
-    console.error('Error updating subscription settings:', error);
-    res.status(500).json({ success: false, message: 'Failed to update subscription settings' });
-  }
-});
-
-// Subscription configuration storage
-let subscriptionConfig = {
-  month: '',
-  totalDays: 0
-};
-
-// Get subscription configuration
-app.get('/api/subscription-config', (req, res) => {
-  try {
-    res.json({ success: true, data: subscriptionConfig });
-  } catch (error) {
-    console.error('Error fetching subscription config:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscription config' });
-  }
-});
-
-// Save subscription configuration
-// SECURITY: Protected - Only authenticated Admins can update config
-app.post('/api/subscription-config', authenticateToken, requireRole('admin'), (req, res) => {
-  try {
-    const { month, totalDays } = req.body;
-    
-    subscriptionConfig = {
-      month: month || '',
-      totalDays: parseInt(totalDays) || 0
-    };
-    
-    console.log('Subscription config updated:', subscriptionConfig);
-    res.json({ success: true, data: subscriptionConfig });
-  } catch (error) {
-    console.error('Error saving subscription config:', error);
-    res.status(500).json({ success: false, message: 'Failed to save subscription config' });
-  }
-});
-
-// Mark day as delivered for all active subscriptions
-// SECURITY: Protected - Only authenticated Admin/Partner can mark all deliveries
-app.post('/api/subscriptions/mark-day-delivered', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const today = new Date().toISOString().split('T')[0];
-    
-    // Get all active subscription orders
-    const { data: orders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .eq('status', 'dispatched');
-
-    if (fetchError) {
-      throw fetchError;
-    }
-
-    let updatedCount = 0;
-
-    // Update each order's delivery dates
-    for (const order of orders) {
-      let deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-
-      // Find today's delivery and mark it as delivered
-      let updated = false;
-      deliveryDates = deliveryDates.map(d => {
-        if (d.date === today && d.status === 'pending') {
-          updated = true;
-          return { ...d, status: 'delivered' };
-        }
-        return d;
-      });
-
-      // Update the order if any changes were made
-      if (updated) {
-        const { error: updateError } = await supabase
-          .from('orders')
-          .update({
-            delivery_dates: JSON.stringify(deliveryDates)
-          })
-          .eq('id', order.id);
-
-        if (!updateError) {
-          updatedCount++;
-        }
-      }
-    }
-
-    console.log(`Marked ${updatedCount} subscriptions as delivered for ${today}`);
-    res.json({ 
-      success: true, 
-      message: `Successfully marked ${updatedCount} subscription(s) as delivered`,
-      updatedCount,
-      date: today
-    });
-  } catch (error) {
-    console.error('Error marking day delivered:', error);
-    res.status(500).json({ success: false, message: 'Failed to mark deliveries', error: error.message });
-  }
-});
-
-// Mark subscription delivery as delivered
-// SECURITY: Protected - Only authenticated Admin/Partner can mark deliveries
-app.post('/api/orders/:orderId/mark-delivery', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const { date } = req.body;
-    
-    if (!date) {
-      return res.status(400).json({ success: false, message: 'Date is required' });
-    }
-
-    // Fetch the order
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
-
-    if (fetchError || !order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    // Parse delivery dates
-    let deliveryDates = typeof order.delivery_dates === 'string' 
-      ? JSON.parse(order.delivery_dates) 
-      : order.delivery_dates || [];
-
-    // Find and update the specific date
-    const dateIndex = deliveryDates.findIndex(d => d.date === date);
-    if (dateIndex === -1) {
-      return res.status(404).json({ success: false, message: 'Delivery date not found' });
-    }
-
-    deliveryDates[dateIndex] = {
-      ...deliveryDates[dateIndex],
-      status: 'delivered',
-      delivered_at: new Date().toISOString()
-    };
-
-    // Update the order
-    const { data: updatedOrder, error: updateError } = await supabase
-      .from('orders')
-      .update({ 
-        delivery_dates: JSON.stringify(deliveryDates),
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', orderId)
-      .select()
-      .single();
-
-    if (updateError) {
-      console.error('Error updating delivery status:', updateError);
-      return res.status(500).json({ success: false, message: 'Failed to update delivery status' });
-    }
-
-    res.json({ success: true, data: updatedOrder });
-  } catch (error) {
-    console.error('Error marking delivery:', error);
-    res.status(500).json({ success: false, message: 'Failed to mark delivery', error: error.message });
-  }
-});
-
-// Get next day subscription deliveries for partner
-// SECURITY: Protected - Only authenticated Admin/Partner can view next-day deliveries
-app.get('/api/orders/partner/next-day-deliveries', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    // Get tomorrow's date
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const tomorrowDate = tomorrow.toISOString().split('T')[0];
-
-    // Fetch all active subscription orders
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .gte('subscription_end_date', tomorrowDate)
-      .lte('subscription_start_date', tomorrowDate);
-
-    if (error) {
-      console.error('Error fetching next day deliveries:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
-    }
-
-    // Filter orders that have pending delivery for tomorrow
-    const nextDayDeliveries = orders.filter(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      return deliveryDates.some(d => d.date === tomorrowDate && d.status === 'pending');
-    }).map(order => ({
-      ...order,
-      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-      delivery_dates: typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates
-    }));
-
-    res.json({ success: true, data: nextDayDeliveries, date: tomorrowDate });
-  } catch (error) {
-    console.error('Error fetching next day deliveries:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch deliveries', error: error.message });
-  }
-});
-
-// Get subscription order details with delivery tracking
-// Get subscription order details - SECURITY: Customer can view their own order details
-app.get('/api/orders/:orderId/subscription-details', authenticateToken, async (req, res) => {
-  try {
-    const { orderId } = req.params;
-
-    const { data: order, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
-
-    if (error || !order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    // Parse JSON fields
-    const parsedOrder = {
-      ...order,
-      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-      delivery_dates: typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [],
-      is_subscription: order.is_subscription || false
-    };
-
-    // Calculate remaining days (excluding Sundays)
-    const today = new Date().toISOString().split('T')[0];
-    const remainingDeliveries = parsedOrder.delivery_dates.filter(
-      d => d.date >= today && d.status === 'pending'
-    );
-    
-    // Find today's delivery
-    const todayDelivery = parsedOrder.delivery_dates.find(d => d.date === today);
-
-    res.json({ 
-      success: true, 
-      data: parsedOrder,
-      remainingDays: remainingDeliveries.length,
-      deliveredDays: parsedOrder.delivery_dates.filter(d => d.status === 'delivered').length,
-      today_delivery: todayDelivery || null
-    });
-  } catch (error) {
-    console.error('Error fetching subscription details:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscription details', error: error.message });
-  }
-});
-
-// Get all subscriptions for partner
-// SECURITY: Protected - Only authenticated Admin/Partner can view subscriptions
-app.get('/api/orders/partner/subscriptions', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .order('order_date', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching subscriptions:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
-    }
-
-    const parsedOrders = orders.map(order => ({
-      ...order,
-      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-      delivery_dates: typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || []
-    }));
-
-    res.json({ success: true, data: parsedOrders });
-  } catch (error) {
-    console.error('Error fetching subscriptions:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
-  }
-});
-
-// Get all subscriptions for admin
-// SECURITY: Protected - Only authenticated Admin can view all subscriptions
-app.get('/api/orders/admin/subscriptions', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .order('order_date', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching subscriptions:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
-    }
-
-    const parsedOrders = orders.map(order => ({
-      ...order,
-      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-      delivery_dates: typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || []
-    }));
-
-    res.json({ success: true, data: parsedOrders });
-  } catch (error) {
-    console.error('Error fetching subscriptions:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
-  }
-});
-
 // =======================
 // COUPON ENDPOINTS
 // =======================
 
 // Get all products by category (for coupon management)
-// Returns products from database (fruits, packs) + static bowls
 app.get('/api/products/by-category/:category', async (req, res) => {
   try {
     const { category } = req.params;
-    let products = [];
     
-    if (category === 'fruit') {
-      const { data, error } = await supabase
-        .from('fruits')
-        .select('id, name, price')
-        .order('name');
-      
-      if (error) throw error;
-      products = (data || []).map(f => ({
+    if (category === 'fastfood') {
+      const products = PRODUCT_CATALOG.fastfoods.map(f => ({
         id: String(f.id),
         name: f.name,
         price: f.price,
-        type: 'fruit'
+        type: 'fastfood'
       }));
-    } else if (category === 'pack') {
-      const { data, error } = await supabase
-        .from('packs')
-        .select('id, pack_name, cost')
-        .order('pack_name');
-      
-      if (error) throw error;
-      products = (data || []).map(p => ({
-        id: String(p.id),
-        name: p.pack_name,
-        price: p.cost,
-        type: 'pack'
-      }));
-    } else if (category === 'bowl') {
-      // Bowls are static data (from productsData.js on frontend)
-      // Define them here for the API
-      products = [
-        { id: '101', name: 'Vit C Bowl - Solo', price: 89, type: 'bowl' },
-        { id: '102', name: 'Vit C Bowl - Duo', price: 158, type: 'bowl' },
-        { id: '103', name: 'Standard Bowl - Solo', price: 69, type: 'bowl' },
-        { id: '104', name: 'Standard Bowl - Duo', price: 138, type: 'bowl' }
-      ];
-    } else {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Invalid category. Must be: fruit, pack, or bowl' 
-      });
+      return res.json({ success: true, products });
     }
     
-    res.json({ success: true, products });
+    return res.status(400).json({ 
+      success: false, 
+      message: 'Invalid category. Must be: fastfood' 
+    });
   } catch (error) {
     console.error('Error fetching products by category:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch products' });
@@ -5012,16 +3778,8 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
   try {
     const { couponCode, discountType, discountValue, couponType, applicableProducts, applicableProductNames, fixedComboPrice, endDate } = req.body;
     
-    const type = couponType || 'pack'; // Default to pack for backward compatibility
+    const type = couponType || 'fastfood';
 
-    // Validate coupon type
-    if (!['pack', 'combo'].includes(type)) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'couponType must be either "pack" or "combo"' 
-      });
-    }
-    
     // Validate required fields
     if (!couponCode) {
       return res.status(400).json({ 
@@ -5030,66 +3788,31 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
       });
     }
 
-    // --- PACK coupon validation ---
-    if (type === 'pack') {
-      if (!discountType || !discountValue) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Required fields for pack coupon: discountType, discountValue' 
-        });
-      }
-      if (!['percentage', 'flat'].includes(discountType)) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'discountType must be either "percentage" or "flat"' 
-        });
-      }
-      const discountVal = parseFloat(discountValue);
-      if (isNaN(discountVal) || discountVal <= 0) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Discount value must be a positive number' 
-        });
-      }
-      if (discountType === 'percentage' && discountVal > 100) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Percentage discount cannot exceed 100%' 
-        });
-      }
+    // Validate discount fields
+    if (!discountType || !discountValue) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Required fields: discountType, discountValue' 
+      });
     }
-
-    // --- COMBO coupon validation ---
-    if (type === 'combo') {
-      if (!fixedComboPrice || parseFloat(fixedComboPrice) <= 0) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Fixed combo price is required and must be a positive number' 
-        });
-      }
-      if (!applicableProducts || !Array.isArray(applicableProducts) || applicableProducts.length < 2) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Combo coupon requires at least 2 applicable products' 
-        });
-      }
-      // Validate that all product IDs exist in PRODUCT_CATALOG
-      const allProducts = [
-        ...PRODUCT_CATALOG.fruits,
-        ...PRODUCT_CATALOG.packs,
-        ...PRODUCT_CATALOG.bowls,
-        ...PRODUCT_CATALOG.refreshments,
-        ...PRODUCT_CATALOG.fastfoods
-      ];
-      for (const pid of applicableProducts) {
-        const found = allProducts.find(p => String(p.id) === String(pid));
-        if (!found) {
-          return res.status(400).json({ 
-            success: false, 
-            message: `Product ID ${pid} not found in catalog` 
-          });
-        }
-      }
+    if (!['percentage', 'flat'].includes(discountType)) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'discountType must be either "percentage" or "flat"' 
+      });
+    }
+    const discountVal = parseFloat(discountValue);
+    if (isNaN(discountVal) || discountVal <= 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Discount value must be a positive number' 
+      });
+    }
+    if (discountType === 'percentage' && discountVal > 100) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Percentage discount cannot exceed 100%' 
+      });
     }
     
     // Check if coupon code already exists
@@ -5106,41 +3829,16 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
       });
     }
     
-    // Build insert data based on type
+    // Build insert data
     const insertData = {
       coupon_code: couponCode.toUpperCase(),
       coupon_type: type,
+      product_name: 'All Fast Food Items',
+      product_type: 'fastfood',
+      discount_type: discountType,
+      discount_value: discountVal,
       is_active: true
     };
-
-    if (type === 'pack') {
-      insertData.product_name = 'Vit C Pack - Solo, Standard Pack - Solo';
-      insertData.product_type = 'pack';
-      insertData.discount_type = discountType;
-      insertData.discount_value = parseFloat(discountValue);
-    } else if (type === 'combo') {
-      // Calculate the actual discount amount for combo (original total - combo price)
-      const allProducts = [
-        ...PRODUCT_CATALOG.fruits,
-        ...PRODUCT_CATALOG.packs,
-        ...PRODUCT_CATALOG.bowls,
-        ...PRODUCT_CATALOG.refreshments,
-        ...PRODUCT_CATALOG.fastfoods
-      ];
-      const comboOriginalTotal = applicableProducts.reduce((sum, pid) => {
-        const product = allProducts.find(p => String(p.id) === String(pid));
-        return sum + (product ? product.price : 0);
-      }, 0);
-      const comboDiscount = comboOriginalTotal - parseFloat(fixedComboPrice);
-
-      insertData.product_name = (applicableProductNames || []).join(', ');
-      insertData.product_type = 'combo';
-      insertData.discount_type = 'combo';
-      insertData.discount_value = Math.max(comboDiscount, 0); // Store actual savings amount (≥0)
-      insertData.applicable_products = applicableProducts.map(String);
-      insertData.applicable_product_names = applicableProductNames || [];
-      insertData.fixed_combo_price = parseFloat(fixedComboPrice);
-    }
 
     if (endDate) {
       insertData.end_date = endDate;
@@ -5224,13 +3922,10 @@ app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), as
 });
 
 // Validate coupon (Customer - used during checkout)
-// Supports PACK coupons (Solo packs) and COMBO coupons (product combos)
+// Validate and apply fastfood coupon
 app.post('/api/coupon/validate', async (req, res) => {
   try {
     const { couponCode, cartItems } = req.body;
-    
-    // Solo packs that are eligible for pack coupons
-    const SOLO_PACK_NAMES = ['Vit C Pack - Solo', 'Standard Pack - Solo'];
     
     // Validate input
     if (!couponCode || typeof couponCode !== 'string') {
@@ -5292,174 +3987,12 @@ app.post('/api/coupon/validate', async (req, res) => {
       }
     }
 
-    // Determine coupon type (default to 'pack' for backward compatibility)
-    const couponType = coupon.coupon_type || 'pack';
-
     // ============================
-    // COMBO COUPON VALIDATION
+    // FASTFOOD COUPON VALIDATION
     // ============================
-    if (couponType === 'combo') {
-      const comboProductIds = (coupon.applicable_products || []).map(String);
-      const comboProductNames = coupon.applicable_product_names || [];
-      const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
-
-      if (!comboProductIds.length || isNaN(fixedComboPrice)) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Invalid combo coupon configuration' 
-        });
-      }
-
-      // Verify products from server PRODUCT_CATALOG (don't trust frontend prices)
-      const allCatalogProducts = [
-        ...PRODUCT_CATALOG.fruits,
-        ...PRODUCT_CATALOG.packs,
-        ...PRODUCT_CATALOG.bowls,
-        ...PRODUCT_CATALOG.refreshments,
-        ...PRODUCT_CATALOG.fastfoods
-      ];
-
-      // Build a map of combo product IDs to their server prices
-      const comboProductMap = {};
-      for (const pid of comboProductIds) {
-        const catalogProduct = allCatalogProducts.find(p => String(p.id) === pid);
-        if (!catalogProduct) {
-          return res.status(400).json({ 
-            success: false, 
-            message: 'Combo coupon references invalid product' 
-          });
-        }
-        comboProductMap[pid] = catalogProduct;
-      }
-
-      // Check how many valid combos can be formed from the cart
-      // Each combo needs exactly 1 of each applicable product
-      // Find cart items matching each combo product ID
-      const cartQuantities = {};
-      for (const pid of comboProductIds) {
-        const matchingItem = cartItems.find(item => String(item.id) === pid);
-        cartQuantities[pid] = matchingItem ? (parseInt(matchingItem.quantity) || 1) : 0;
-      }
-
-      // Check if at least one of each product is present
-      const missingProducts = comboProductIds.filter(pid => cartQuantities[pid] === 0);
-      if (missingProducts.length > 0) {
-        const missingNames = missingProducts.map(pid => comboProductMap[pid].name);
-        return res.status(400).json({ 
-          success: false, 
-          message: `Coupon applicable only for ${comboProductNames.join(' + ')} combo. Missing: ${missingNames.join(', ')}` 
-        });
-      }
-
-      // Calculate how many complete combos can be formed
-      const numCombos = Math.min(...comboProductIds.map(pid => cartQuantities[pid]));
-
-      // Calculate the original total for combo products (server prices)
-      const comboOriginalPricePerSet = comboProductIds.reduce((sum, pid) => {
-        return sum + comboProductMap[pid].price;
-      }, 0);
-
-      const comboOriginalTotal = comboOriginalPricePerSet * numCombos;
-      const comboDiscountedTotal = fixedComboPrice * numCombos;
-      const discountAmount = comboOriginalTotal - comboDiscountedTotal;
-
-      // Calculate full cart total using SERVER prices
-      let originalTotal = 0;
-      for (const item of cartItems) {
-        const catalogProduct = allCatalogProducts.find(p => String(p.id) === String(item.id));
-        const serverPrice = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
-        const qty = parseInt(item.quantity) || 1;
-        originalTotal += serverPrice * qty;
-      }
-
-      // The remaining units (beyond combos) are at regular price
-      // e.g., 2 Vit C Bowls + 1 Coconut Juice = 1 combo at ₹189 + 1 extra Vit C Bowl at ₹99
-      const finalTotal = originalTotal - discountAmount;
-
-      const eligibleItems = comboProductIds.map(pid => {
-        const cartItem = cartItems.find(item => String(item.id) === pid);
-        return {
-          id: pid,
-          name: comboProductMap[pid].name,
-          price: comboProductMap[pid].price,
-          quantity: parseInt(cartItem.quantity) || 1
-        };
-      });
-
-      console.log('Combo coupon validation result:', {
-        numCombos,
-        comboOriginalPricePerSet,
-        comboOriginalTotal,
-        comboDiscountedTotal,
-        discountAmount,
-        originalTotal,
-        finalTotal
-      });
-
-      return res.json({
-        success: true,
-        message: `Combo applied! ${numCombos} combo${numCombos > 1 ? 's' : ''} at ₹${fixedComboPrice} each. You save ₹${discountAmount}!`,
-        coupon: {
-          code: coupon.coupon_code,
-          category: 'combo',
-          couponType: 'combo',
-          applicableProducts: comboProductIds,
-          applicableProductNames: comboProductNames,
-          discountType: 'combo',
-          discountValue: fixedComboPrice,
-          fixedComboPrice: fixedComboPrice,
-          numCombos: numCombos
-        },
-        eligibleItems: eligibleItems,
-        pricing: {
-          comboOriginalPricePerSet,
-          comboDiscountedTotal,
-          eligibleTotal: comboOriginalTotal,
-          discountAmount,
-          originalTotal,
-          finalTotal
-        }
-      });
-    }
-
-    // ============================
-    // PACK COUPON VALIDATION (existing logic)
-    // ============================
-    // Find all eligible items in cart - ONLY Solo packs
-    const eligibleItems = cartItems.filter(item => {
-      const itemName = item.name || '';
-      
-      // Check if item name matches any Solo pack
-      const isSoloPack = SOLO_PACK_NAMES.some(soloPack => 
-        itemName.toLowerCase() === soloPack.toLowerCase()
-      );
-      
-      console.log(`Item "${itemName}": isSoloPack=${isSoloPack}`);
-      
-      return isSoloPack;
-    });
-    
-    console.log('Eligible items:', eligibleItems.length);
-    
-    if (eligibleItems.length === 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Coupon valid only for: Vit C Pack - Solo, Standard Pack - Solo. Add a Solo pack to your cart to use this coupon.',
-        eligibleProducts: SOLO_PACK_NAMES
-      });
-    }
-    
-    // Calculate discount for eligible items only using SERVER prices
-    const allCatalogProductsPack = [
-      ...PRODUCT_CATALOG.fruits,
-      ...PRODUCT_CATALOG.packs,
-      ...PRODUCT_CATALOG.bowls,
-      ...PRODUCT_CATALOG.refreshments,
-      ...PRODUCT_CATALOG.fastfoods
-    ];
-
-    const eligibleTotal = eligibleItems.reduce((sum, item) => {
-      const catalogProduct = allCatalogProductsPack.find(p => String(p.id) === String(item.id));
+    // Calculate cart total using SERVER prices
+    const cartTotal = cartItems.reduce((sum, item) => {
+      const catalogProduct = PRODUCT_CATALOG.fastfoods.find(p => String(p.id) === String(item.id));
       const price = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
       const quantity = parseInt(item.quantity) || 1;
       return sum + (price * quantity);
@@ -5468,1460 +4001,48 @@ app.post('/api/coupon/validate', async (req, res) => {
     let discountAmount = 0;
     
     if (coupon.discount_type === 'percentage') {
-      discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+      discountAmount = Math.round((cartTotal * coupon.discount_value) / 100);
     } else {
       // Flat discount
-      discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+      discountAmount = Math.min(coupon.discount_value, cartTotal);
     }
     
-    // Ensure discount doesn't exceed eligible total
-    discountAmount = Math.min(discountAmount, eligibleTotal);
+    // Ensure discount doesn't exceed cart total
+    discountAmount = Math.min(discountAmount, cartTotal);
+    const finalTotal = cartTotal - discountAmount;
     
-    // Calculate totals using server prices
-    const originalTotal = cartItems.reduce((sum, item) => {
-      const catalogProduct = allCatalogProductsPack.find(p => String(p.id) === String(item.id));
-      const price = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
-      const quantity = parseInt(item.quantity) || 1;
-      return sum + (price * quantity);
-    }, 0);
-    const finalTotal = originalTotal - discountAmount;
-    
-    console.log('Pack coupon validation result:', {
-      eligibleItems: eligibleItems.map(i => i.name),
-      eligibleTotal,
+    console.log('Coupon validation result:', {
+      cartTotal,
       discountAmount,
-      originalTotal,
       finalTotal
     });
     
     res.json({
       success: true,
-      message: `Coupon applied! ₹${discountAmount} off on ${eligibleItems.map(i => i.name).join(', ')}`,
+      message: `Coupon applied! You save ₹${discountAmount}!`,
       coupon: {
         code: coupon.coupon_code,
-        category: 'pack',
-        couponType: 'pack',
-        applicableProducts: ['1', '3'],
-        applicableProductNames: SOLO_PACK_NAMES,
+        category: 'fastfood',
+        couponType: 'fastfood',
         discountType: coupon.discount_type,
         discountValue: coupon.discount_value
       },
-      eligibleItems: eligibleItems.map(item => ({
+      eligibleItems: cartItems.map(item => ({
         id: item.id,
         name: item.name,
         price: item.price,
         quantity: item.quantity
       })),
       pricing: {
-        eligibleTotal,
+        eligibleTotal: cartTotal,
         discountAmount,
-        originalTotal,
+        originalTotal: cartTotal,
         finalTotal
       }
     });
   } catch (error) {
     console.error('Error validating coupon:', error);
     res.status(500).json({ success: false, message: 'Failed to validate coupon. Please try again.' });
-  }
-});
-
-// =======================
-// SUBSCRIPTION DELIVERY TRACKING ENDPOINTS
-// =======================
-
-// Helper function to generate delivery dates with proper structure
-function generateSubscriptionDeliveryDates(startDate, endDate) {
-  const deliveryDates = [];
-  const start = new Date(startDate);
-  const end = new Date(endDate);
-  let currentDate = new Date(start);
-  let dayNumber = 0;
-  
-  while (currentDate <= end) {
-    const isSunday = currentDate.getDay() === 0;
-    
-    if (!isSunday) {
-      dayNumber++;
-    }
-    
-    deliveryDates.push({
-      date: currentDate.toISOString().split('T')[0],
-      day_number: isSunday ? null : dayNumber,
-      is_sunday: isSunday,
-      status: isSunday ? 'NA' : 'pending',
-      marked_at: null,
-      marked_by: null,
-      email_sent: false
-    });
-    
-    currentDate.setDate(currentDate.getDate() + 1);
-  }
-  
-  return deliveryDates;
-}
-
-// Get today's subscription deliveries for partner (TODAY only, not Sundays)
-// SECURITY: Protected - Only authenticated Partners/Admins can view deliveries
-app.get('/api/subscription/partner/today-deliveries', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const today = new Date();
-    const todayDate = today.toISOString().split('T')[0];
-    const isSunday = today.getDay() === 0;
-    
-    // No deliveries on Sunday
-    if (isSunday) {
-      return res.json({ 
-        success: true, 
-        data: [], 
-        date: todayDate,
-        message: 'No deliveries on Sundays'
-      });
-    }
-
-    // Fetch all active subscription orders
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .lte('subscription_start_date', todayDate)
-      .gte('subscription_end_date', todayDate);
-
-    if (error) {
-      console.error('Error fetching today deliveries:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
-    }
-
-    // Filter orders that have pending or out_for_delivery status for today
-    const todayDeliveries = orders.filter(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      const todayDelivery = deliveryDates.find(d => d.date === todayDate);
-      // Show only pending or out_for_delivery (not delivered or NA)
-      return todayDelivery && (todayDelivery.status === 'pending' || todayDelivery.status === 'out_for_delivery');
-    }).map(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      const todayDelivery = deliveryDates.find(d => d.date === todayDate);
-      const deliveredCount = deliveryDates.filter(d => d.status === 'delivered').length;
-      const pendingCount = deliveryDates.filter(d => d.status === 'pending').length;
-      
-      return {
-        ...order,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-        delivery_dates: deliveryDates,
-        today_delivery: todayDelivery,
-        delivered_count: deliveredCount,
-        remaining_count: pendingCount
-      };
-    });
-
-    res.json({ success: true, data: todayDeliveries, date: todayDate });
-  } catch (error) {
-    console.error('Error fetching today deliveries:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch deliveries', error: error.message });
-  }
-});
-
-// Partner/Admin marks subscription delivery as "Out for Delivery"
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark out for delivery
-app.post('/api/subscription/:orderId/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const { date, role, userId, userName } = req.body;
-    
-    if (!date) {
-      return res.status(400).json({ success: false, message: 'Date is required' });
-    }
-    
-    // Check if it's Sunday
-    const deliveryDate = new Date(date);
-    if (deliveryDate.getDay() === 0) {
-      return res.status(400).json({ success: false, message: 'Cannot mark delivery on Sunday' });
-    }
-    
-    // Check if date is today or in the past (not future)
-    const today = new Date().toISOString().split('T')[0];
-    if (date > today) {
-      return res.status(400).json({ success: false, message: 'Cannot mark future dates' });
-    }
-
-    // Fetch the order
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
-
-    if (fetchError || !order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    if (!order.is_subscription) {
-      return res.status(400).json({ success: false, message: 'This is not a subscription order' });
-    }
-
-    // Parse delivery dates
-    let deliveryDates = typeof order.delivery_dates === 'string' 
-      ? JSON.parse(order.delivery_dates) 
-      : order.delivery_dates || [];
-
-    // Find and update the specific date
-    const dateIndex = deliveryDates.findIndex(d => d.date === date);
-    if (dateIndex === -1) {
-      return res.status(404).json({ success: false, message: 'Delivery date not found in subscription' });
-    }
-
-    const currentDelivery = deliveryDates[dateIndex];
-    
-    if (currentDelivery.is_sunday) {
-      return res.status(400).json({ success: false, message: 'Cannot update Sunday deliveries' });
-    }
-    
-    if (currentDelivery.status === 'delivered') {
-      return res.status(400).json({ success: false, message: 'This delivery has already been completed' });
-    }
-
-    // Update status to out_for_delivery
-    deliveryDates[dateIndex] = {
-      ...currentDelivery,
-      status: 'out_for_delivery',
-      marked_at: new Date().toISOString(),
-      marked_by: role || 'partner'
-    };
-
-    // Update the order
-    const { data: updatedOrder, error: updateError } = await supabase
-      .from('orders')
-      .update({ 
-        delivery_dates: JSON.stringify(deliveryDates),
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', orderId)
-      .select()
-      .single();
-
-    if (updateError) {
-      console.error('Error updating delivery status:', updateError);
-      return res.status(500).json({ success: false, message: 'Failed to update delivery status' });
-    }
-
-    // Log the action
-    await supabase.from('subscription_delivery_logs').insert([{
-      order_id: orderId,
-      delivery_date: date,
-      day_number: currentDelivery.day_number,
-      previous_status: currentDelivery.status,
-      new_status: 'out_for_delivery',
-      changed_by_role: role || 'partner',
-      changed_by_id: userId || null,
-      changed_by_name: userName || null
-    }]).catch(err => console.error('Failed to log delivery action:', err));
-
-    // Send email notification (if not already sent for this status)
-    if (!currentDelivery.email_sent) {
-      const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-      const packName = items.map(i => i.name).join(', ');
-      const remainingDays = deliveryDates.filter(d => d.status === 'pending').length;
-      const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-      
-      const emailData = {
-        customer_name: order.customer_name,
-        customer_email: order.customer_email,
-        pack_name: packName,
-        day_number: currentDelivery.day_number,
-        total_days: totalDays,
-        delivery_date: new Date(date).toLocaleDateString('en-IN', { 
-          weekday: 'long', 
-          year: 'numeric', 
-          month: 'long', 
-          day: 'numeric' 
-        }),
-        remaining_days: remainingDays,
-        marked_by: userName || role || 'Partner'
-      };
-      
-      sendSubscriptionEmail('subscriptionOutForDelivery', emailData).catch(err => {
-        console.error('Failed to send out for delivery email:', err);
-      });
-    }
-
-    res.json({ success: true, message: 'Marked as out for delivery', data: updatedOrder });
-  } catch (error) {
-    console.error('Error marking out for delivery:', error);
-    res.status(500).json({ success: false, message: 'Failed to update delivery status', error: error.message });
-  }
-});
-
-// Partner/Admin marks subscription delivery as "Delivered"
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark as delivered
-app.post('/api/subscription/:orderId/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const { date, role, userId, userName } = req.body;
-    
-    if (!date) {
-      return res.status(400).json({ success: false, message: 'Date is required' });
-    }
-    
-    // Check if it's Sunday
-    const deliveryDate = new Date(date);
-    if (deliveryDate.getDay() === 0) {
-      return res.status(400).json({ success: false, message: 'Cannot mark delivery on Sunday' });
-    }
-    
-    // Check if date is today or in the past (not future)
-    const today = new Date().toISOString().split('T')[0];
-    if (date > today) {
-      return res.status(400).json({ success: false, message: 'Cannot mark future dates as delivered' });
-    }
-
-    // Fetch the order
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
-
-    if (fetchError || !order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    if (!order.is_subscription) {
-      return res.status(400).json({ success: false, message: 'This is not a subscription order' });
-    }
-
-    // Parse delivery dates
-    let deliveryDates = typeof order.delivery_dates === 'string' 
-      ? JSON.parse(order.delivery_dates) 
-      : order.delivery_dates || [];
-
-    // Find and update the specific date
-    const dateIndex = deliveryDates.findIndex(d => d.date === date);
-    if (dateIndex === -1) {
-      return res.status(404).json({ success: false, message: 'Delivery date not found in subscription' });
-    }
-
-    const currentDelivery = deliveryDates[dateIndex];
-    
-    if (currentDelivery.is_sunday) {
-      return res.status(400).json({ success: false, message: 'Cannot update Sunday deliveries' });
-    }
-    
-    if (currentDelivery.status === 'delivered') {
-      return res.status(400).json({ success: false, message: 'This delivery has already been completed' });
-    }
-
-    // Update status to delivered
-    deliveryDates[dateIndex] = {
-      ...currentDelivery,
-      status: 'delivered',
-      marked_at: new Date().toISOString(),
-      marked_by: role || 'partner',
-      email_sent: true
-    };
-
-    // Update the order
-    const { data: updatedOrder, error: updateError } = await supabase
-      .from('orders')
-      .update({ 
-        delivery_dates: JSON.stringify(deliveryDates),
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', orderId)
-      .select()
-      .single();
-
-    if (updateError) {
-      console.error('Error updating delivery status:', updateError);
-      return res.status(500).json({ success: false, message: 'Failed to update delivery status' });
-    }
-
-    // Log the action
-    await supabase.from('subscription_delivery_logs').insert([{
-      order_id: orderId,
-      delivery_date: date,
-      day_number: currentDelivery.day_number,
-      previous_status: currentDelivery.status,
-      new_status: 'delivered',
-      changed_by_role: role || 'partner',
-      changed_by_id: userId || null,
-      changed_by_name: userName || null,
-      email_sent_to_customer: true,
-      email_sent_to_admin: true
-    }]).catch(err => console.error('Failed to log delivery action:', err));
-
-    // Send email notification
-    const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-    const packName = items.map(i => i.name).join(', ');
-    const deliveredDays = deliveryDates.filter(d => d.status === 'delivered').length;
-    const remainingDays = deliveryDates.filter(d => d.status === 'pending').length;
-    const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-    
-    const emailData = {
-      customer_name: order.customer_name,
-      customer_email: order.customer_email,
-      pack_name: packName,
-      day_number: currentDelivery.day_number,
-      total_days: totalDays,
-      delivered_days: deliveredDays,
-      delivery_date: new Date(date).toLocaleDateString('en-IN', { 
-        weekday: 'long', 
-        year: 'numeric', 
-        month: 'long', 
-        day: 'numeric' 
-      }),
-      remaining_days: remainingDays,
-      marked_by: userName || role || 'Partner'
-    };
-    
-    sendSubscriptionEmail('subscriptionDelivered', emailData).catch(err => {
-      console.error('Failed to send delivered email:', err);
-    });
-
-    res.json({ success: true, message: 'Marked as delivered', data: updatedOrder });
-  } catch (error) {
-    console.error('Error marking as delivered:', error);
-    res.status(500).json({ success: false, message: 'Failed to update delivery status', error: error.message });
-  }
-});
-
-// Admin: Get all subscription orders with delivery details
-// SECURITY: Protected - Only authenticated Admins can view all subscriptions
-app.get('/api/subscription/admin/all', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .order('order_date', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching subscription orders:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
-    }
-
-    const parsedOrders = orders.map(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      const deliveredCount = deliveryDates.filter(d => d.status === 'delivered').length;
-      const pendingCount = deliveryDates.filter(d => d.status === 'pending').length;
-      const outForDeliveryCount = deliveryDates.filter(d => d.status === 'out_for_delivery').length;
-      const totalDeliveryDays = deliveryDates.filter(d => !d.is_sunday).length;
-      
-      return {
-        ...order,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-        delivery_dates: deliveryDates,
-        stats: {
-          delivered: deliveredCount,
-          pending: pendingCount,
-          out_for_delivery: outForDeliveryCount,
-          total: totalDeliveryDays
-        }
-      };
-    });
-
-    res.json({ success: true, data: parsedOrders });
-  } catch (error) {
-    console.error('Error fetching subscriptions:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscriptions', error: error.message });
-  }
-});
-
-// Admin: Update subscription pack settings (month, year, dates)
-// SECURITY: Protected - Only authenticated Admins can update pack settings
-app.post('/api/subscription/admin/pack-settings', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { packId, subscriptionMonth, subscriptionYear, startDate, endDate } = req.body;
-    
-    if (!packId || !subscriptionMonth || !subscriptionYear || !startDate || !endDate) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'All fields required: packId, subscriptionMonth, subscriptionYear, startDate, endDate' 
-      });
-    }
-
-    // Validate dates
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    
-    if (end < start) {
-      return res.status(400).json({ success: false, message: 'End date must be after start date' });
-    }
-
-    // Generate delivery dates
-    const deliveryDates = generateSubscriptionDeliveryDates(startDate, endDate);
-    const totalDeliveryDays = deliveryDates.filter(d => !d.is_sunday).length;
-
-    // Upsert pack settings
-    const { data, error } = await supabase
-      .from('subscription_pack_settings')
-      .upsert([{
-        pack_id: packId,
-        subscription_month: subscriptionMonth,
-        subscription_year: subscriptionYear,
-        start_date: startDate,
-        end_date: endDate,
-        total_delivery_days: totalDeliveryDays,
-        updated_at: new Date().toISOString()
-      }], { onConflict: 'pack_id,subscription_month,subscription_year' })
-      .select()
-      .single();
-
-    if (error) {
-      console.error('Error saving pack settings:', error);
-      return res.status(500).json({ success: false, message: 'Failed to save settings' });
-    }
-
-    res.json({ 
-      success: true, 
-      data,
-      deliveryDates,
-      totalDeliveryDays
-    });
-  } catch (error) {
-    console.error('Error saving pack settings:', error);
-    res.status(500).json({ success: false, message: 'Failed to save settings', error: error.message });
-  }
-});
-
-// Admin: Get subscription pack settings
-// SECURITY: Protected - Only authenticated Admin can view pack settings  
-app.get('/api/subscription/admin/pack-settings/:packId', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { packId } = req.params;
-    
-    const { data, error } = await supabase
-      .from('subscription_pack_settings')
-      .select('*')
-      .eq('pack_id', packId)
-      .eq('is_active', true)
-      .order('subscription_year', { ascending: false })
-      .order('subscription_month', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (error) {
-      console.error('Error fetching pack settings:', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch settings' });
-    }
-
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error fetching pack settings:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch settings', error: error.message });
-  }
-});
-
-// Customer: Get detailed subscription tracking with calendar data
-app.get('/api/subscription/customer/:orderId', async (req, res) => {
-  try {
-    const { orderId } = req.params;
-
-    const { data: order, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
-
-    if (error || !order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    // Check if subscription - still return data but flag it
-    const isSubscription = order.is_subscription === true || 
-      (order.delivery_dates && (
-        (typeof order.delivery_dates === 'string' && order.delivery_dates.length > 2) ||
-        (Array.isArray(order.delivery_dates) && order.delivery_dates.length > 0)
-      ));
-
-    // Parse JSON fields
-    const deliveryDates = typeof order.delivery_dates === 'string' 
-      ? JSON.parse(order.delivery_dates) 
-      : order.delivery_dates || [];
-    
-    const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-
-    // Calculate stats
-    const today = new Date().toISOString().split('T')[0];
-    const deliveredCount = deliveryDates.filter(d => d.status === 'delivered').length;
-    const pendingCount = deliveryDates.filter(d => d.status === 'pending' && d.date >= today).length;
-    const outForDeliveryCount = deliveryDates.filter(d => d.status === 'out_for_delivery').length;
-    const totalDeliveryDays = deliveryDates.filter(d => !d.is_sunday).length;
-    
-    // Find today's delivery
-    const todayDelivery = deliveryDates.find(d => d.date === today && !d.is_sunday);
-    const currentDayNumber = todayDelivery ? todayDelivery.day_number : null;
-
-    res.json({ 
-      success: true, 
-      order: {
-        ...order,
-        items,
-        delivery_dates: deliveryDates,
-        is_subscription: isSubscription
-      },
-      stats: {
-        delivered: deliveredCount,
-        remaining: pendingCount,
-        out_for_delivery: outForDeliveryCount,
-        total: totalDeliveryDays,
-        current_day: currentDayNumber
-      },
-      today_delivery: todayDelivery || null,
-      is_subscription: isSubscription
-    });
-  } catch (error) {
-    console.error('Error fetching subscription details:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch subscription details', error: error.message });
-  }
-});
-
-// ============================================
-// SUBSCRIPTION BATCH DELIVERY - FEBRUARY 2026
-// Hardcoded subscription period: Feb 2 - Feb 28, 2026
-// Sundays (no delivery): Feb 8, 15, 22
-// ============================================
-
-// Get hardcoded February 2026 subscription calendar
-const getFebruary2026Calendar = () => {
-  const deliveryDates = [];
-  let dayNumber = 0;
-  
-  // February 2026: Feb 2 (Monday) to Feb 28 (Saturday)
-  // Sundays: Feb 8, 15, 22 (no delivery)
-  for (let day = 2; day <= 28; day++) {
-    const dateStr = `2026-02-${day.toString().padStart(2, '0')}`;
-    const date = new Date(2026, 1, day); // Month is 0-indexed
-    const isSunday = date.getDay() === 0; // Feb 8, 15, 22 are Sundays
-    
-    if (!isSunday) {
-      dayNumber++;
-    }
-    
-    deliveryDates.push({
-      date: dateStr,
-      day_number: isSunday ? null : dayNumber,
-      is_sunday: isSunday,
-      status: isSunday ? 'NA' : 'pending',
-      marked_at: null,
-      marked_by: null,
-      email_sent: false
-    });
-  }
-  
-  return deliveryDates;
-};
-
-// Get February 2026 calendar info
-app.get('/api/subscription/calendar/february-2026', (req, res) => {
-  try {
-    const calendar = getFebruary2026Calendar();
-    const totalDeliveryDays = calendar.filter(d => !d.is_sunday).length;
-    
-    res.json({
-      success: true,
-      month: 'February',
-      year: 2026,
-      start_date: '2026-02-02',
-      end_date: '2026-02-28',
-      total_delivery_days: totalDeliveryDays,
-      sundays: ['2026-02-08', '2026-02-15', '2026-02-22'],
-      calendar: calendar
-    });
-  } catch (error) {
-    console.error('Error generating calendar:', error);
-    res.status(500).json({ success: false, message: 'Failed to generate calendar' });
-  }
-});
-
-// BATCH: Mark ALL subscription orders as "Out for Delivery" for today
-// This should be used by Admin/Partner to mark the entire batch at once
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark batch out for delivery
-app.post('/api/subscription/batch/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { date, role, userName } = req.body;
-    const deliveryDate = date || new Date().toISOString().split('T')[0];
-    
-    console.log('====== BATCH OUT FOR DELIVERY ======');
-    console.log('Date:', deliveryDate);
-    console.log('Role:', role);
-    console.log('User:', userName);
-    
-    // Check if it's Sunday
-    const dateObj = new Date(deliveryDate);
-    if (dateObj.getDay() === 0) {
-      return res.status(400).json({ success: false, message: 'Cannot mark delivery on Sunday' });
-    }
-    
-    // Fetch ALL active subscription orders
-    const { data: subscriptionOrders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true)
-      .in('status', ['placed', 'preparing', 'out_for_delivery']);
-
-    if (fetchError) {
-      console.error('Error fetching subscription orders:', fetchError);
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscription orders' });
-    }
-
-    if (!subscriptionOrders || subscriptionOrders.length === 0) {
-      return res.status(404).json({ success: false, message: 'No active subscription orders found' });
-    }
-
-    console.log(`Found ${subscriptionOrders.length} subscription orders to update`);
-
-    const results = {
-      success: [],
-      failed: [],
-      emailsSent: 0
-    };
-
-    // Process each subscription order
-    for (const order of subscriptionOrders) {
-      try {
-        // Parse delivery dates
-        let deliveryDates = typeof order.delivery_dates === 'string' 
-          ? JSON.parse(order.delivery_dates) 
-          : order.delivery_dates || [];
-
-        // Find the date entry
-        const dateIndex = deliveryDates.findIndex(d => d.date === deliveryDate);
-        
-        if (dateIndex === -1) {
-          results.failed.push({ orderId: order.id, reason: 'Date not in subscription period' });
-          continue;
-        }
-
-        const currentDelivery = deliveryDates[dateIndex];
-        
-        if (currentDelivery.is_sunday) {
-          results.failed.push({ orderId: order.id, reason: 'Sunday - no delivery' });
-          continue;
-        }
-
-        if (currentDelivery.status === 'delivered') {
-          results.failed.push({ orderId: order.id, reason: 'Already delivered' });
-          continue;
-        }
-
-        if (currentDelivery.status === 'out_for_delivery') {
-          // Already marked, but still count as success
-          results.success.push({ orderId: order.id, status: 'already_marked' });
-          continue;
-        }
-
-        // Update status to out_for_delivery
-        deliveryDates[dateIndex] = {
-          ...currentDelivery,
-          status: 'out_for_delivery',
-          marked_at: new Date().toISOString(),
-          marked_by: role || 'admin',
-          email_sent: true
-        };
-
-        // Update the order in database
-        const { error: updateError } = await supabase
-          .from('orders')
-          .update({ 
-            delivery_dates: JSON.stringify(deliveryDates),
-            status: 'out_for_delivery',
-            updated_at: new Date().toISOString()
-          })
-          .eq('id', order.id);
-
-        if (updateError) {
-          results.failed.push({ orderId: order.id, reason: 'Database update failed' });
-          continue;
-        }
-
-        // Send email to customer
-        const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-        const packName = items.map(i => i.name).join(', ');
-        const remainingDays = deliveryDates.filter(d => d.status === 'pending').length;
-        const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-        
-        const emailData = {
-          customer_name: order.customer_name,
-          customer_email: order.customer_email,
-          pack_name: packName,
-          day_number: currentDelivery.day_number,
-          total_days: totalDays,
-          delivery_date: new Date(deliveryDate).toLocaleDateString('en-IN', { 
-            weekday: 'long', 
-            year: 'numeric', 
-            month: 'long', 
-            day: 'numeric' 
-          }),
-          remaining_days: remainingDays,
-          marked_by: userName || role || 'Admin'
-        };
-        
-        // Send email (non-blocking)
-        sendSubscriptionEmail('subscriptionOutForDelivery', emailData).then(() => {
-          console.log(`✅ Email sent to ${order.customer_email}`);
-        }).catch(err => {
-          console.error(`❌ Failed to send email to ${order.customer_email}:`, err.message);
-        });
-
-        results.success.push({ orderId: order.id, customerEmail: order.customer_email });
-        results.emailsSent++;
-
-      } catch (orderError) {
-        console.error(`Error processing order ${order.id}:`, orderError);
-        results.failed.push({ orderId: order.id, reason: orderError.message });
-      }
-    }
-
-    console.log('====== BATCH COMPLETE ======');
-    console.log(`Success: ${results.success.length}, Failed: ${results.failed.length}`);
-    console.log(`Emails sent: ${results.emailsSent}`);
-    console.log('============================');
-
-    res.json({
-      success: true,
-      message: `Batch update complete. ${results.success.length} orders marked as out for delivery.`,
-      date: deliveryDate,
-      results: {
-        totalOrders: subscriptionOrders.length,
-        updated: results.success.length,
-        failed: results.failed.length,
-        emailsSent: results.emailsSent
-      },
-      details: results
-    });
-
-  } catch (error) {
-    console.error('Error in batch out for delivery:', error);
-    res.status(500).json({ success: false, message: 'Batch update failed', error: error.message });
-  }
-});
-
-// BATCH: Mark ALL subscription orders as "Delivered" for a date
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark batch as delivered
-app.post('/api/subscription/batch/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { date, role, userName } = req.body;
-    const deliveryDate = date || new Date().toISOString().split('T')[0];
-    
-    console.log('====== BATCH DELIVERED ======');
-    console.log('Date:', deliveryDate);
-    
-    // Fetch ALL active subscription orders
-    const { data: subscriptionOrders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true);
-
-    if (fetchError || !subscriptionOrders) {
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscription orders' });
-    }
-
-    const results = { success: [], failed: [], emailsSent: 0 };
-
-    for (const order of subscriptionOrders) {
-      try {
-        let deliveryDates = typeof order.delivery_dates === 'string' 
-          ? JSON.parse(order.delivery_dates) 
-          : order.delivery_dates || [];
-
-        const dateIndex = deliveryDates.findIndex(d => d.date === deliveryDate);
-        
-        if (dateIndex === -1 || deliveryDates[dateIndex].is_sunday) {
-          results.failed.push({ orderId: order.id, reason: 'Invalid date or Sunday' });
-          continue;
-        }
-
-        if (deliveryDates[dateIndex].status === 'delivered') {
-          results.success.push({ orderId: order.id, status: 'already_delivered' });
-          continue;
-        }
-
-        // Update status
-        deliveryDates[dateIndex] = {
-          ...deliveryDates[dateIndex],
-          status: 'delivered',
-          delivered_at: new Date().toISOString(),
-          marked_by: role || 'admin'
-        };
-
-        // Check if all deliveries are complete
-        const allDelivered = deliveryDates.filter(d => !d.is_sunday).every(d => d.status === 'delivered');
-
-        await supabase
-          .from('orders')
-          .update({ 
-            delivery_dates: JSON.stringify(deliveryDates),
-            status: allDelivered ? 'delivered' : 'out_for_delivery',
-            updated_at: new Date().toISOString()
-          })
-          .eq('id', order.id);
-
-        // Send delivered email
-        const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-        const packName = items.map(i => i.name).join(', ');
-        const deliveredCount = deliveryDates.filter(d => d.status === 'delivered').length;
-        const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-        
-        sendSubscriptionEmail('subscriptionDelivered', {
-          customer_name: order.customer_name,
-          customer_email: order.customer_email,
-          pack_name: packName,
-          day_number: deliveryDates[dateIndex].day_number,
-          total_days: totalDays,
-          delivery_date: new Date(deliveryDate).toLocaleDateString('en-IN', { 
-            weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' 
-          }),
-          remaining_days: totalDays - deliveredCount,
-          all_delivered: allDelivered
-        }).catch(err => console.error('Email error:', err));
-
-        results.success.push({ orderId: order.id });
-        results.emailsSent++;
-
-      } catch (err) {
-        results.failed.push({ orderId: order.id, reason: err.message });
-      }
-    }
-
-    // After all deliveries are marked, send next day notifications
-    console.log('====== SENDING NEXT DAY NOTIFICATIONS AFTER BATCH DELIVERY ======');
-    
-    // Calculate next delivery day
-    let nextDate = new Date(deliveryDate);
-    do {
-      nextDate.setDate(nextDate.getDate() + 1);
-    } while (nextDate.getDay() === 0); // Skip Sunday
-    
-    const nextDateStr = nextDate.toISOString().split('T')[0];
-    
-    // Check if next date is within subscription period
-    if (nextDateStr >= '2026-02-02' && nextDateStr <= '2026-02-28') {
-      const customerList = [];
-      let nextDayNumber = null;
-      
-      // Send next day reminder to all customers
-      for (const order of subscriptionOrders) {
-        try {
-          const deliveryDates = typeof order.delivery_dates === 'string' 
-            ? JSON.parse(order.delivery_dates) 
-            : order.delivery_dates || [];
-          
-          const todayDelivery = deliveryDates.find(d => d.date === deliveryDate);
-          const nextDelivery = deliveryDates.find(d => d.date === nextDateStr);
-          
-          if (!nextDelivery || nextDelivery.is_sunday) continue;
-          
-          nextDayNumber = nextDelivery.day_number;
-          
-          const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-          const packName = items.map(i => i.name).join(', ');
-          const deliveredDays = deliveryDates.filter(d => d.status === 'delivered').length;
-          const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-          
-          customerList.push({
-            name: order.customer_name,
-            phone: order.customer_phone,
-            email: order.customer_email,
-            college: order.customer_college
-          });
-          
-          // Send next day reminder email to customer
-          const emailData = {
-            customer_name: order.customer_name,
-            customer_email: order.customer_email,
-            pack_name: packName,
-            today_day_number: todayDelivery?.day_number || 1,
-            next_day_number: nextDelivery.day_number,
-            next_delivery_date: nextDate.toLocaleDateString('en-IN', { 
-              weekday: 'long', 
-              year: 'numeric', 
-              month: 'long', 
-              day: 'numeric' 
-            }),
-            delivered_days: deliveredDays,
-            total_days: totalDays,
-            remaining_days: totalDays - deliveredDays
-          };
-          
-          const template = emailTemplates.nextDayReminder.customer(emailData);
-          transporter.sendMail({
-            from: process.env.EMAIL_USER,
-            to: order.customer_email,
-            subject: template.subject,
-            html: template.html
-          }).catch(err => console.error(`Failed to send next day email to ${order.customer_email}:`, err.message));
-          
-        } catch (err) {
-          console.error(`Error processing next day notification:`, err.message);
-        }
-      }
-      
-      // Send summary to admin and partner
-      if (customerList.length > 0) {
-        const summaryData = {
-          today_day_number: subscriptionOrders[0]?.delivery_dates?.find(d => d.date === deliveryDate)?.day_number || 1,
-          next_day_number: nextDayNumber,
-          next_delivery_date: nextDate.toLocaleDateString('en-IN', { 
-            weekday: 'long', 
-            year: 'numeric', 
-            month: 'long', 
-            day: 'numeric' 
-          }),
-          total_customers: customerList.length,
-          delivered_today: results.success.length,
-          customer_list: customerList
-        };
-        
-        // Send to admin
-        const adminTemplate = emailTemplates.nextDayReminder.admin(summaryData);
-        transporter.sendMail({
-          from: process.env.EMAIL_USER,
-          to: process.env.ADMIN_EMAIL || process.env.EMAIL_USER,
-          subject: adminTemplate.subject,
-          html: adminTemplate.html
-        }).catch(err => console.error('Admin next day email failed:', err));
-        
-        // Send to partner
-        if (process.env.PARTNER_EMAIL) {
-          const partnerTemplate = emailTemplates.nextDayReminder.partner(summaryData);
-          transporter.sendMail({
-            from: process.env.EMAIL_USER,
-            to: process.env.PARTNER_EMAIL,
-            subject: partnerTemplate.subject,
-            html: partnerTemplate.html
-          }).catch(err => console.error('Partner next day email failed:', err));
-        }
-        
-        console.log(`✅ Next day notifications sent: ${customerList.length} customers, Day ${nextDayNumber}`);
-      }
-    }
-
-    res.json({
-      success: true,
-      message: `Batch delivered: ${results.success.length} orders updated. Next day notifications sent.`,
-      results,
-      nextDayNotifications: {
-        date: nextDateStr,
-        notified: true
-      }
-    });
-
-  } catch (error) {
-    console.error('Batch delivered error:', error);
-    res.status(500).json({ success: false, message: 'Batch update failed' });
-  }
-});
-
-// Get today's delivery status for admin/partner dashboard
-// SECURITY: Protected - Only authenticated Admin/Partner can view today's status
-app.get('/api/subscription/batch/today-status', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const today = new Date().toISOString().split('T')[0];
-    const isSunday = new Date().getDay() === 0;
-    
-    if (isSunday) {
-      return res.json({
-        success: true,
-        date: today,
-        isSunday: true,
-        message: 'No deliveries on Sunday',
-        stats: { total: 0, pending: 0, outForDelivery: 0, delivered: 0 }
-      });
-    }
-
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true);
-
-    if (error) throw error;
-
-    let stats = { total: 0, pending: 0, outForDelivery: 0, delivered: 0 };
-    const customers = [];
-
-    orders.forEach(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      const todayDelivery = deliveryDates.find(d => d.date === today);
-      
-      if (todayDelivery && !todayDelivery.is_sunday) {
-        stats.total++;
-        if (todayDelivery.status === 'pending') stats.pending++;
-        else if (todayDelivery.status === 'out_for_delivery') stats.outForDelivery++;
-        else if (todayDelivery.status === 'delivered') stats.delivered++;
-
-        customers.push({
-          orderId: order.id,
-          customerName: order.customer_name,
-          customerCollege: order.customer_college,
-          status: todayDelivery.status,
-          dayNumber: todayDelivery.day_number
-        });
-      }
-    });
-
-    res.json({
-      success: true,
-      date: today,
-      isSunday: false,
-      stats,
-      customers
-    });
-
-  } catch (error) {
-    console.error('Error fetching today status:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch status' });
-  }
-});
-
-// ============================================
-// FEBRUARY 2026 CALENDAR API WITH CUSTOMERS
-// Shows complete calendar with all subscription customers
-// ============================================
-
-// Get February 2026 calendar with all subscription customers for Admin/Partner
-// SECURITY: Protected - Only authenticated Admin/Partner can view calendar
-app.get('/api/subscription/february-2026/calendar', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    // Fetch ALL active subscription orders
-    const { data: subscriptionOrders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true);
-
-    if (fetchError) {
-      console.error('Error fetching subscriptions:', fetchError);
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscriptions' });
-    }
-
-    // Generate February 2026 calendar
-    const calendar = [];
-    let dayNumber = 0;
-    
-    // February 2026: Feb 2 (Monday) to Feb 28 (Saturday)
-    for (let day = 2; day <= 28; day++) {
-      const dateStr = `2026-02-${day.toString().padStart(2, '0')}`;
-      const dateObj = new Date(2026, 1, day);
-      const isSunday = dateObj.getDay() === 0;
-      
-      if (!isSunday) {
-        dayNumber++;
-      }
-      
-      // Get customers for this date
-      const dayCustomers = [];
-      let pending = 0, outForDelivery = 0, delivered = 0;
-      
-      subscriptionOrders.forEach(order => {
-        const deliveryDates = typeof order.delivery_dates === 'string' 
-          ? JSON.parse(order.delivery_dates) 
-          : order.delivery_dates || [];
-        
-        const dayDelivery = deliveryDates.find(d => d.date === dateStr);
-        
-        if (dayDelivery && !dayDelivery.is_sunday) {
-          const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-          dayCustomers.push({
-            orderId: order.id,
-            customerName: order.customer_name,
-            customerPhone: order.customer_phone,
-            customerEmail: order.customer_email,
-            customerCollege: order.customer_college,
-            packName: items.map(i => i.name).join(', '),
-            status: dayDelivery.status,
-            dayNumber: dayDelivery.day_number
-          });
-          
-          if (dayDelivery.status === 'pending') pending++;
-          else if (dayDelivery.status === 'out_for_delivery') outForDelivery++;
-          else if (dayDelivery.status === 'delivered') delivered++;
-        }
-      });
-      
-      calendar.push({
-        date: dateStr,
-        dayOfMonth: day,
-        dayOfWeek: dateObj.toLocaleDateString('en-US', { weekday: 'short' }),
-        isSunday: isSunday,
-        dayNumber: isSunday ? null : dayNumber,
-        totalCustomers: dayCustomers.length,
-        stats: { pending, outForDelivery, delivered },
-        customers: dayCustomers
-      });
-    }
-    
-    // Calculate overall stats
-    const totalDeliveryDays = calendar.filter(d => !d.isSunday).length;
-    const totalCustomers = subscriptionOrders.length;
-    
-    res.json({
-      success: true,
-      month: 'February',
-      year: 2026,
-      startDate: '2026-02-02',
-      endDate: '2026-02-28',
-      totalDeliveryDays: totalDeliveryDays,
-      totalSubscriptionCustomers: totalCustomers,
-      sundays: ['2026-02-08', '2026-02-15', '2026-02-22'],
-      calendar: calendar
-    });
-    
-  } catch (error) {
-    console.error('Error fetching February calendar:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch calendar' });
-  }
-});
-
-// Send next day delivery notifications after today's deliveries are complete
-// SECURITY: Protected - Only authenticated Admin/Partner can trigger notifications
-app.post('/api/subscription/notify-next-day', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const { todayDate, role, userName } = req.body;
-    const today = todayDate || new Date().toISOString().split('T')[0];
-    
-    console.log('====== SENDING NEXT DAY NOTIFICATIONS ======');
-    console.log('Today:', today);
-    
-    // Calculate next delivery day (skip Sundays)
-    let nextDate = new Date(today);
-    do {
-      nextDate.setDate(nextDate.getDate() + 1);
-    } while (nextDate.getDay() === 0); // Skip Sunday
-    
-    const nextDateStr = nextDate.toISOString().split('T')[0];
-    
-    // Check if next date is within February 2026
-    if (nextDateStr < '2026-02-02' || nextDateStr > '2026-02-28') {
-      return res.json({ 
-        success: true, 
-        message: 'Next date is outside subscription period',
-        nextDate: nextDateStr
-      });
-    }
-    
-    // Fetch ALL subscription orders
-    const { data: subscriptionOrders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true);
-
-    if (fetchError || !subscriptionOrders) {
-      return res.status(500).json({ success: false, message: 'Failed to fetch subscription orders' });
-    }
-    
-    const customerList = [];
-    const emailResults = { sent: 0, failed: 0 };
-    
-    // Process each order and send next day reminder
-    for (const order of subscriptionOrders) {
-      try {
-        const deliveryDates = typeof order.delivery_dates === 'string' 
-          ? JSON.parse(order.delivery_dates) 
-          : order.delivery_dates || [];
-        
-        const todayDelivery = deliveryDates.find(d => d.date === today);
-        const nextDelivery = deliveryDates.find(d => d.date === nextDateStr);
-        
-        if (!nextDelivery || nextDelivery.is_sunday) continue;
-        
-        const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-        const packName = items.map(i => i.name).join(', ');
-        const deliveredDays = deliveryDates.filter(d => d.status === 'delivered').length;
-        const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-        
-        customerList.push({
-          name: order.customer_name,
-          phone: order.customer_phone,
-          email: order.customer_email,
-          college: order.customer_college,
-          packName: packName
-        });
-        
-        // Send email to customer about next day delivery
-        const emailData = {
-          customer_name: order.customer_name,
-          customer_email: order.customer_email,
-          pack_name: packName,
-          today_day_number: todayDelivery?.day_number || 1,
-          next_day_number: nextDelivery.day_number,
-          next_delivery_date: nextDate.toLocaleDateString('en-IN', { 
-            weekday: 'long', 
-            year: 'numeric', 
-            month: 'long', 
-            day: 'numeric' 
-          }),
-          delivered_days: deliveredDays,
-          total_days: totalDays,
-          remaining_days: totalDays - deliveredDays
-        };
-        
-        // Send to customer
-        const template = emailTemplates.nextDayReminder.customer(emailData);
-        await transporter.sendMail({
-          from: process.env.EMAIL_USER,
-          to: order.customer_email,
-          subject: template.subject,
-          html: template.html
-        });
-        
-        emailResults.sent++;
-        console.log(`✅ Next day reminder sent to ${order.customer_email}`);
-        
-      } catch (err) {
-        console.error(`❌ Failed to send to ${order.customer_email}:`, err.message);
-        emailResults.failed++;
-      }
-    }
-    
-    // Send summary to admin and partner
-    if (customerList.length > 0) {
-      const todayDeliveryInfo = subscriptionOrders[0]?.delivery_dates?.find(d => d.date === today);
-      const nextDeliveryInfo = subscriptionOrders[0]?.delivery_dates?.find(d => d.date === nextDateStr);
-      
-      const summaryData = {
-        today_day_number: todayDeliveryInfo?.day_number || 1,
-        next_day_number: nextDeliveryInfo?.day_number || 2,
-        next_delivery_date: nextDate.toLocaleDateString('en-IN', { 
-          weekday: 'long', 
-          year: 'numeric', 
-          month: 'long', 
-          day: 'numeric' 
-        }),
-        total_customers: customerList.length,
-        delivered_today: subscriptionOrders.length,
-        customer_list: customerList
-      };
-      
-      // Send to admin
-      const adminTemplate = emailTemplates.nextDayReminder.admin(summaryData);
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: process.env.ADMIN_EMAIL || process.env.EMAIL_USER,
-        subject: adminTemplate.subject,
-        html: adminTemplate.html
-      }).catch(err => console.error('Admin email failed:', err));
-      
-      // Send to partner
-      if (process.env.PARTNER_EMAIL) {
-        const partnerTemplate = emailTemplates.nextDayReminder.partner(summaryData);
-        await transporter.sendMail({
-          from: process.env.EMAIL_USER,
-          to: process.env.PARTNER_EMAIL,
-          subject: partnerTemplate.subject,
-          html: partnerTemplate.html
-        }).catch(err => console.error('Partner email failed:', err));
-      }
-    }
-    
-    console.log('====== NEXT DAY NOTIFICATIONS COMPLETE ======');
-    console.log(`Sent: ${emailResults.sent}, Failed: ${emailResults.failed}`);
-    
-    res.json({
-      success: true,
-      message: `Next day notifications sent to ${emailResults.sent} customers`,
-      nextDate: nextDateStr,
-      results: emailResults,
-      customersNotified: customerList.length
-    });
-    
-  } catch (error) {
-    console.error('Error sending next day notifications:', error);
-    res.status(500).json({ success: false, message: 'Failed to send notifications' });
-  }
-});
-
-// Get next day deliveries for Admin/Partner dashboard
-// SECURITY: Protected - Only authenticated Admin/Partner can view next day deliveries
-app.get('/api/subscription/next-day-deliveries', authenticateToken, requireRole('admin', 'partner'), async (req, res) => {
-  try {
-    const today = new Date();
-    let nextDate = new Date(today);
-    
-    // Find next delivery day (skip Sundays)
-    do {
-      nextDate.setDate(nextDate.getDate() + 1);
-    } while (nextDate.getDay() === 0);
-    
-    const nextDateStr = nextDate.toISOString().split('T')[0];
-    
-    // Check if within subscription period
-    if (nextDateStr < '2026-02-02' || nextDateStr > '2026-02-28') {
-      return res.json({
-        success: true,
-        date: nextDateStr,
-        isWithinPeriod: false,
-        message: 'Next date is outside subscription period',
-        deliveries: []
-      });
-    }
-    
-    // Fetch ALL subscription orders
-    const { data: subscriptionOrders, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('is_subscription', true);
-
-    if (fetchError) {
-      return res.status(500).json({ success: false, message: 'Failed to fetch orders' });
-    }
-    
-    const deliveries = [];
-    
-    subscriptionOrders.forEach(order => {
-      const deliveryDates = typeof order.delivery_dates === 'string' 
-        ? JSON.parse(order.delivery_dates) 
-        : order.delivery_dates || [];
-      
-      const nextDelivery = deliveryDates.find(d => d.date === nextDateStr);
-      
-      if (nextDelivery && !nextDelivery.is_sunday) {
-        const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
-        const deliveredCount = deliveryDates.filter(d => d.status === 'delivered').length;
-        const totalDays = deliveryDates.filter(d => !d.is_sunday).length;
-        
-        deliveries.push({
-          orderId: order.id,
-          customerName: order.customer_name,
-          customerPhone: order.customer_phone,
-          customerEmail: order.customer_email,
-          customerCollege: order.customer_college,
-          items: items,
-          packName: items.map(i => i.name).join(', '),
-          dayNumber: nextDelivery.day_number,
-          status: nextDelivery.status,
-          deliveredSoFar: deliveredCount,
-          totalDays: totalDays
-        });
-      }
-    });
-    
-    res.json({
-      success: true,
-      date: nextDateStr,
-      formattedDate: nextDate.toLocaleDateString('en-IN', { 
-        weekday: 'long', 
-        year: 'numeric', 
-        month: 'long', 
-        day: 'numeric' 
-      }),
-      isWithinPeriod: true,
-      totalDeliveries: deliveries.length,
-      deliveries: deliveries
-    });
-    
-  } catch (error) {
-    console.error('Error fetching next day deliveries:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
   }
 });
 
@@ -6957,6 +4078,6 @@ app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
 
-// ─── Vercel serverless export ───────────────────────────────────────────
+// â”€â”€â”€ Vercel serverless export â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Required for @vercel/node builder to route requests to Express
 module.exports = app;

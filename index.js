@@ -402,7 +402,7 @@ const PRODUCT_CATALOG = {
     // Starters
     { id: 313, name: 'Chicken Manchurian', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
     { id: 314, name: 'Chilli Chicken', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
-    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' },
+    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png', outOfStock: true },
     { id: 316, name: 'Chicken Haleem', price: 199, originalPrice: 299, type: 'fastfood', category: 'Specials', image: '/Haleem/Haleem.png' }
   ]
 };

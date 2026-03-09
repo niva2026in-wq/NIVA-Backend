@@ -385,10 +385,10 @@ const validateDeliveryDate = (deliveryDate) => {
 const PRODUCT_CATALOG = {
   fastfoods: [
     // Biryani
-    { id: 301, name: 'Dum Biryani', price: 139, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png', outOfStock: true },
-    { id: 302, name: 'Fry Biryani', price: 149, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png', outOfStock: true },
-    { id: 303, name: 'Biryani Combo', price: 159, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png', outOfStock: true },
-    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png', outOfStock: true },
+    { id: 301, name: 'Dum Biryani', price: 139, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
+    { id: 302, name: 'Fry Biryani', price: 149, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
+    { id: 303, name: 'Biryani Combo', price: 159, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
+    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
     { id: 305, name: 'Chicken Fried Rice', price: 99, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
     { id: 306, name: 'Egg Fried Rice', price: 89, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
@@ -621,17 +621,17 @@ const getNivaEmailFooter = () => {
   return `
               <div style="margin-top: 30px; padding-top: 25px; border-top: 2px solid #E5E7EB;">
                 <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA ðŸ’š</h3>
-                
+              
                 <div style="background-color: #F0FDF4; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 8px 0;">ðŸ“¢ Join our official WhatsApp Channel for updates &amp; offers:</p>
+                  <p style="margin: 0 0 8px 0;">Join our official WhatsApp Channel for updates &amp; offers:</p>
                   <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #16A34A; font-weight: bold; text-decoration: underline;">https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v</a>
                 </div>
                 
                 <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us! ðŸ’š</p>
-                  <p style="margin: 0 0 5px 0;">ðŸ“ž The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
-                  <p style="margin: 0 0 5px 0;">ðŸŽ The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
-                  <p style="margin: 0 0 0 0;">ðŸ’³ For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
+                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us!</p>
+                  <p style="margin: 0 0 5px 0;">For Vendor: <strong>7093776085</strong></p>
+                  <p style="margin: 0 0 5px 0;">For Room Deliveries: <strong>7382076953</strong></p>
+                  <p style="margin: 0 0 0 0;">For Any Issues: <strong>9392178949</strong></p>
                 </div>
                 
                 <p style="text-align: center; color: #6B7280; margin: 15px 0 5px 0;">Thank you for choosing <strong>NIVA</strong></p>
@@ -685,7 +685,7 @@ const emailTemplates = {
               <p>Thank you for your order! We've successfully received your request and our team is preparing it.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ“¦ Order Details</h3>
+                <h3 style="margin-top: 0; color: #111;">Order Details</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Order Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
                 <p><strong>Payment Method:</strong> ${orderData.payment_method || 'Online Payment'}</p>
@@ -693,7 +693,7 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Order Summary</h3>
+                <h3 style="margin-top: 0; color: #111;"> Order Summary</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
@@ -728,7 +728,7 @@ const emailTemplates = {
               <p>A new order has been placed.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ‘¤ Customer &amp; Order Info</h3>
+                <h3 style="margin-top: 0; color: #111;">Customer &amp; Order Info</h3>
                 <p><strong>Customer Name:</strong> ${orderData.customer_name}</p>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
@@ -738,7 +738,7 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items</h3>
+                <h3 style="margin-top: 0; color: #111;"> Items</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
@@ -777,7 +777,7 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ“¦ Order Summary</h3>
+                <h3 style="margin-top: 0; color: #111;"> Order Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
@@ -785,7 +785,7 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items to Deliver</h3>
+                <h3 style="margin-top: 0; color: #111;"> Items to Deliver</h3>
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''} - Qty: ${item.quantity}
@@ -821,7 +821,7 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> has been accepted by our delivery partner and is now being prepared.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items Ordered</h3>
+                <h3 style="margin-top: 0; color: #111;"> Items Ordered</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
@@ -855,13 +855,13 @@ const emailTemplates = {
               <p>Order <strong>#${orderData.orderId}</strong> has been accepted by the delivery partner.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ“‹ Order Info</h3>
+                <h3 style="margin-top: 0; color: #111;"> Order Info</h3>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Items</h3>
+                <h3 style="margin-top: 0; color: #111;"> Items</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
@@ -940,15 +940,15 @@ const emailTemplates = {
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ï¿½ðŸ“ Delivery Address</h3>
+                <h3 style="margin-top: 0; color: #111;">Delivery Address</h3>
                 <p>${orderData.customer_college || 'Your registered address'}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ“ž Delivery Partner Contacts</h3>
-                <p>ðŸ“ž The Delivery Partner for Fast Foods: <strong>9299950587</strong></p>
-                <p>ðŸŽ The Delivery Partner for Fruits &amp; Refreshments: <strong>8978311985</strong></p>
-                <p>ðŸ’³ For any extra queries related to payment and order contact us: <strong>9392178949</strong></p>
+                <h3 style="margin-top: 0; color: #111;">Contact Us</h3>
+                <p>ðŸ“ž For Vendor: <strong>7093776085</strong></p>
+                <p>ðŸŽ For Room Deliveries: <strong>7382076953</strong></p>
+                <p>ðŸ’³ For Any Issues: <strong>9392178949</strong></p>
               </div>
               
               <p>Please keep your phone available.</p>
@@ -1038,7 +1038,7 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> has been successfully delivered.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ðŸ›’ Your Order</h3>
+                <h3 style="margin-top: 0; color: #111;"> Your Order</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
@@ -1103,7 +1103,7 @@ const emailTemplates = {
               <p>Great job! You have successfully completed the delivery.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #059669;">ðŸ“¦ Delivery Summary</h3>
+                <h3 style="margin-top: 0; color: #059669;"> Delivery Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Amount Collected:</strong> â‚¹${orderData.total_amount}</p>
@@ -1364,7 +1364,7 @@ app.post('/api/admin/send-otp', async (req, res) => {
             <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; font-size: 36px; font-weight: bold; text-align: center; padding: 20px; border-radius: 8px; letter-spacing: 8px; margin: 30px 0;">
               ${otp}
             </div>
-            <p style="color: #666; font-size: 14px; margin-top: 20px;">â±ï¸ This OTP is valid for <strong>5 minutes</strong> only.</p>
+            <p style="color: #666; font-size: 14px; margin-top: 20px;"> This OTP is valid for <strong>5 minutes</strong> only.</p>
             <p style="color: #666; font-size: 14px;">ðŸ”’ If you didn't request this OTP, please ignore this email.</p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
             <p style="color: #999; font-size: 12px; text-align: center;">Fruit Bowl Delivery Admin System</p>
@@ -1619,7 +1619,7 @@ app.get('/api/partner/profile', authenticateToken, requireRole('partner', 'admin
 
     const { data: partner, error } = await supabase
       .from('partners')
-      .select('id, name, phone, hide_prices, lunch_slot_active, evening_slot_active, active, role, created_at')
+      .select('id, name, phone, hide_prices, lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active, active, role, created_at')
       .eq('phone', userPhone)
       .maybeSingle();
 
@@ -1636,11 +1636,11 @@ app.get('/api/partner/profile', authenticateToken, requireRole('partner', 'admin
   }
 });
 
-// Update partner slot control (Partner toggles slots on/off)
+// Update partner slot control (Partner toggles slots on/off, room delivery, stock)
 app.put('/api/partner/slot-control', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
     const userPhone = req.user.user_metadata?.phone || req.body.phone;
-    const { lunchSlotActive, eveningSlotActive } = req.body;
+    const { lunchSlotActive, eveningSlotActive, lunchRoomDeliveryActive, eveningRoomDeliveryActive, fastFoodsActive, biryaniActive } = req.body;
     
     if (!userPhone) {
       return res.status(400).json({ success: false, message: 'Phone number required' });
@@ -1649,63 +1649,78 @@ app.put('/api/partner/slot-control', authenticateToken, requireRole('partner', '
     const updateData = {};
     if (typeof lunchSlotActive === 'boolean') updateData.lunch_slot_active = lunchSlotActive;
     if (typeof eveningSlotActive === 'boolean') updateData.evening_slot_active = eveningSlotActive;
+    if (typeof lunchRoomDeliveryActive === 'boolean') updateData.lunch_room_delivery_active = lunchRoomDeliveryActive;
+    if (typeof eveningRoomDeliveryActive === 'boolean') updateData.evening_room_delivery_active = eveningRoomDeliveryActive;
+    if (typeof fastFoodsActive === 'boolean') updateData.fast_foods_active = fastFoodsActive;
+    if (typeof biryaniActive === 'boolean') updateData.biryani_active = biryaniActive;
 
     if (Object.keys(updateData).length === 0) {
-      return res.status(400).json({ success: false, message: 'No slot control data provided' });
+      return res.status(400).json({ success: false, message: 'No control data provided' });
     }
 
     const { data, error } = await supabase
       .from('partners')
       .update(updateData)
       .eq('phone', userPhone)
-      .select('id, name, phone, lunch_slot_active, evening_slot_active')
+      .select('id, name, phone, lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active')
       .single();
 
     if (error) throw error;
 
-    console.log(`âœ… Slot control updated for ${userPhone}:`, updateData);
-    res.json({ success: true, partner: data, message: 'Slot availability updated successfully' });
+    console.log(`Slot/stock control updated for ${userPhone}:`, updateData);
+    res.json({ success: true, partner: data, message: 'Controls updated successfully' });
   } catch (error) {
     console.error('Error updating slot control:', error);
-    res.status(500).json({ success: false, message: 'Failed to update slot control' });
+    res.status(500).json({ success: false, message: 'Failed to update controls' });
   }
 });
 
 // Get slot availability (Public - for customer checkout)
 app.get('/api/slot-availability', async (req, res) => {
   try {
-    // Get all active partners and their slot controls
+    // Get all active partners and their controls
     const { data: partners, error } = await supabase
       .from('partners')
-      .select('lunch_slot_active, evening_slot_active')
+      .select('lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active')
       .eq('active', true);
 
     if (error) throw error;
 
-    // A slot is available if ANY active partner has it enabled
-    // If no partners exist or no active partners, default to both slots active
     let lunchSlotActive = true;
     let eveningSlotActive = true;
+    let lunchRoomDeliveryActive = true;
+    let eveningRoomDeliveryActive = true;
+    let fastFoodsActive = true;
+    let biryaniActive = true;
 
     if (partners && partners.length > 0) {
-      // If ANY partner has the slot disabled, disable it for customers
-      // (Business rule: partner controls slot availability)
       lunchSlotActive = partners.some(p => p.lunch_slot_active !== false);
       eveningSlotActive = partners.some(p => p.evening_slot_active !== false);
+      lunchRoomDeliveryActive = partners.some(p => p.lunch_room_delivery_active !== false);
+      eveningRoomDeliveryActive = partners.some(p => p.evening_room_delivery_active !== false);
+      fastFoodsActive = partners.some(p => p.fast_foods_active !== false);
+      biryaniActive = partners.some(p => p.biryani_active !== false);
     }
 
     res.json({
       success: true,
       slots: {
         lunchSlotActive,
-        eveningSlotActive
+        eveningSlotActive,
+        lunchRoomDeliveryActive,
+        eveningRoomDeliveryActive
+      },
+      stock: {
+        fastFoodsActive,
+        biryaniActive
       }
     });
   } catch (error) {
     console.error('Error fetching slot availability:', error);
     res.json({
       success: true,
-      slots: { lunchSlotActive: true, eveningSlotActive: true }
+      slots: { lunchSlotActive: true, eveningSlotActive: true, lunchRoomDeliveryActive: true, eveningRoomDeliveryActive: true },
+      stock: { fastFoodsActive: true, biryaniActive: true }
     });
   }
 });
@@ -1818,6 +1833,121 @@ app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'
   } catch (error) {
     console.error('Error fetching orders:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+  }
+});
+
+// ========================================
+// PARTNER SETTLEMENT API (Partner-only)
+// Vendor pricing visible ONLY to partners
+// ========================================
+
+// Vendor food prices for settlement calculation (NEVER exposed to customers)
+const VENDOR_PRICES = {
+  'Veg Fried Rice': 59,
+  'Veg Noodles': 59,
+  'Veg Manchurian Fried Rice': 69,
+  'Veg Manchurian': 59,
+  'Egg Fried Rice': 69,
+  'Egg Noodles': 69,
+  'Chicken Fried Rice': 79,
+  'Chicken Noodles': 79,
+  'Chicken Manchurian': 99,
+  'Dum Biryani': 120,
+  'Fry Biryani': 130,
+  // Noodle variants
+  'Veg Manchurian Noodles': 69,
+  // Starters
+  'Chilli Chicken': 99,
+  // Combos
+  'Biryani Combo': 130,
+  'Chicken Fried Rice + Thums Up Combo': 79,
+  // Specials
+  'Chicken Haleem': 199
+};
+
+// Room delivery partner payment based on total quantity
+const calculateRoomDeliveryPartnerPayment = (totalQuantity) => {
+  if (totalQuantity <= 2) return 20;
+  if (totalQuantity <= 4) return 30;
+  if (totalQuantity <= 6) return 35;
+  if (totalQuantity <= 8) return 40;
+  if (totalQuantity <= 10) return 45;
+  return 45;
+};
+
+// Get settlement data (Partner-only)
+app.get('/api/partner/settlement', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
+  try {
+    // Fetch only delivered orders for settlement
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('status', 'delivered')
+      .not('payment_id', 'is', null)
+      .order('order_date', { ascending: false });
+
+    if (error) throw error;
+
+    // Calculate settlement per date
+    const settlementByDate = {};
+
+    for (const order of (orders || [])) {
+      const items = typeof order.items === 'string' ? JSON.parse(order.items) : (order.items || []);
+      const orderDate = order.delivery_date || (order.order_date ? order.order_date.split('T')[0] : 'unknown');
+
+      if (!settlementByDate[orderDate]) {
+        settlementByDate[orderDate] = {
+          date: orderDate,
+          vendorTotal: 0,
+          deliveryTotal: 0,
+          totalOrders: 0,
+          orders: []
+        };
+      }
+
+      // Calculate vendor earnings for this order
+      let vendorEarnings = 0;
+      const totalQty = items.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
+
+      for (const item of items) {
+        const vendorPrice = VENDOR_PRICES[item.name] || 0;
+        vendorEarnings += vendorPrice * (parseInt(item.quantity) || 1);
+      }
+
+      // Calculate room delivery partner payment
+      let roomDeliveryPayment = 0;
+      if (order.delivery_type === 'room') {
+        roomDeliveryPayment = calculateRoomDeliveryPartnerPayment(totalQty);
+      }
+
+      settlementByDate[orderDate].vendorTotal += vendorEarnings;
+      settlementByDate[orderDate].deliveryTotal += roomDeliveryPayment;
+      settlementByDate[orderDate].totalOrders += 1;
+      settlementByDate[orderDate].orders.push({
+        id: order.id,
+        customerName: order.customer_name,
+        items: items.map(item => ({
+          name: item.name,
+          quantity: item.quantity,
+          customerPrice: item.price,
+          vendorPrice: VENDOR_PRICES[item.name] || 0
+        })),
+        vendorEarnings,
+        roomDeliveryPayment,
+        deliveryType: order.delivery_type || 'normal',
+        totalSettlement: vendorEarnings + roomDeliveryPayment,
+        orderDate: order.order_date,
+        status: order.status
+      });
+    }
+
+    // Convert to sorted array (newest first)
+    const settlements = Object.values(settlementByDate).sort((a, b) => b.date.localeCompare(a.date));
+
+    res.json({ success: true, settlements, vendorPrices: VENDOR_PRICES });
+  } catch (error) {
+    console.error('Error fetching settlement data:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch settlement data' });
   }
 });
 
@@ -2202,6 +2332,62 @@ app.post('/api/payment/create-order', async (req, res) => {
       // Continue with order if slot check fails (fail-open for availability)
     }
 
+    // ========================================================================
+    // VALIDATION: Check room delivery availability per slot
+    // ========================================================================
+    if (deliveryType === 'room') {
+      try {
+        const { data: activePartners } = await supabase
+          .from('partners')
+          .select('lunch_room_delivery_active, evening_room_delivery_active')
+          .eq('active', true);
+
+        if (activePartners && activePartners.length > 0) {
+          const isLunchSlot = deliverySlot === DELIVERY_SLOTS.SLOT_12_2;
+          if (isLunchSlot) {
+            const anyHasLunchRoom = activePartners.some(p => p.lunch_room_delivery_active !== false);
+            if (!anyHasLunchRoom) {
+              return res.status(400).json({
+                success: false,
+                message: 'Room delivery is currently unavailable for the lunch slot. Please choose normal delivery or try the evening slot.',
+                error_code: 'ROOM_DELIVERY_UNAVAILABLE'
+              });
+            }
+          } else {
+            const anyHasEveningRoom = activePartners.some(p => p.evening_room_delivery_active !== false);
+            if (!anyHasEveningRoom) {
+              return res.status(400).json({
+                success: false,
+                message: 'Room delivery is currently unavailable for the evening slot. Please choose normal delivery or try the lunch slot.',
+                error_code: 'ROOM_DELIVERY_UNAVAILABLE'
+              });
+            }
+          }
+        }
+      } catch (roomSlotErr) {
+        console.error('Error checking room delivery availability:', roomSlotErr);
+      }
+    }
+
+    // ========================================================================
+    // VALIDATION: Check stock toggles (fast foods / biryani)
+    // ========================================================================
+    let stockFastFoodsActive = true;
+    let stockBiryaniActive = true;
+    try {
+      const { data: activePartners } = await supabase
+        .from('partners')
+        .select('fast_foods_active, biryani_active')
+        .eq('active', true);
+
+      if (activePartners && activePartners.length > 0) {
+        stockFastFoodsActive = activePartners.some(p => p.fast_foods_active !== false);
+        stockBiryaniActive = activePartners.some(p => p.biryani_active !== false);
+      }
+    } catch (stockErr) {
+      console.error('Error checking stock toggles:', stockErr);
+    }
+
     // Validate each cart item has required fields
     for (const item of cartItems) {
       if (!item.id || !item.quantity || item.quantity < 1) {
@@ -2239,9 +2425,13 @@ app.post('/api/payment/create-order', async (req, res) => {
         });
       }
 
-      // SECURITY: Check if product is out of stock
-      if (productData.outOfStock) {
-        console.error(`SECURITY: Out of stock product in cart - ${productData.name}`);
+      // SECURITY: Check if product is out of stock (static or dynamic toggle)
+      const isBiryaniCategory = productData.category === 'Biryani';
+      const isFastFood = !isBiryaniCategory; // All non-biryani items are "fast foods"
+      const dynamicOutOfStock = (isBiryaniCategory && !stockBiryaniActive) || (isFastFood && !stockFastFoodsActive);
+
+      if (dynamicOutOfStock) {
+        console.error(`SECURITY: Out of stock product in cart - ${productData.name} (dynamic toggle off)`);
         return res.status(400).json({
           success: false,
           message: `"${productData.name}" is currently out of stock and cannot be ordered. Please remove it from your cart.`
@@ -2589,7 +2779,7 @@ app.post('/api/payment/verify', async (req, res) => {
     let payment;
     try {
       payment = await razorpay.payments.fetch(razorpay_payment_id);
-      console.log(`ðŸ“‹ [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
+      console.log(` [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
     } catch (fetchError) {
       console.error('âŒ [VERIFY] Error fetching payment from Razorpay:', fetchError.message);
       return res.status(500).json({ 
@@ -2708,7 +2898,7 @@ app.post('/api/payment/verify', async (req, res) => {
       // The original amount can be derived: total_amount + coupon_discount
     }
 
-    console.log('ðŸ“¦ [VERIFY] Building order record...');
+    console.log(' [VERIFY] Building order record...');
     console.log('  customer_id:', customer_id || pendingOrder?.customer_id || 'NULL');
     console.log('  customer_name:', customer_name || 'Customer');
     console.log('  total_amount:', orderTotal);

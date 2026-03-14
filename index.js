@@ -385,25 +385,25 @@ const validateDeliveryDate = (deliveryDate) => {
 const PRODUCT_CATALOG = {
   fastfoods: [
     // Biryani
-    { id: 301, name: 'Dum Biryani', price: 139, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
-    { id: 302, name: 'Fry Biryani', price: 149, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
-    { id: 303, name: 'Biryani Combo', price: 159, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
-    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 129, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
+    { id: 301, name: 'Dum Biryani', price: 149, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
+    { id: 302, name: 'Fry Biryani', price: 159, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
+    { id: 303, name: 'Biryani Combo', price: 169, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
+    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 139, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
-    { id: 305, name: 'Chicken Fried Rice', price: 99, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
-    { id: 306, name: 'Egg Fried Rice', price: 89, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
-    { id: 307, name: 'Veg Fried Rice', price: 79, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
-    { id: 308, name: 'Veg Manchurian Fried Rice', price: 89, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
+    { id: 305, name: 'Chicken Fried Rice', price: 109, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
+    { id: 306, name: 'Egg Fried Rice', price: 99, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
+    { id: 307, name: 'Veg Fried Rice', price: 89, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
+    { id: 308, name: 'Veg Manchurian Fried Rice', price: 99, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
     // Noodles
-    { id: 309, name: 'Chicken Noodles', price: 99, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
-    { id: 310, name: 'Egg Noodles', price: 89, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
-    { id: 311, name: 'Veg Manchurian Noodles', price: 89, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
-    { id: 312, name: 'Veg Noodles', price: 79, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
+    { id: 309, name: 'Chicken Noodles', price: 109, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
+    { id: 310, name: 'Egg Noodles', price: 99, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
+    { id: 311, name: 'Veg Manchurian Noodles', price: 99, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
+    { id: 312, name: 'Veg Noodles', price: 89, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
     // Starters
-    { id: 313, name: 'Chicken Manchurian', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
-    { id: 314, name: 'Chilli Chicken', price: 179, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
-    { id: 315, name: 'Veg Manchurian', price: 79, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' },
-    { id: 316, name: 'Chicken Haleem', price: 199, originalPrice: 299, type: 'fastfood', category: 'Specials', image: '/Haleem/Haleem.png' }
+    { id: 313, name: 'Chicken Manchurian', price: 189, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
+    { id: 314, name: 'Chilli Chicken', price: 189, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
+    { id: 315, name: 'Veg Manchurian', price: 89, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' },
+    { id: 316, name: 'Chicken Haleem', price: 209, originalPrice: 299, type: 'fastfood', category: 'Specials', image: '/Haleem/Haleem.png' }
   ]
 };
 

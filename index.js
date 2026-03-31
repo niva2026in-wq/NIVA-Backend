@@ -390,12 +390,12 @@ const PRODUCT_CATALOG = {
     { id: 303, name: 'Biryani Combo', price: 169, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
     { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 139, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
     // Fried Rice
-    { id: 305, name: 'Chicken Fried Rice', price: 109, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
+    { id: 305, name: 'Chicken Fried Rice', price: 129, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
     { id: 306, name: 'Egg Fried Rice', price: 99, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
     { id: 307, name: 'Veg Fried Rice', price: 89, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
     { id: 308, name: 'Veg Manchurian Fried Rice', price: 99, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
     // Noodles
-    { id: 309, name: 'Chicken Noodles', price: 109, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
+    { id: 309, name: 'Chicken Noodles', price: 129, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
     { id: 310, name: 'Egg Noodles', price: 99, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
     { id: 311, name: 'Veg Manchurian Noodles', price: 99, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
     { id: 312, name: 'Veg Noodles', price: 89, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },

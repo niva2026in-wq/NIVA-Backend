@@ -584,25 +584,18 @@ const transporter = nodemailer.createTransport({
   }
 });
 
-// Razorpay Instance - Auto-detect LOCALHOST for TEST MODE
-const isLocalhost = !process.env.VERCEL && (process.env.NODE_ENV !== 'production');
-
-// Test keys for localhost only - DO NOT USE IN PRODUCTION
-const RAZORPAY_TEST_KEY = 'rzp_test_S01qKJJ0ovAUGa';
-const RAZORPAY_TEST_SECRET = 'iDA9jzDEgxF6fQUDObTqxvLW';
-
-// Use test keys on localhost, production keys on Vercel
-const razorpayKeyId = isLocalhost ? RAZORPAY_TEST_KEY : process.env.RAZORPAY_KEY_ID;
-const razorpayKeySecret = isLocalhost ? RAZORPAY_TEST_SECRET : process.env.RAZORPAY_KEY_SECRET;
+// Razorpay Instance
+// Always use the keys from .env — do NOT auto-swap to test keys based on hostname.
+// Changing the key between order creation and checkout opening causes a 500 from Razorpay.
+const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
+const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
 
 console.log('Initializing Razorpay...');
-console.log('Environment:', isLocalhost ? 'LOCALHOST (TEST MODE)' : 'PRODUCTION (LIVE MODE)');
+const isLocalhost = !process.env.VERCEL && (process.env.NODE_ENV !== 'production');
+console.log('Environment:', isLocalhost ? 'LOCALHOST' : 'PRODUCTION');
 
 if (!razorpayKeyId || !razorpayKeySecret) {
-  console.error('CRITICAL: Razorpay credentials not configured!');
-  if (!isLocalhost) {
-    console.error('Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env file for production');
-  }
+  console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env');
   process.exit(1);
 }
 
@@ -612,7 +605,7 @@ const razorpay = new Razorpay({
 });
 
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
-console.log(`Razorpay initialized in ${razorpayMode} mode`);
+console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
 
 // Common NIVA Footer for all emails - function to generate unique content per email
 // This prevents Gmail from collapsing/trimming the footer as "quoted text"
@@ -1822,17 +1815,41 @@ app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'ad
 // SECURITY: Protected - Only authenticated Partners/Admins can view orders
 app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
-    const { data, error } = await supabase
+    // Try order_date first, fall back to created_at if column doesn't exist
+    let data, error;
+
+    const result1 = await supabase
       .from('orders')
       .select('*')
-      .order('order_date', { ascending: false });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, orders: data });
+      .order('created_at', { ascending: false });
+
+    data = result1.data;
+    error = result1.error;
+
+    if (error) {
+      // Fallback: no ordering
+      const result2 = await supabase
+        .from('orders')
+        .select('*');
+      data = result2.data;
+      error = result2.error;
+      if (error) throw error;
+    }
+
+    // Parse items field for each order
+    const parsedOrders = (data || []).map(order => {
+      let items = order.items;
+      if (typeof items === 'string') {
+        try { items = JSON.parse(items); } catch (e) { items = []; }
+      }
+      return { ...order, items };
+    });
+
+    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} orders`);
+    res.json({ success: true, orders: parsedOrders });
   } catch (error) {
-    console.error('Error fetching orders:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+    console.error('Error fetching partner orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
   }
 });
 
@@ -2226,6 +2243,180 @@ app.get('/api/payment/test', async (req, res) => {
  * - Payment verification checks that paid amount matches order amount
  * ============================================================================
  */
+
+// ============================================================================
+// EXTERNAL ROOM DELIVERY (Swiggy/Zomato)
+// ============================================================================
+app.post('/api/orders/external-room-delivery', async (req, res) => {
+  try {
+    const { 
+      customerId, 
+      hostelType, 
+      hostelName, 
+      roomNumber, 
+      numberOfPackets, 
+      vendorPlatform, 
+      paymentMethod,
+      foodAmount,
+      vendorOrderType,
+      description
+    } = req.body;
+
+    if (!customerId || !hostelType || !hostelName || !numberOfPackets || !vendorPlatform) {
+      return res.status(400).json({ success: false, message: 'Missing required fields' });
+    }
+
+    // Delivery charge tiers (matches frontend roomDeliveryUtils.js)
+    const calculateCharge = (packets) => {
+      const count = parseInt(packets) || 0;
+      if (count <= 2) return 30;
+      if (count <= 4) return 40;
+      if (count <= 6) return 50;
+      if (count <= 8) return 55;
+      if (count <= 10) return 60;
+      return 65;
+    };
+
+    const serverCharge = calculateCharge(parseInt(numberOfPackets));
+    const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
+    const finalTotalAmount = serverCharge + finalFoodAmount;
+
+    if (finalTotalAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid order amount' });
+    }
+
+    // Get customer details
+    const { data: customer, error: custError } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', customerId)
+      .single();
+
+    if (custError || !customer) {
+      console.error('Customer lookup error:', custError?.message);
+      return res.status(404).json({ success: false, message: 'Customer not found. Please ensure you are logged in.' });
+    }
+
+    const hostelTypeNormalized = hostelType === 'male' ? 'boys' : 'girls';
+    const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} (${vendorPlatform})`;
+
+    const orderItems = [{
+      name: `Room Delivery (${vendorPlatform}) - ${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} - ${vendorOrderType === 'cod' ? 'Partner Pays at Gate' : 'Prepaid on Vendor'}`,
+      quantity: parseInt(numberOfPackets),
+      price: serverCharge,
+      type: 'room_delivery',
+      foodAmount: finalFoodAmount,
+      description: description || ''
+    }];
+
+    if (paymentMethod === 'online') {
+      // --- ONLINE: Create Razorpay order and store in pending_orders ---
+      const razorpayOptions = {
+        amount: Math.round(finalTotalAmount * 100),
+        currency: 'INR',
+        receipt: `ext_del_${Date.now()}`,
+        notes: {
+          customer_id: customerId,
+          hostel: hostelName,
+          room: roomNumber || 'N/A',
+          platform: vendorPlatform,
+          packets: numberOfPackets
+        }
+      };
+
+      let razorpayOrder;
+      try {
+        razorpayOrder = await razorpay.orders.create(razorpayOptions);
+      } catch (rzpError) {
+        console.error('Razorpay order creation error:', rzpError.message);
+        return res.status(500).json({ success: false, message: 'Payment gateway error. Please try again.' });
+      }
+
+      // Store in pending_orders - the /api/payment/verify route reads from here
+      const { data: pending, error: pendingError } = await supabase
+        .from('pending_orders')
+        .insert([{
+          razorpay_order_id: razorpayOrder.id,
+          customer_id: customerId,
+          items: JSON.stringify(orderItems),
+          original_amount: finalTotalAmount,
+          discount_amount: 0,
+          final_amount: finalTotalAmount,
+          coupon_code: null,
+          delivery_slot: 'External Room Delivery - ' + deliveryDesc,
+          delivery_date: new Date().toISOString().split('T')[0],
+          delivery_type: 'room',
+          hostel_type: hostelTypeNormalized,
+          hostel_name: hostelName,
+          room_number: roomNumber || null,
+          room_delivery_charge: serverCharge,
+          status: 'pending',
+          created_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString()
+        }])
+        .select()
+        .single();
+
+      if (pendingError) {
+        console.error('Pending order insert error:', pendingError.message, '|', pendingError.details, '|', pendingError.hint);
+        // Log but continue - payment can still proceed and verify will handle it
+      }
+
+      console.log('External room delivery pending order created:', razorpayOrder.id, '| amount:', finalTotalAmount);
+
+      return res.json({ 
+        success: true, 
+        orderId: pending?.id || null,
+        razorpayOrderId: razorpayOrder.id,
+        amount: razorpayOptions.amount,
+        key: razorpayKeyId,
+        customerName: customer.name,
+        customerEmail: customer.email,
+        customerPhone: customer.phone,
+        customerCollege: customer.college
+      });
+
+    } else {
+      // --- COD: Insert directly into orders with only known-safe columns ---
+      const safeOrderRecord = {
+        customer_id: customerId,
+        customer_name: customer.name,
+        customer_email: customer.email || '',
+        customer_phone: customer.phone || '',
+        customer_college: customer.college || '',
+        items: JSON.stringify(orderItems),
+        total_amount: finalTotalAmount,
+        status: 'placed',
+        placed_at: new Date().toISOString(),
+        payment_method: 'cod',
+        delivery_slot: 'External Room Delivery - ' + deliveryDesc,
+        delivery_date: new Date().toISOString().split('T')[0],
+        is_subscription: false,
+        delivery_dates: '[]'
+      };
+
+      const { data: savedOrder, error: orderError } = await supabase
+        .from('orders')
+        .insert([safeOrderRecord])
+        .select()
+        .single();
+
+      if (orderError) {
+        console.error('COD order insert error:', orderError.message, '|', orderError.details, '|', orderError.hint);
+        return res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+      }
+
+      console.log('COD room delivery order created:', savedOrder.id, '| amount:', finalTotalAmount);
+      return res.json({ success: true, orderId: savedOrder.id });
+    }
+
+  } catch (error) {
+    console.error('Error creating external delivery order:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+  }
+});
+
+
 
 // Create Razorpay order - SECURE VERSION
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
@@ -2624,6 +2815,7 @@ app.post('/api/payment/create-order', async (req, res) => {
 
     res.json({
       success: true,
+      key: razorpayKeyId, // CRITICAL: frontend must use THIS key to open checkout
       order: {
         id: razorpayOrder.id,
         amount: razorpayOrder.amount, // In paise

@@ -2269,12 +2269,11 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     // Delivery charge tiers (matches frontend roomDeliveryUtils.js)
     const calculateCharge = (packets) => {
       const count = parseInt(packets) || 0;
-      if (count <= 2) return 30;
-      if (count <= 4) return 40;
-      if (count <= 6) return 50;
-      if (count <= 8) return 55;
-      if (count <= 10) return 60;
-      return 65;
+      if (count <= 2) return 29;
+      if (count <= 4) return 49;
+      if (count <= 6) return 55;
+      if (count <= 8) return 59;
+      return 69;
     };
 
     const serverCharge = calculateCharge(parseInt(numberOfPackets));
@@ -2392,7 +2391,14 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         delivery_slot: 'External Room Delivery - ' + deliveryDesc,
         delivery_date: new Date().toISOString().split('T')[0],
         is_subscription: false,
-        delivery_dates: '[]'
+        delivery_dates: '[]',
+        delivery_type: 'room',
+        hostel_type: hostelTypeNormalized,
+        hostel_name: hostelName,
+        room_number: roomNumber || null,
+        number_of_packets: parseInt(numberOfPackets),
+        vendor_platform: vendorPlatform,
+        room_delivery_charge: serverCharge
       };
 
       const { data: savedOrder, error: orderError } = await supabase
@@ -2480,7 +2486,7 @@ app.post('/api/payment/create-order', async (req, res) => {
       else if (totalQty <= 4) serverRoomDeliveryCharge = 49;
       else if (totalQty <= 6) serverRoomDeliveryCharge = 55;
       else if (totalQty <= 8) serverRoomDeliveryCharge = 59;
-      else serverRoomDeliveryCharge = 65;
+      else serverRoomDeliveryCharge = 69;
     }
 
     // ========================================================================

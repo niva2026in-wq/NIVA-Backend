@@ -326,7 +326,7 @@ app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
       } : null,
       diagnosis: !order && razorpayPayment?.status === 'captured'
         ? 'âš ï¸ PAYMENT CAPTURED BUT NO ORDER IN DB â€” Order creation likely failed. Check server logs.'
-        : order ? 'âœ… Order exists in database' : 'â„¹ï¸ No order found'
+        : order ? ' Order exists in database' : 'â„¹ï¸ No order found'
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -613,7 +613,7 @@ const getNivaEmailFooter = () => {
   const uniqueId = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
   return `
               <div style="margin-top: 30px; padding-top: 25px; border-top: 2px solid #E5E7EB;">
-                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA ðŸ’š</h3>
+                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA </h3>
               
                 <div style="background-color: #F0FDF4; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
                   <p style="margin: 0 0 8px 0;">Join our official WhatsApp Channel for updates &amp; offers:</p>
@@ -622,8 +622,8 @@ const getNivaEmailFooter = () => {
                 
                 <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
                   <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us!</p>
-                  <p style="margin: 0 0 5px 0;">For Vendor: <strong>7093776085</strong></p>
-                  <p style="margin: 0 0 5px 0;">For Room Deliveries: <strong>7382076953</strong></p>
+                  <p style="margin: 0 0 5px 0;">For Room Deliveries(Boys): <strong>9876027082</strong></p>
+                  <p style="margin: 0 0 5px 0;">For Room Deliveries(Girls): <strong>9618263400</strong></p>
                   <p style="margin: 0 0 0 0;">For Any Issues: <strong>9392178949</strong></p>
                 </div>
                 
@@ -690,10 +690,10 @@ const emailTemplates = {
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
                   </div>
                 `).join('')}
-                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: â‚¹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: Rs. ${orderData.total_amount}</strong></p>
               </div>
               
               <p>We'll notify you once a delivery partner accepts your order.</p>
@@ -727,7 +727,7 @@ const emailTemplates = {
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
                 <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
                 <p><strong>Payment:</strong> ${orderData.payment_method || 'Online Payment'}</p>
-                <p><strong>Total:</strong> â‚¹${orderData.total_amount}</p>
+                <p><strong>Total:</strong> Rs. ${orderData.total_amount}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
@@ -735,7 +735,7 @@ const emailTemplates = {
                 ${orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: â‚¹${item.price} | Subtotal: â‚¹${item.price * item.quantity}</span>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: Rs. ${item.price} | Subtotal: Rs. ${item.price * item.quantity}</span>
                   </div>
                 `).join('')}
               </div>
@@ -750,7 +750,7 @@ const emailTemplates = {
       `
     }),
     partner: (orderData) => ({
-      subject: `ðŸšš New Delivery Available - #${orderData.orderId} | NIVA`,
+      subject: ` New Delivery Available - #${orderData.orderId} | NIVA`,
       html: `
         <!DOCTYPE html>
         <html>
@@ -774,7 +774,7 @@ const emailTemplates = {
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
-                <p><strong>Amount:</strong> â‚¹${orderData.total_amount}</p>
+                <p><strong>Amount:</strong> Rs. ${orderData.total_amount}</p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
@@ -818,7 +818,7 @@ const emailTemplates = {
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
                   </div>
                 `).join('') : '<p>Order items confirmed</p>'}
               </div>
@@ -858,7 +858,7 @@ const emailTemplates = {
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: â‚¹${item.price}</span>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: Rs. ${item.price}</span>
                   </div>
                 `).join('') : '<p>Order items confirmed</p>'}
               </div>
@@ -892,7 +892,7 @@ const emailTemplates = {
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Location:</strong> ${orderData.customer_college}</p>
                 <p><strong>Customer Phone:</strong> ${orderData.customer_phone}</p>
-                <p><strong>Amount to Collect:</strong> â‚¹${orderData.total_amount}</p>
+                <p><strong>Amount to Collect:</strong> Rs. ${orderData.total_amount}</p>
               </div>
               
               ${getNivaEmailFooter()}
@@ -922,14 +922,14 @@ const emailTemplates = {
               <p>Your order <strong>#${orderData.orderId}</strong> is now out for delivery.</p>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0; color: #111;">ï¿½ Your Order</h3>
+                <h3 style="margin-top: 0; color: #111;"> Your Order</h3>
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
                   </div>
                 `).join('') : ''}
-                <p style="margin-top: 10px;"><strong>Total: â‚¹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 10px;"><strong>Total: Rs. ${orderData.total_amount}</strong></p>
               </div>
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
@@ -939,9 +939,9 @@ const emailTemplates = {
               
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0; color: #111;">Contact Us</h3>
-                <p>ðŸ“ž For Vendor: <strong>7093776085</strong></p>
-                <p>ðŸŽ For Room Deliveries: <strong>7382076953</strong></p>
-                <p>ðŸ’³ For Any Issues: <strong>9392178949</strong></p>
+                <p> For Room Deliveries(Boys): <strong>9876027082</strong></p>
+                <p>ðŸŽ For Room Deliveries(Girls): <strong>9618263400</strong></p>
+                <p> For Any Issues: <strong>9392178949</strong></p>
               </div>
               
               <p>Please keep your phone available.</p>
@@ -1035,10 +1035,10 @@ const emailTemplates = {
                 ${orderData.items ? orderData.items.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
                     <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
-                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: â‚¹${item.price}</span>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
                   </div>
                 `).join('') : ''}
-                <p style="margin-top: 10px;"><strong>Total: â‚¹${orderData.total_amount}</strong></p>
+                <p style="margin-top: 10px;"><strong>Total: Rs. ${orderData.total_amount}</strong></p>
               </div>
               
               <p>We hope you enjoy your meal!</p>
@@ -1069,7 +1069,7 @@ const emailTemplates = {
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
                 <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
-                <p><strong>Total:</strong> â‚¹${orderData.total_amount}</p>
+                <p><strong>Total:</strong> Rs. ${orderData.total_amount}</p>
               </div>
               
               ${getNivaEmailFooter()}
@@ -1099,7 +1099,7 @@ const emailTemplates = {
                 <h3 style="margin-top: 0; color: #059669;"> Delivery Summary</h3>
                 <p><strong>Order ID:</strong> #${orderData.orderId}</p>
                 <p><strong>Customer:</strong> ${orderData.customer_name}</p>
-                <p><strong>Amount Collected:</strong> â‚¹${orderData.total_amount}</p>
+                <p><strong>Amount Collected:</strong> Rs. ${orderData.total_amount}</p>
                 <p><strong>Completed At:</strong> ${new Date().toLocaleString('en-IN')}</p>
               </div>
               
@@ -1132,7 +1132,7 @@ async function sendEmailsToAll(templateType, orderData) {
         subject: customerEmail.subject,
         html: customerEmail.html
       });
-      console.log(`âœ… Customer email sent for ${templateType}`);
+      console.log(` Customer email sent for ${templateType}`);
     }
     
     // Send to admin
@@ -1143,7 +1143,7 @@ async function sendEmailsToAll(templateType, orderData) {
       subject: adminEmailTemplate.subject,
       html: adminEmailTemplate.html
     });
-    console.log(`âœ… Admin email sent for ${templateType}`);
+    console.log(` Admin email sent for ${templateType}`);
     
     // Send to partner
     if (partnerEmail) {
@@ -1154,7 +1154,7 @@ async function sendEmailsToAll(templateType, orderData) {
         subject: partnerEmailTemplate.subject,
         html: partnerEmailTemplate.html
       });
-      console.log(`âœ… Partner email sent for ${templateType}`);
+      console.log(` Partner email sent for ${templateType}`);
     }
   } catch (error) {
     console.error(`âŒ Error sending emails for ${templateType}:`, error.message);
@@ -1358,7 +1358,7 @@ app.post('/api/admin/send-otp', async (req, res) => {
               ${otp}
             </div>
             <p style="color: #666; font-size: 14px; margin-top: 20px;"> This OTP is valid for <strong>5 minutes</strong> only.</p>
-            <p style="color: #666; font-size: 14px;">ðŸ”’ If you didn't request this OTP, please ignore this email.</p>
+            <p style="color: #666; font-size: 14px;"> If you didn't request this OTP, please ignore this email.</p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
             <p style="color: #999; font-size: 12px; text-align: center;">Fruit Bowl Delivery Admin System</p>
           </div>
@@ -2236,7 +2236,7 @@ app.get('/api/payment/test', async (req, res) => {
  * 4. Razorpay order is created with server-calculated amount
  * 5. Pending order stored in DB with razorpay_order_id for verification
  * 
- * WHY THIS PREVENTS â‚¹1 MANIPULATION:
+ * WHY THIS PREVENTS Rs. 1 MANIPULATION:
  * - The frontend cannot send a fake price
  * - All prices come from the database (source of truth)
  * - The razorpay_order_id is linked to the server-calculated amount
@@ -2811,7 +2811,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     // ========================================================================
     // RETURN ORDER DETAILS - Amount shown is server-calculated
     // ========================================================================
-    console.log(`âœ… Secure order created: ${razorpayOrder.id} | Amount: â‚¹${finalAmount} (from DB)`);
+    console.log(` Secure order created: ${razorpayOrder.id} | Amount: Rs. ${finalAmount} (from DB)`);
 
     res.json({
       success: true,
@@ -2963,7 +2963,7 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
-    console.log(`âœ… [VERIFY] Signature verified for order: ${razorpay_order_id}`);
+    console.log(` [VERIFY] Signature verified for order: ${razorpay_order_id}`);
     
     // ========================================================================
     // STEP 3: FETCH PAYMENT FROM RAZORPAY API
@@ -3029,8 +3029,8 @@ app.post('/api/payment/verify', async (req, res) => {
 
       if (paidAmountPaise !== expectedAmountPaise) {
         console.error('ðŸš¨ [VERIFY] SECURITY ALERT: Payment amount mismatch!');
-        console.error(`  Expected: ${expectedAmountPaise} paise (â‚¹${pendingOrder.final_amount})`);
-        console.error(`  Paid: ${paidAmountPaise} paise (â‚¹${paidAmountPaise / 100})`);
+        console.error(`  Expected: ${expectedAmountPaise} paise (Rs. ${pendingOrder.final_amount})`);
+        console.error(`  Paid: ${paidAmountPaise} paise (Rs. ${paidAmountPaise / 100})`);
         
         // Mark as suspicious
         await supabase
@@ -3059,7 +3059,7 @@ app.post('/api/payment/verify', async (req, res) => {
         })
         .eq('razorpay_order_id', razorpay_order_id);
 
-      console.log(`âœ… [VERIFY] Amount matched: â‚¹${pendingOrder.final_amount}`);
+      console.log(` [VERIFY] Amount matched: Rs. ${pendingOrder.final_amount}`);
     } else {
       console.warn(`âš ï¸ [VERIFY] No pending order found for razorpay_order_id: ${razorpay_order_id}. Proceeding with Razorpay amount.`);
     }
@@ -3153,7 +3153,7 @@ app.post('/api/payment/verify', async (req, res) => {
       if (orderError.code === '23505') {
         const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
         if (dupOrder) {
-          console.log(`âœ… [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
+          console.log(` [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
           return res.json({ success: true, message: 'Order already exists', duplicate: true, order: dupOrder });
         }
       }
@@ -3205,7 +3205,7 @@ app.post('/api/payment/verify', async (req, res) => {
           console.error('âŒ [VERIFY] BARE MINIMUM insert also failed:', orderError.message);
         }
       } else {
-        console.log('âœ… [VERIFY] Minimal insert succeeded â€” run CRITICAL_MIGRATION.sql for full schema.');
+        console.log(' [VERIFY] Minimal insert succeeded â€” run CRITICAL_MIGRATION.sql for full schema.');
       }
     }
 
@@ -3224,10 +3224,10 @@ app.post('/api/payment/verify', async (req, res) => {
     }
 
     console.log('========================================================');
-    console.log(`âœ… [VERIFY] ORDER SAVED SUCCESSFULLY`);
+    console.log(` [VERIFY] ORDER SAVED SUCCESSFULLY`);
     console.log(`  Order ID: ${savedOrder.id}`);
     console.log(`  Payment ID: ${razorpay_payment_id}`);
-    console.log(`  Amount: â‚¹${orderTotal}`);
+    console.log(`  Amount: Rs. ${orderTotal}`);
     console.log(`  Customer: ${customer_name} (${customer_id})`);
     console.log(`  Status: ${savedOrder.status}`);
     console.log('========================================================');
@@ -3335,7 +3335,7 @@ app.post('/api/payment/recover', async (req, res) => {
         .maybeSingle();
 
       if (existingOrder) {
-        console.log(`âœ… [RECOVER] Order already exists: ${existingOrder.id}`);
+        console.log(` [RECOVER] Order already exists: ${existingOrder.id}`);
         return res.json({ success: true, order: existingOrder, recovered: false, message: 'Order already exists' });
       }
     }
@@ -3379,7 +3379,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .maybeSingle();
 
     if (raceCheck) {
-      console.log(`âœ… [RECOVER] Order was created between checks: ${raceCheck.id}`);
+      console.log(` [RECOVER] Order was created between checks: ${raceCheck.id}`);
       const { data: fullOrder } = await supabase.from('orders').select('*').eq('id', raceCheck.id).maybeSingle();
       return res.json({ success: true, order: fullOrder, recovered: false, message: 'Order already exists' });
     }
@@ -3469,7 +3469,7 @@ app.post('/api/payment/recover', async (req, res) => {
       if (orderError.code === '23505') {
         const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', payment.id).maybeSingle();
         if (dupOrder) {
-          console.log(`âœ… [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
+          console.log(` [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
           return res.json({ success: true, order: dupOrder, recovered: false, message: 'Order already exists' });
         }
       }
@@ -3516,7 +3516,7 @@ app.post('/api/payment/recover', async (req, res) => {
       .update({ status: 'paid', payment_id: payment.id, updated_at: new Date().toISOString() })
       .eq('razorpay_order_id', effectiveOrderId);
 
-    console.log(`âœ… [RECOVER] Order recovered: ${savedOrder.id} | payment: ${payment.id}`);
+    console.log(` [RECOVER] Order recovered: ${savedOrder.id} | payment: ${payment.id}`);
 
     // Send confirmation emails (non-blocking)
     try {
@@ -3627,7 +3627,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .maybeSingle();
 
         if (existingOrder) {
-          console.log(`âœ… [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} â€” no action needed`);
+          console.log(` [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} â€” no action needed`);
           break;
         }
 
@@ -3713,7 +3713,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .maybeSingle();
 
         if (raceCheckOrder) {
-          console.log(`âœ… [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
+          console.log(` [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
           break;
         }
 
@@ -3733,7 +3733,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           if (orderError.code === '23505') {
             const { data: dupOrder } = await supabase.from('orders').select('id').eq('payment_id', paymentId).maybeSingle();
             if (dupOrder) {
-              console.log(`âœ… [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
+              console.log(` [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
               break;
             }
           }
@@ -3786,7 +3786,7 @@ app.post('/api/payment/webhook', async (req, res) => {
           .update({ status: 'paid', payment_id: paymentId, updated_at: new Date().toISOString() })
           .eq('razorpay_order_id', razorpayOrderId);
 
-        console.log(`âœ… [WEBHOOK] Order created via webhook: ${savedOrder.id} | payment: ${paymentId}`);
+        console.log(` [WEBHOOK] Order created via webhook: ${savedOrder.id} | payment: ${paymentId}`);
 
         // Send confirmation emails (non-blocking)
         try {
@@ -3822,7 +3822,7 @@ app.post('/api/payment/webhook', async (req, res) => {
 
       case 'order.paid': {
         const paidOrder = payload.order.entity;
-        console.log(`âœ… [WEBHOOK] order.paid: ${paidOrder.id} | amount: ${paidOrder.amount_paid} paise`);
+        console.log(` [WEBHOOK] order.paid: ${paidOrder.id} | amount: ${paidOrder.amount_paid} paise`);
         break;
       }
 

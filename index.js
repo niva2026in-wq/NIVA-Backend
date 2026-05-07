@@ -1917,6 +1917,9 @@ app.get('/api/partner/settlement', authenticateToken, requireRole('partner', 'ad
           date: orderDate,
           vendorTotal: 0,
           deliveryTotal: 0,
+          websiteMaintenanceTotal: 0,
+          codFeeTotal: 0,
+          codFoodAmountTotal: 0,
           totalOrders: 0,
           orders: []
         };
@@ -1932,13 +1935,28 @@ app.get('/api/partner/settlement', authenticateToken, requireRole('partner', 'ad
       }
 
       // Calculate room delivery partner payment
-      let roomDeliveryPayment = 0;
-      if (order.delivery_type === 'room') {
+      let roomDeliveryPayment = parseFloat(order.partner_amount || 0);
+      if (!roomDeliveryPayment && order.delivery_type === 'room') {
         roomDeliveryPayment = calculateRoomDeliveryPartnerPayment(totalQty);
       }
 
-      settlementByDate[orderDate].vendorTotal += vendorEarnings;
-      settlementByDate[orderDate].deliveryTotal += roomDeliveryPayment;
+      const isCOD = order.payment_method === 'cod' || (order.delivery_type === 'room' && parseFloat(order.food_amount) > 0);
+      const codFoodAmount = isCOD ? parseFloat(order.food_amount || 0) : 0;
+      const codTax = isCOD ? Number((parseFloat(order.cod_tax) || (parseFloat(order.food_amount || 0) * 0.02)).toFixed(2)) : 0;
+      
+      let websiteMaintenance = parseFloat(order.maintenance_amount || 0);
+      if (order.delivery_type === 'room') {
+         websiteMaintenance = parseFloat(order.room_delivery_charge || 0) - roomDeliveryPayment;
+      } else if (!websiteMaintenance && isCOD) {
+         websiteMaintenance = parseFloat(order.total_amount || 0) - vendorEarnings - roomDeliveryPayment - codTax;
+      }
+      websiteMaintenance = Number(websiteMaintenance.toFixed(2));
+
+      settlementByDate[orderDate].vendorTotal = Number((settlementByDate[orderDate].vendorTotal + vendorEarnings).toFixed(2));
+      settlementByDate[orderDate].deliveryTotal = Number((settlementByDate[orderDate].deliveryTotal + roomDeliveryPayment).toFixed(2));
+      settlementByDate[orderDate].websiteMaintenanceTotal = Number((settlementByDate[orderDate].websiteMaintenanceTotal + websiteMaintenance).toFixed(2));
+      settlementByDate[orderDate].codFeeTotal = Number((settlementByDate[orderDate].codFeeTotal + codTax).toFixed(2));
+      settlementByDate[orderDate].codFoodAmountTotal = Number((settlementByDate[orderDate].codFoodAmountTotal + codFoodAmount).toFixed(2));
       settlementByDate[orderDate].totalOrders += 1;
       settlementByDate[orderDate].orders.push({
         id: order.id,
@@ -1949,10 +1967,12 @@ app.get('/api/partner/settlement', authenticateToken, requireRole('partner', 'ad
           customerPrice: item.price,
           vendorPrice: VENDOR_PRICES[item.name] || 0
         })),
-        vendorEarnings,
-        roomDeliveryPayment,
+        vendorEarnings: Number(vendorEarnings.toFixed(2)),
+        roomDeliveryPayment: Number(roomDeliveryPayment.toFixed(2)),
+        websiteMaintenance: Number(websiteMaintenance.toFixed(2)),
+        codTax: Number(codTax.toFixed(2)),
         deliveryType: order.delivery_type || 'normal',
-        totalSettlement: vendorEarnings + roomDeliveryPayment,
+        totalSettlement: Number((vendorEarnings + roomDeliveryPayment).toFixed(2)),
         orderDate: order.order_date,
         status: order.status
       });
@@ -2259,7 +2279,11 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       paymentMethod,
       foodAmount,
       vendorOrderType,
-      description
+      description,
+      orderId,
+      vendorCallReceived,
+      codTax: frontendCodTax,
+      penaltyFee: frontendPenaltyFee
     } = req.body;
 
     if (!customerId || !hostelType || !hostelName || !numberOfPackets || !vendorPlatform) {
@@ -2276,9 +2300,25 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       return 69;
     };
 
+    const calculatePartnerEarning = (packets) => {
+      const count = parseInt(packets) || 0;
+      if (count <= 2) return 20;
+      if (count <= 4) return 30;
+      if (count <= 6) return 38;
+      if (count <= 8) return 42;
+      return 50;
+    };
+
     const serverCharge = calculateCharge(parseInt(numberOfPackets));
+    const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
+    
+    // Server-side validation of penalty and COD tax
+    const penaltyFee = vendorCallReceived ? 0 : 5;
     const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
-    const finalTotalAmount = serverCharge + finalFoodAmount;
+    const codTax = (vendorOrderType === 'cod') ? Number((finalFoodAmount * 0.02).toFixed(2)) : 0;
+    
+    const finalTotalAmount = serverCharge + finalFoodAmount + penaltyFee + codTax;
+    const maintenanceAmount = serverCharge - partnerAmount;
 
     if (finalTotalAmount <= 0) {
       return res.status(400).json({ success: false, message: 'Invalid order amount' });
@@ -2349,6 +2389,21 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
           hostel_name: hostelName,
           room_number: roomNumber || null,
           room_delivery_charge: serverCharge,
+          order_id: orderId || null,
+          cod_tax: codTax,
+          penalty_fee: penaltyFee,
+          gate_confirmation: vendorCallReceived || false,
+          partner_amount: partnerAmount,
+          vendor_amount: 0,
+          maintenance_amount: maintenanceAmount,
+          settlement_breakdown: JSON.stringify({
+            deliveryCharge: serverCharge,
+            partnerAmount,
+            websiteMaintenance: serverCharge - partnerAmount,
+            penaltyFee,
+            codTax,
+            foodAmount: finalFoodAmount
+          }),
           status: 'pending',
           created_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString()
@@ -2398,7 +2453,22 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         room_number: roomNumber || null,
         number_of_packets: parseInt(numberOfPackets),
         vendor_platform: vendorPlatform,
-        room_delivery_charge: serverCharge
+        room_delivery_charge: serverCharge,
+        order_id: orderId || null,
+        cod_tax: codTax,
+        penalty_fee: penaltyFee,
+        gate_confirmation: vendorCallReceived || false,
+        partner_amount: partnerAmount,
+        vendor_amount: 0,
+        maintenance_amount: maintenanceAmount,
+        settlement_breakdown: JSON.stringify({
+          deliveryCharge: serverCharge,
+          partnerAmount,
+          websiteMaintenance: serverCharge - partnerAmount,
+          penaltyFee,
+          codTax,
+          foodAmount: finalFoodAmount
+        })
       };
 
       const { data: savedOrder, error: orderError } = await supabase

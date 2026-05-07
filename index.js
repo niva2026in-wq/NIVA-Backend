@@ -2281,6 +2281,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       vendorOrderType,
       description,
       orderId,
+      termsAccepted,
       vendorCallReceived,
       codTax: frontendCodTax,
       penaltyFee: frontendPenaltyFee
@@ -2304,9 +2305,9 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       const count = parseInt(packets) || 0;
       if (count <= 2) return 20;
       if (count <= 4) return 30;
-      if (count <= 6) return 38;
-      if (count <= 8) return 42;
-      return 50;
+      if (count <= 6) return 35;
+      if (count <= 8) return 40;
+      return 45;
     };
 
     const serverCharge = calculateCharge(parseInt(numberOfPackets));
@@ -2393,6 +2394,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
           cod_tax: codTax,
           penalty_fee: penaltyFee,
           gate_confirmation: vendorCallReceived || false,
+          terms_accepted: termsAccepted || false,
           partner_amount: partnerAmount,
           vendor_amount: 0,
           maintenance_amount: maintenanceAmount,
@@ -2457,7 +2459,8 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         order_id: orderId || null,
         cod_tax: codTax,
         penalty_fee: penaltyFee,
-        gate_confirmation: vendorCallReceived || false,
+        vendor_call_received: vendorCallReceived || false,
+        terms_accepted: termsAccepted || false,
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
@@ -3196,6 +3199,8 @@ app.post('/api/payment/verify', async (req, res) => {
       hostel_name: pendingOrder?.hostel_name || null,
       room_number: pendingOrder?.room_number || null,
       room_delivery_charge: pendingOrder?.room_delivery_charge || 0,
+      vendor_call_received: pendingOrder?.gate_confirmation || false,
+      terms_accepted: pendingOrder?.terms_accepted || false,
       ...couponData
     };
 

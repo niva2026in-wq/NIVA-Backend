@@ -6,10 +6,18 @@ const bodyParser = require('body-parser');
 const { createClient } = require('@supabase/supabase-js');
 const nodemailer = require('nodemailer');
 const Razorpay = require('razorpay');
+const { handleRazorpayWebhook } = require('./lib/paymentWebhookHandler');
+const { handlePaymentVerify } = require('./lib/paymentVerifyHandler');
+const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
+const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
 dotenv.config();
+// Local dev: .env.local overrides .env (use test keys without changing production values)
+if (!process.env.VERCEL) {
+  dotenv.config({ path: '.env.local', override: true });
+}
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -93,16 +101,18 @@ app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
 
-// â”€â”€â”€ RAW BODY for Razorpay webhook signature verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// express.raw() MUST be registered BEFORE bodyParser.json() so the webhook
-// route receives req.body as a Buffer (untouched bytes). body-parser then
-// sees req._body === true and skips re-parsing.
-app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
+// RAW BODY for Razorpay webhooks — MUST be before express.json()
+const WEBHOOK_PATHS = ['/api/payment/webhook', '/api/webhook/razorpay'];
+function isWebhookPath(url = '') {
+  const path = url.split('?')[0];
+  return WEBHOOK_PATHS.includes(path);
+}
+WEBHOOK_PATHS.forEach((p) => {
+  app.use(p, express.raw({ type: 'application/json' }));
+});
 
-// JSON parsing for every OTHER route (webhook is excluded via _body flag)
 app.use((req, res, next) => {
-  // Double-guard: never JSON-parse the webhook route
-  if (req.originalUrl === '/api/payment/webhook') return next();
+  if (isWebhookPath(req.originalUrl)) return next();
   bodyParser.json({ limit: '10kb' })(req, res, next);
 });
 app.use(bodyParser.urlencoded({ extended: true, limit: '10kb' }));
@@ -151,6 +161,20 @@ const validateUUID = (uuid) => {
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   return uuidRegex.test(uuid);
 };
+
+// Timing-safe hex compare to verify HMAC signatures without leaking timing information
+function safeCompareHex(a, b) {
+  try {
+    if (!a || !b) return false;
+    const bufA = Buffer.from(a, 'hex');
+    const bufB = Buffer.from(b, 'hex');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch (e) {
+    // Fallback: if something goes wrong (non-hex input), use strict equality
+    return a === b;
+  }
+}
 
 // Handle favicon.ico requests
 app.get('/favicon.ico', (req, res) => res.status(204).end());
@@ -605,6 +629,11 @@ const razorpay = new Razorpay({
 });
 
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+if (isLocalhost && razorpayMode === 'LIVE') {
+  console.warn(
+    '⚠️  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
+  );
+}
 console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
 
 // Common NIVA Footer for all emails - function to generate unique content per email
@@ -1160,6 +1189,27 @@ async function sendEmailsToAll(templateType, orderData) {
     console.error(`âŒ Error sending emails for ${templateType}:`, error.message);
   }
 }
+
+registerOrderPlacedNotifier(async (order, meta = {}) => {
+  try {
+    const items =
+      typeof order.items === 'string' ? JSON.parse(order.items) : order.items || [];
+    await sendEmailsToAll('orderPlaced', {
+      orderId: String(order.id).slice(0, 8).toUpperCase(),
+      customer_name: order.customer_name || 'Customer',
+      customer_email: order.customer_email || '',
+      customer_phone: order.customer_phone || '',
+      customer_college: order.customer_college || '',
+      total_amount: order.total_amount,
+      items: Array.isArray(items) ? items : [],
+      payment_method: order.payment_method || 'razorpay',
+      partner_phone: 'Contact Soon',
+      source: meta.source || 'payment',
+    });
+  } catch (e) {
+    console.error('[NOTIFY] registerOrderPlacedNotifier:', e.message);
+  }
+});
 
 // Routes
 
@@ -2374,7 +2424,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       // Store in pending_orders - the /api/payment/verify route reads from here
       const { data: pending, error: pendingError } = await supabase
         .from('pending_orders')
-        .insert([{
+        .upsert({
           razorpay_order_id: razorpayOrder.id,
           customer_id: customerId,
           items: JSON.stringify(orderItems),
@@ -2407,13 +2457,17 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
           status: 'pending',
           created_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString()
-        }])
+        }, { onConflict: 'razorpay_order_id' })
         .select()
         .single();
 
       if (pendingError) {
-        console.error('Pending order insert error:', pendingError.message, '|', pendingError.details, '|', pendingError.hint);
-        // Log but continue - payment can still proceed and verify will handle it
+        console.error('[EXTERNAL-ORDER] pending_orders failed:', pendingError.message);
+        return res.status(500).json({
+          success: false,
+          message: 'Could not prepare payment. Please try again.',
+          error_code: 'PENDING_ORDER_FAILED',
+        });
       }
 
       console.log('External room delivery pending order created:', razorpayOrder.id, '| amount:', finalTotalAmount);
@@ -2880,8 +2934,12 @@ app.post('/api/payment/create-order', async (req, res) => {
       .single();
 
     if (pendingError) {
-      console.error('Error storing pending order:', pendingError);
-      // Continue anyway - verification will still work via Razorpay API
+      console.error('[CREATE-ORDER] CRITICAL: pending_orders upsert failed:', pendingError.message);
+      return res.status(500).json({
+        success: false,
+        message: 'Could not prepare your order for payment. Please try again.',
+        error_code: 'PENDING_ORDER_FAILED',
+      });
     }
 
     // ========================================================================
@@ -2919,463 +2977,19 @@ app.post('/api/payment/create-order', async (req, res) => {
 });
 
 /**
- * ============================================================================
- * SECURE PAYMENT VERIFICATION + ATOMIC ORDER CREATION
- * ============================================================================
- * 
- * This endpoint verifies the Razorpay payment AND creates the order in one
- * atomic operation. This prevents the retry bug where verification succeeds
- * but the separate order-creation call fails (e.g., due to network issues
- * or React re-renders after a payment.failed event).
- *
- * SECURITY CHECKS:
- * 1. Duplicate check by razorpay_payment_id (NOT order_id â€” one order can
- *    have multiple payment attempts)
- * 2. Verify Razorpay signature using HMAC SHA256
- * 3. Fetch actual payment from Razorpay API & confirm captured/authorized
- * 4. Verify paid amount matches the pending order amount
- * 5. Save order ONLY after all checks pass â€” failed payments are never stored
- * 6. Send confirmation emails
- * ============================================================================
+ * Payment verify (backup) — webhook is source of truth (lib/paymentVerifyHandler.js)
  */
-app.post('/api/payment/verify', async (req, res) => {
-  try {
-    console.log('========================================================');
-    console.log('ðŸ”„ [VERIFY] Payment verification endpoint HIT');
-    console.log('ðŸ”„ [VERIFY] Timestamp:', new Date().toISOString());
-    console.log('ðŸ”„ [VERIFY] Request body keys:', Object.keys(req.body));
-    console.log('ðŸ”„ [VERIFY] Body:', JSON.stringify(req.body, null, 2));
-    console.log('========================================================');
+app.post('/api/payment/verify', (req, res) =>
+  handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
+);
+app.post('/api/orders/verify-payment', (req, res) =>
+  handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
+);
 
-    const {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature,
-      // Order data sent alongside payment details for atomic creation
-      customer_id,
-      customer_name,
-      customer_email,
-      customer_phone,
-      customer_college
-    } = req.body;
-
-    console.log('ðŸ” [VERIFY] Parsed fields:', {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature: razorpay_signature ? razorpay_signature.substring(0, 12) + '...' : 'MISSING',
-      customer_id,
-      customer_name,
-      customer_email
-    });
-    
-    // ========================================================================
-    // VALIDATION: All payment details are required
-    // ========================================================================
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      console.error('ðŸš¨ [VERIFY] SECURITY: Missing payment details in verification request');
-      console.error('  razorpay_order_id:', razorpay_order_id || 'MISSING');
-      console.error('  razorpay_payment_id:', razorpay_payment_id || 'MISSING');
-      console.error('  razorpay_signature:', razorpay_signature ? 'present' : 'MISSING');
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Missing payment details. All fields are required.' 
-      });
-    }
-    
-    if (!razorpayKeySecret) {
-      console.error('ðŸš¨ [VERIFY] CRITICAL: RAZORPAY_KEY_SECRET not configured');
-      return res.status(500).json({ 
-        success: false, 
-        message: 'Payment verification not configured' 
-      });
-    }
-
-    // ========================================================================
-    // STEP 1: CHECK FOR DUPLICATE by razorpay_payment_id (NOT order_id)
-    // One Razorpay order can have multiple payment attempts (retries).
-    // We only use payment_id as the unique reference for the orders table.
-    // ========================================================================
-    const { data: existingPayment } = await supabase
-      .from('orders')
-      .select('id, payment_id')
-      .eq('payment_id', razorpay_payment_id)
-      .maybeSingle();
-
-    if (existingPayment) {
-      // Fetch full order data so frontend can proceed normally
-      const { data: fullOrder } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('payment_id', razorpay_payment_id)
-        .single();
-
-      console.warn(`âš ï¸ [VERIFY] Duplicate payment_id detected: ${razorpay_payment_id} (order ${existingPayment.id}) â€” returning existing order`);
-      return res.json({ 
-        success: true, 
-        message: 'Payment already processed. Order exists.',
-        duplicate: true,
-        order: fullOrder
-      });
-    }
-
-    console.log(`ðŸ” [VERIFY] No duplicate found for payment_id: ${razorpay_payment_id}`);
-    
-    // ========================================================================
-    // STEP 2: SIGNATURE VERIFICATION using HMAC SHA256
-    // ========================================================================
-    const body = razorpay_order_id + '|' + razorpay_payment_id;
-    const generatedSignature = crypto
-      .createHmac('sha256', razorpayKeySecret)
-      .update(body)
-      .digest('hex');
-    
-    if (generatedSignature !== razorpay_signature) {
-      console.error('ðŸš¨ [VERIFY] SECURITY: Invalid payment signature detected');
-      console.error(`  Expected: ${generatedSignature}`);
-      console.error(`  Received: ${razorpay_signature}`);
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Invalid payment signature. Payment verification failed.' 
-      });
-    }
-
-    console.log(` [VERIFY] Signature verified for order: ${razorpay_order_id}`);
-    
-    // ========================================================================
-    // STEP 3: FETCH PAYMENT FROM RAZORPAY API
-    // ========================================================================
-    let payment;
-    try {
-      payment = await razorpay.payments.fetch(razorpay_payment_id);
-      console.log(` [VERIFY] Razorpay payment status: ${payment.status}, amount: ${payment.amount} paise`);
-    } catch (fetchError) {
-      console.error('âŒ [VERIFY] Error fetching payment from Razorpay:', fetchError.message);
-      return res.status(500).json({ 
-        success: false, 
-        message: 'Could not verify payment with Razorpay. Please contact support.',
-        payment_id: razorpay_payment_id
-      });
-    }
-
-    // ========================================================================
-    // STEP 4: VERIFY PAYMENT STATUS â€” only captured/authorized are valid
-    // Failed / pending payments are NEVER saved to the orders table.
-    // ========================================================================
-    if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      console.error(`ðŸš¨ [VERIFY] Payment status invalid: ${payment.status}`);
-      
-      if (payment.status === 'failed') {
-        // Do NOT store anything for failed payments
-        return res.status(400).json({
-          success: false,
-          message: 'Payment failed at gateway. Please try again.',
-          status: payment.status
-        });
-      }
-      
-      if (payment.status === 'pending') {
-        return res.status(202).json({
-          success: false,
-          message: 'Payment is pending confirmation. Please wait.',
-          status: payment.status
-        });
-      }
-      
-      return res.status(400).json({ 
-        success: false, 
-        message: `Payment status: ${payment.status}. Cannot proceed.`,
-        status: payment.status
-      });
-    }
-
-    // ========================================================================
-    // STEP 5: FETCH PENDING ORDER & VERIFY AMOUNT
-    // Do NOT filter by status='pending' â€” a retry for the same razorpay_order_id
-    // should still work even if pending_orders was previously updated.
-    // ========================================================================
-    const { data: pendingOrder } = await supabase
-      .from('pending_orders')
-      .select('*')
-      .eq('razorpay_order_id', razorpay_order_id)
-      .single();
-
-    if (pendingOrder) {
-      const expectedAmountPaise = Math.round(pendingOrder.final_amount * 100);
-      const paidAmountPaise = payment.amount;
-
-      if (paidAmountPaise !== expectedAmountPaise) {
-        console.error('ðŸš¨ [VERIFY] SECURITY ALERT: Payment amount mismatch!');
-        console.error(`  Expected: ${expectedAmountPaise} paise (Rs. ${pendingOrder.final_amount})`);
-        console.error(`  Paid: ${paidAmountPaise} paise (Rs. ${paidAmountPaise / 100})`);
-        
-        // Mark as suspicious
-        await supabase
-          .from('pending_orders')
-          .update({ 
-            status: 'amount_mismatch',
-            actual_paid: paidAmountPaise / 100,
-            updated_at: new Date().toISOString()
-          })
-          .eq('razorpay_order_id', razorpay_order_id);
-
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Payment amount mismatch detected. Please contact support.',
-          error_code: 'AMOUNT_MISMATCH'
-        });
-      }
-
-      // Mark pending order as paid
-      await supabase
-        .from('pending_orders')
-        .update({ 
-          status: 'paid',
-          payment_id: razorpay_payment_id,
-          updated_at: new Date().toISOString()
-        })
-        .eq('razorpay_order_id', razorpay_order_id);
-
-      console.log(` [VERIFY] Amount matched: Rs. ${pendingOrder.final_amount}`);
-    } else {
-      console.warn(`âš ï¸ [VERIFY] No pending order found for razorpay_order_id: ${razorpay_order_id}. Proceeding with Razorpay amount.`);
-    }
-
-    // ========================================================================
-    // STEP 6: SAVE ORDER TO DATABASE (atomic â€” in the same request as verify)
-    // This is the critical fix: order is ONLY created here, after ALL checks pass.
-    // Failed payments never reach this point.
-    // ========================================================================
-    const orderItems = pendingOrder
-      ? (typeof pendingOrder.items === 'string' ? pendingOrder.items : JSON.stringify(pendingOrder.items))
-      : '[]';
-    const parsedItems = pendingOrder
-      ? (typeof pendingOrder.items === 'string' ? JSON.parse(pendingOrder.items) : pendingOrder.items)
-      : [];
-    const orderTotal = pendingOrder
-      ? pendingOrder.final_amount
-      : payment.amount / 100;
-
-    // Build coupon data from pending order
-    // IMPORTANT: Only include columns that EXIST in the orders table.
-    // original_amount does NOT exist as a column â€” store it in coupon_discount context only.
-    const couponData = {};
-    if (pendingOrder && pendingOrder.coupon_code) {
-      couponData.coupon_code = pendingOrder.coupon_code;
-      couponData.coupon_discount = pendingOrder.discount_amount || 0;
-      // NOTE: original_amount is NOT a column in orders table â€” do NOT spread it.
-      // The original amount can be derived: total_amount + coupon_discount
-    }
-
-    console.log(' [VERIFY] Building order record...');
-    console.log('  customer_id:', customer_id || pendingOrder?.customer_id || 'NULL');
-    console.log('  customer_name:', customer_name || 'Customer');
-    console.log('  total_amount:', orderTotal);
-    console.log('  delivery_slot:', pendingOrder?.delivery_slot || 'null');
-    console.log('  delivery_date:', pendingOrder?.delivery_date || 'null');
-    console.log('  coupon:', couponData.coupon_code || 'none');
-    console.log('  items count:', parsedItems.length);
-
-    const orderRecord = {
-      customer_id: customer_id || pendingOrder?.customer_id || null,
-      customer_name: customer_name || 'Customer',
-      customer_email: customer_email || '',
-      customer_phone: customer_phone || '',
-      customer_college: customer_college || '',
-      items: orderItems,
-      total_amount: orderTotal,
-      status: 'placed',
-      order_date: new Date().toISOString(),
-      placed_at: new Date().toISOString(),
-      payment_id: razorpay_payment_id,
-      payment_method: 'razorpay',
-      razorpay_order_id: razorpay_order_id,
-      delivery_slot: pendingOrder?.delivery_slot || null,
-      delivery_date: pendingOrder?.delivery_date || null,
-      delivery_type: pendingOrder?.delivery_type || 'normal',
-      hostel_type: pendingOrder?.hostel_type || null,
-      hostel_name: pendingOrder?.hostel_name || null,
-      room_number: pendingOrder?.room_number || null,
-      room_delivery_charge: pendingOrder?.room_delivery_charge || 0,
-      ...couponData
-    };
-
-    console.log('ðŸ“¦ [VERIFY] Full order record payload:', JSON.stringify(orderRecord, null, 2));
-
-    // ========================================================================
-    // DEFENSIVE INSERT: Try full record first, then fall back to minimal
-    // if optional columns (delivery_slot, delivery_date, etc.) don't exist.
-    // ========================================================================
-    let savedOrder = null;
-    let orderError = null;
-
-    // Attempt 1: Full record
-    const result1 = await supabase
-      .from('orders')
-      .insert([orderRecord])
-      .select()
-      .single();
-
-    savedOrder = result1.data;
-    orderError = result1.error;
-
-    // If insert failed, try without optional columns that may not exist
-    if (orderError) {
-      console.error('âš ï¸ [VERIFY] Full insert failed:', orderError.message);
-      console.error('  Error code:', orderError.code);
-      console.error('  Error details:', orderError.details);
-      console.error('  Error hint:', orderError.hint);
-
-      // Check if it's a duplicate (unique constraint on payment_id)
-      if (orderError.code === '23505') {
-        const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
-        if (dupOrder) {
-          console.log(` [VERIFY] Duplicate detected via constraint: ${dupOrder.id}`);
-          return res.json({ success: true, message: 'Order already exists', duplicate: true, order: dupOrder });
-        }
-      }
-
-      // Attempt 2: Minimal record without optional columns
-      console.log('ðŸ”„ [VERIFY] Retrying with minimal columns...');
-      const minimalRecord = {
-        customer_id: customer_id || pendingOrder?.customer_id || null,
-        customer_name: customer_name || 'Customer',
-        customer_email: customer_email || '',
-        customer_phone: customer_phone || '',
-        customer_college: customer_college || '',
-        items: orderItems,
-        total_amount: orderTotal,
-        status: 'placed',
-        order_date: new Date().toISOString(),
-        placed_at: new Date().toISOString(),
-        payment_id: razorpay_payment_id,
-        payment_method: 'razorpay'
-      };
-
-      console.log('ðŸ“¦ [VERIFY] Minimal order record:', JSON.stringify(minimalRecord, null, 2));
-
-      const result2 = await supabase
-        .from('orders')
-        .insert([minimalRecord])
-        .select()
-        .single();
-
-      savedOrder = result2.data;
-      orderError = result2.error;
-
-      if (orderError) {
-        console.error('âŒ [VERIFY] MINIMAL insert also failed:', orderError.message);
-
-        // Attempt 3: Bare minimum
-        console.log('ðŸ”„ [VERIFY] Trying bare minimum record...');
-        const bareMinimum = {
-          items: orderItems,
-          total_amount: orderTotal,
-          status: 'placed',
-          payment_id: razorpay_payment_id,
-          payment_method: 'razorpay'
-        };
-        const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
-        savedOrder = result3.data;
-        orderError = result3.error;
-        if (orderError) {
-          console.error('âŒ [VERIFY] BARE MINIMUM insert also failed:', orderError.message);
-        }
-      } else {
-        console.log(' [VERIFY] Minimal insert succeeded â€” run CRITICAL_MIGRATION.sql for full schema.');
-      }
-    }
-
-    if (orderError) {
-      console.error('âŒ [VERIFY] CRITICAL: Failed to save order to database after all attempts');
-      console.error('  Full error:', JSON.stringify(orderError, null, 2));
-      console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
-      return res.status(500).json({ 
-        success: false, 
-        message: 'Payment verified but order creation failed. Please contact support with payment ID: ' + razorpay_payment_id,
-        payment_id: razorpay_payment_id,
-        error: orderError.message,
-        errorCode: orderError.code,
-        errorDetails: orderError.details
-      });
-    }
-
-    console.log('========================================================');
-    console.log(` [VERIFY] ORDER SAVED SUCCESSFULLY`);
-    console.log(`  Order ID: ${savedOrder.id}`);
-    console.log(`  Payment ID: ${razorpay_payment_id}`);
-    console.log(`  Amount: Rs. ${orderTotal}`);
-    console.log(`  Customer: ${customer_name} (${customer_id})`);
-    console.log(`  Status: ${savedOrder.status}`);
-    console.log('========================================================');
-
-    // ========================================================================
-    // STEP 7: SEND CONFIRMATION EMAILS (non-blocking)
-    // ========================================================================
-    const orderData = {
-      orderId: savedOrder.id.slice(0, 8).toUpperCase(),
-      customer_name: customer_name || 'Customer',
-      customer_email: customer_email || '',
-      customer_phone: customer_phone || '',
-      customer_college: customer_college || '',
-      total_amount: orderTotal,
-      items: parsedItems,
-      payment_method: 'razorpay',
-      partner_phone: 'Contact Soon'
-    };
-
-    // Send order confirmation emails
-    sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
-      console.error('Order email failed:', emailError.message);
-    });
-
-    // ========================================================================
-    // STEP 8: RETURN SUCCESS with created order
-    // ========================================================================
-    console.log(`ðŸŽ‰ [VERIFY] COMPLETE â€” Order ${savedOrder.id} created for payment ${razorpay_payment_id}`);
-    console.log('ðŸŽ‰ [VERIFY] Order will appear in Admin panel at /api/admin/orders and Partner panel at /api/partner/orders');
-
-    return res.json({
-      success: true,
-      message: 'Payment verified and order created successfully',
-      payment: {
-        id: razorpay_payment_id,
-        order_id: razorpay_order_id,
-        amount: payment.amount / 100,
-        currency: payment.currency,
-        status: payment.status,
-        method: payment.method
-      },
-      order: savedOrder,
-      pendingOrder: pendingOrder ? {
-        items: parsedItems,
-        originalAmount: pendingOrder.original_amount,
-        discount: pendingOrder.discount_amount,
-        finalAmount: pendingOrder.final_amount,
-        couponCode: pendingOrder.coupon_code
-      } : null
-    });
-    
-  } catch (error) {
-    console.error('========================================================');
-    console.error('âŒ [VERIFY] UNHANDLED ERROR in payment verify endpoint');
-    console.error('  Message:', error.message);
-    console.error('  Stack:', error.stack);
-    console.error('  Request body:', JSON.stringify(req.body, null, 2));
-    console.error('========================================================');
-    res.status(500).json({ 
-      success: false, 
-      message: 'Failed to verify payment. Please contact support.', 
-      error: error.message 
-    });
-  }
-});
-
-// Get Razorpay payment details
 app.get('/api/payment/:paymentId', async (req, res) => {
   try {
     const { paymentId } = req.params;
     const payment = await razorpay.payments.fetch(paymentId);
-    
     res.json({ success: true, payment });
   } catch (error) {
     console.error('Error fetching payment:', error);
@@ -3392,529 +3006,16 @@ app.get('/api/payment/:paymentId', async (req, res) => {
  * Checks Razorpay API for actual payment status and creates the order if captured.
  * ============================================================================
  */
-app.post('/api/payment/recover', async (req, res) => {
-  try {
-    const { razorpay_order_id, razorpay_payment_id, customer_id } = req.body;
-
-    console.log(`ðŸ”„ [RECOVER] Recovery request for payment: ${razorpay_payment_id}, order: ${razorpay_order_id}`);
-
-    if (!razorpay_order_id && !razorpay_payment_id) {
-      return res.status(400).json({ success: false, message: 'Missing payment or order ID' });
-    }
-
-    // Check if order already exists for this payment
-    if (razorpay_payment_id) {
-      const { data: existingOrder } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('payment_id', razorpay_payment_id)
-        .maybeSingle();
-
-      if (existingOrder) {
-        console.log(` [RECOVER] Order already exists: ${existingOrder.id}`);
-        return res.json({ success: true, order: existingOrder, recovered: false, message: 'Order already exists' });
-      }
-    }
-
-    // Fetch payment status from Razorpay
-    let payment;
-    if (razorpay_payment_id) {
-      try {
-        payment = await razorpay.payments.fetch(razorpay_payment_id);
-      } catch (fetchErr) {
-        console.error(`âŒ [RECOVER] Could not fetch payment ${razorpay_payment_id}:`, fetchErr.message);
-        return res.status(404).json({ success: false, message: 'Payment not found in Razorpay' });
-      }
-    } else {
-      // Try to find payment by order_id
-      try {
-        const razorpayOrder = await razorpay.orders.fetch(razorpay_order_id);
-        const payments = await razorpay.orders.fetchPayments(razorpay_order_id);
-        const capturedPayment = payments.items.find(p => p.status === 'captured' || p.status === 'authorized');
-        if (!capturedPayment) {
-          return res.json({ success: false, message: 'No successful payment found for this order' });
-        }
-        payment = capturedPayment;
-      } catch (fetchErr) {
-        console.error(`âŒ [RECOVER] Could not fetch order ${razorpay_order_id}:`, fetchErr.message);
-        return res.status(404).json({ success: false, message: 'Order not found in Razorpay' });
-      }
-    }
-
-    // Only recover captured/authorized payments
-    if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      console.log(`â„¹ï¸ [RECOVER] Payment ${payment.id} status is ${payment.status} â€” not recoverable`);
-      return res.json({ success: false, message: `Payment status: ${payment.status}. Not eligible for recovery.` });
-    }
-
-    // Double-check no order was created in the meantime
-    const { data: raceCheck } = await supabase
-      .from('orders')
-      .select('id')
-      .eq('payment_id', payment.id)
-      .maybeSingle();
-
-    if (raceCheck) {
-      console.log(` [RECOVER] Order was created between checks: ${raceCheck.id}`);
-      const { data: fullOrder } = await supabase.from('orders').select('*').eq('id', raceCheck.id).maybeSingle();
-      return res.json({ success: true, order: fullOrder, recovered: false, message: 'Order already exists' });
-    }
-
-    // Fetch pending order for item/pricing data
-    const effectiveOrderId = payment.order_id || razorpay_order_id;
-    const { data: pendingOrder } = await supabase
-      .from('pending_orders')
-      .select('*')
-      .eq('razorpay_order_id', effectiveOrderId)
-      .maybeSingle();
-
-    if (!pendingOrder) {
-      console.error(`âŒ [RECOVER] No pending_order found for ${effectiveOrderId}`);
-      return res.status(404).json({
-        success: false,
-        message: 'Pending order data not found. Please contact support with payment ID: ' + payment.id
-      });
-    }
-
-    // Verify amount
-    const expectedPaise = Math.round(pendingOrder.final_amount * 100);
-    if (payment.amount !== expectedPaise) {
-      console.error(`ðŸš¨ [RECOVER] Amount mismatch: expected ${expectedPaise}, got ${payment.amount}`);
-      return res.status(400).json({ success: false, message: 'Payment amount mismatch' });
-    }
-
-    // Fetch customer data
-    let customerData = { customer_name: 'Customer', customer_email: '', customer_phone: '', customer_college: '' };
-    const custId = customer_id || pendingOrder.customer_id;
-    if (custId) {
-      const { data: customer } = await supabase
-        .from('customers')
-        .select('name, email, phone, college')
-        .eq('id', custId)
-        .single();
-      if (customer) {
-        customerData = {
-          customer_name: customer.name || 'Customer',
-          customer_email: customer.email || '',
-          customer_phone: customer.phone || '',
-          customer_college: customer.college || ''
-        };
-      }
-    }
-
-    // Build order record
-    const orderItems = typeof pendingOrder.items === 'string' ? pendingOrder.items : JSON.stringify(pendingOrder.items);
-    const couponData = {};
-    if (pendingOrder.coupon_code) {
-      couponData.coupon_code = pendingOrder.coupon_code;
-      couponData.coupon_discount = pendingOrder.discount_amount || 0;
-      // NOTE: original_amount is NOT a column in orders table â€” do NOT include it
-    }
-
-    const orderRecord = {
-      customer_id: custId || null,
-      ...customerData,
-      items: orderItems,
-      total_amount: pendingOrder.final_amount,
-      status: 'placed',
-      order_date: new Date().toISOString(),
-      placed_at: new Date().toISOString(),
-      payment_id: payment.id,
-      payment_method: 'razorpay',
-      razorpay_order_id: effectiveOrderId || null,
-      delivery_slot: pendingOrder.delivery_slot || null,
-      delivery_date: pendingOrder.delivery_date || null,
-      ...couponData
-    };
-
-    console.log('ðŸ“¦ [RECOVER] Order record payload:', JSON.stringify(orderRecord, null, 2));
-
-    // â”€â”€ Fault-tolerant insert: full â†’ minimal â†’ bare minimum â”€â”€â”€â”€â”€â”€
-    let savedOrder = null;
-    let orderError = null;
-
-    // Attempt 1: Full record
-    const result1 = await supabase.from('orders').insert([orderRecord]).select().single();
-    savedOrder = result1.data;
-    orderError = result1.error;
-
-    if (orderError) {
-      console.error(`âš ï¸ [RECOVER] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
-
-      // Check duplicate via constraint
-      if (orderError.code === '23505') {
-        const { data: dupOrder } = await supabase.from('orders').select('*').eq('payment_id', payment.id).maybeSingle();
-        if (dupOrder) {
-          console.log(` [RECOVER] Duplicate via constraint: ${dupOrder.id}`);
-          return res.json({ success: true, order: dupOrder, recovered: false, message: 'Order already exists' });
-        }
-      }
-
-      // Attempt 2: Minimal record
-      console.log('ðŸ”„ [RECOVER] Retrying with minimal columns...');
-      const minimalRecord = {
-        customer_id: orderRecord.customer_id,
-        customer_name: orderRecord.customer_name || 'Customer',
-        customer_email: orderRecord.customer_email || '',
-        customer_phone: orderRecord.customer_phone || '',
-        items: orderRecord.items,
-        total_amount: orderRecord.total_amount,
-        status: 'placed',
-        order_date: new Date().toISOString(),
-        placed_at: new Date().toISOString(),
-        payment_id: payment.id,
-        payment_method: 'razorpay'
-      };
-      const result2 = await supabase.from('orders').insert([minimalRecord]).select().single();
-      savedOrder = result2.data;
-      orderError = result2.error;
-
-      if (orderError) {
-        console.error(`âŒ [RECOVER] Minimal insert also failed: ${orderError.message}`);
-        const bareMinimum = { items: orderRecord.items, total_amount: orderRecord.total_amount, status: 'placed', payment_id: payment.id, payment_method: 'razorpay' };
-        const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
-        savedOrder = result3.data;
-        orderError = result3.error;
-      }
-    }
-
-    if (orderError) {
-      console.error(`âŒ [RECOVER] ALL insert attempts failed: ${orderError.message}`);
-      return res.status(500).json({
-        success: false,
-        message: 'Recovery failed. Please contact support with payment ID: ' + payment.id
-      });
-    }
-
-    // Mark pending order as paid
-    await supabase
-      .from('pending_orders')
-      .update({ status: 'paid', payment_id: payment.id, updated_at: new Date().toISOString() })
-      .eq('razorpay_order_id', effectiveOrderId);
-
-    console.log(` [RECOVER] Order recovered: ${savedOrder.id} | payment: ${payment.id}`);
-
-    // Send confirmation emails (non-blocking)
-    try {
-      const parsedItems = typeof pendingOrder.items === 'string' ? JSON.parse(pendingOrder.items) : pendingOrder.items;
-      sendEmailsToAll('orderPlaced', {
-        orderId: savedOrder.id.slice(0, 8).toUpperCase(),
-        ...customerData,
-        total_amount: pendingOrder.final_amount,
-        items: parsedItems,
-        payment_method: 'razorpay',
-        partner_phone: 'Contact Soon'
-      }).catch(err => console.error('âš ï¸ [RECOVER] Email failed:', err.message));
-    } catch (emailErr) {
-      console.error('âš ï¸ [RECOVER] Email preparation failed:', emailErr.message);
-    }
-
-    return res.json({ success: true, order: savedOrder, recovered: true, message: 'Order recovered successfully' });
-
-  } catch (error) {
-    console.error('âŒ [RECOVER] Unhandled error:', error.message);
-    res.status(500).json({ success: false, message: 'Recovery failed. Please contact support.' });
-  }
-});
+app.post('/api/payment/recover', (req, res) =>
+  handlePaymentRecover(req, res, { razorpay })
+);
 
 /**
- * ============================================================================
- * RAZORPAY WEBHOOK HANDLER â€” Safety net for order creation
- * ============================================================================
- * If the frontend /api/payment/verify call fails (network timeout, browser crash,
- * user closes tab after payment), this webhook ensures the order is still created.
- *
- * Events handled:
- *   payment.captured  â†’ Create order from pending_order if not already created
- *   payment.failed    â†’ Log for debugging (no order created)
- *   order.paid        â†’ Log confirmation
- * ============================================================================
+ * Razorpay webhook — source of truth (lib/paymentWebhookHandler.js)
+ * On Vercel, vercel.json routes this path to api/payment/webhook.js instead.
  */
-app.post('/api/payment/webhook', async (req, res) => {
-  try {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    
-    if (!webhookSecret) {
-      console.error('ðŸš¨ [WEBHOOK] CRITICAL: RAZORPAY_WEBHOOK_SECRET not configured');
-      return res.status(500).json({ error: 'Webhook not configured' });
-    }
-    
-    // Get signature from headers
-    const receivedSignature = req.headers['x-razorpay-signature'];
-    
-    if (!receivedSignature) {
-      console.error('ðŸš¨ [WEBHOOK] Missing x-razorpay-signature header');
-      return res.status(400).json({ error: 'Missing signature' });
-    }
-    
-    // â”€â”€ Obtain raw bytes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    // express.raw() middleware sets req.body to a Buffer on this route.
-    // Fall back to req.rawBody, then to JSON.stringify for pre-parsed bodies.
-    let rawBody;
-    if (Buffer.isBuffer(req.body)) {
-      rawBody = req.body;
-    } else if (req.rawBody && Buffer.isBuffer(req.rawBody)) {
-      rawBody = req.rawBody;
-    } else if (typeof req.body === 'string') {
-      rawBody = Buffer.from(req.body, 'utf8');
-    } else if (req.body && typeof req.body === 'object') {
-      rawBody = Buffer.from(JSON.stringify(req.body), 'utf8');
-    }
-    if (!rawBody || rawBody.length === 0) {
-      console.error('ðŸš¨ [WEBHOOK-EXPRESS] Raw body not available');
-      console.error('  req.body type:', typeof req.body, '| isBuffer:', Buffer.isBuffer(req.body));
-      return res.status(200).json({ status: 'error', detail: 'raw_body_missing' });
-    }
-
-    // â”€â”€ HMAC-SHA256 verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    const expectedSignature = crypto
-      .createHmac('sha256', webhookSecret)
-      .update(rawBody)
-      .digest('hex');
-    
-    if (receivedSignature !== expectedSignature) {
-      console.error('ðŸš¨ [WEBHOOK] Invalid signature â€” potential fraud attempt');
-      console.error('  received:', receivedSignature.substring(0, 12) + '...');
-      console.error('  expected:', expectedSignature.substring(0, 12) + '...');
-      return res.status(400).json({ error: 'Invalid signature' });
-    }
-    
-    // â”€â”€ Parse body (may be Buffer or already-parsed object) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    const body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
-    const event = body.event;
-    const payload = body.payload;
-    
-    console.log(`ðŸ”” [WEBHOOK] Event received: ${event}`);
-    
-    switch (event) {
-      case 'payment.captured': {
-        const paymentEntity = payload.payment.entity;
-        const paymentId = paymentEntity.id;
-        const razorpayOrderId = paymentEntity.order_id;
-        const paidAmountPaise = paymentEntity.amount;
-
-        console.log(`ðŸ”” [WEBHOOK] payment.captured: ${paymentId} | order: ${razorpayOrderId} | amount: ${paidAmountPaise} paise`);
-
-        // Check if order already exists (created by frontend verify call)
-        const { data: existingOrder } = await supabase
-          .from('orders')
-          .select('id')
-          .eq('payment_id', paymentId)
-          .maybeSingle();
-
-        if (existingOrder) {
-          console.log(` [WEBHOOK] Order already exists for payment ${paymentId}: ${existingOrder.id} â€” no action needed`);
-          break;
-        }
-
-        // Order doesn't exist â€” frontend verify likely failed. Create from pending_order.
-        console.log(`âš ï¸ [WEBHOOK] No order found for payment ${paymentId}. Creating from pending_order...`);
-
-        const { data: pendingOrder } = await supabase
-          .from('pending_orders')
-          .select('*')
-          .eq('razorpay_order_id', razorpayOrderId)
-          .maybeSingle();
-
-        if (!pendingOrder) {
-          console.error(`âŒ [WEBHOOK] No pending_order found for razorpay_order_id: ${razorpayOrderId}`);
-          break;
-        }
-
-        // Verify amount matches
-        const expectedAmountPaise = Math.round(pendingOrder.final_amount * 100);
-        if (paidAmountPaise !== expectedAmountPaise) {
-          console.error(`ðŸš¨ [WEBHOOK] AMOUNT MISMATCH: expected ${expectedAmountPaise} paise, got ${paidAmountPaise} paise`);
-          await supabase
-            .from('pending_orders')
-            .update({ status: 'amount_mismatch', actual_paid: paidAmountPaise / 100, updated_at: new Date().toISOString() })
-            .eq('razorpay_order_id', razorpayOrderId);
-          break;
-        }
-
-        // Fetch customer info for the order record
-        let customerData = { customer_name: 'Customer', customer_email: '', customer_phone: '', customer_college: '' };
-        if (pendingOrder.customer_id) {
-          const { data: customer } = await supabase
-            .from('customers')
-            .select('name, email, phone, college')
-            .eq('id', pendingOrder.customer_id)
-            .single();
-          if (customer) {
-            customerData = {
-              customer_name: customer.name || 'Customer',
-              customer_email: customer.email || '',
-              customer_phone: customer.phone || '',
-              customer_college: customer.college || ''
-            };
-          }
-        }
-
-        // Prepare items
-        const orderItems = typeof pendingOrder.items === 'string'
-          ? pendingOrder.items
-          : JSON.stringify(pendingOrder.items);
-
-        // Build coupon data
-        // NOTE: original_amount is NOT a column in orders table â€” do NOT include it
-        const couponData = {};
-        if (pendingOrder.coupon_code) {
-          couponData.coupon_code = pendingOrder.coupon_code;
-          couponData.coupon_discount = pendingOrder.discount_amount || 0;
-        }
-
-        const orderRecord = {
-          customer_id: pendingOrder.customer_id || null,
-          ...customerData,
-          items: orderItems,
-          total_amount: pendingOrder.final_amount,
-          status: 'placed',
-          order_date: new Date().toISOString(),
-          placed_at: new Date().toISOString(),
-          payment_id: paymentId,
-          payment_method: 'razorpay',
-          razorpay_order_id: razorpayOrderId || null,
-          delivery_slot: pendingOrder.delivery_slot || null,
-          delivery_date: pendingOrder.delivery_date || null,
-          ...couponData
-        };
-
-        console.log('ðŸ“¦ [WEBHOOK] Order record payload:', JSON.stringify(orderRecord, null, 2));
-
-        // Double-check no order was created between our check and insert (race condition guard)
-        const { data: raceCheckOrder } = await supabase
-          .from('orders')
-          .select('id')
-          .eq('payment_id', paymentId)
-          .maybeSingle();
-
-        if (raceCheckOrder) {
-          console.log(` [WEBHOOK] Race condition: order was created between check and insert: ${raceCheckOrder.id}`);
-          break;
-        }
-
-        // â”€â”€ Fault-tolerant insert: full â†’ minimal â†’ bare minimum â”€â”€â”€â”€â”€â”€
-        let savedOrder = null;
-        let orderError = null;
-
-        // Attempt 1: Full record
-        const result1 = await supabase.from('orders').insert([orderRecord]).select().single();
-        savedOrder = result1.data;
-        orderError = result1.error;
-
-        if (orderError) {
-          console.error(`âš ï¸ [WEBHOOK] Full insert failed: ${orderError.message} (code: ${orderError.code})`);
-          
-          // Check for duplicate via unique constraint
-          if (orderError.code === '23505') {
-            const { data: dupOrder } = await supabase.from('orders').select('id').eq('payment_id', paymentId).maybeSingle();
-            if (dupOrder) {
-              console.log(` [WEBHOOK] Duplicate detected via constraint: ${dupOrder.id}`);
-              break;
-            }
-          }
-
-          // Attempt 2: Minimal record
-          console.log('ðŸ”„ [WEBHOOK] Retrying with minimal columns...');
-          const minimalRecord = {
-            customer_id: orderRecord.customer_id,
-            customer_name: orderRecord.customer_name || 'Customer',
-            customer_email: orderRecord.customer_email || '',
-            customer_phone: orderRecord.customer_phone || '',
-            customer_college: orderRecord.customer_college || '',
-            items: orderRecord.items,
-            total_amount: orderRecord.total_amount,
-            status: 'placed',
-            order_date: new Date().toISOString(),
-            placed_at: new Date().toISOString(),
-            payment_id: paymentId,
-            payment_method: 'razorpay'
-          };
-          const result2 = await supabase.from('orders').insert([minimalRecord]).select().single();
-          savedOrder = result2.data;
-          orderError = result2.error;
-
-          if (orderError) {
-            console.error(`âŒ [WEBHOOK] Minimal insert also failed: ${orderError.message}`);
-            // Attempt 3: Bare minimum
-            const bareMinimum = {
-              items: orderRecord.items,
-              total_amount: orderRecord.total_amount,
-              status: 'placed',
-              payment_id: paymentId,
-              payment_method: 'razorpay'
-            };
-            const result3 = await supabase.from('orders').insert([bareMinimum]).select().single();
-            savedOrder = result3.data;
-            orderError = result3.error;
-          }
-        }
-
-        if (orderError) {
-          console.error(`âŒ [WEBHOOK] ALL INSERT ATTEMPTS FAILED: ${orderError.message}`);
-          console.error('  Order record:', JSON.stringify(orderRecord, null, 2));
-          break;
-        }
-
-        // Mark pending_order as paid
-        await supabase
-          .from('pending_orders')
-          .update({ status: 'paid', payment_id: paymentId, updated_at: new Date().toISOString() })
-          .eq('razorpay_order_id', razorpayOrderId);
-
-        console.log(` [WEBHOOK] Order created via webhook: ${savedOrder.id} | payment: ${paymentId}`);
-
-        // Send confirmation emails (non-blocking)
-        try {
-          const parsedItems = typeof pendingOrder.items === 'string'
-            ? JSON.parse(pendingOrder.items)
-            : pendingOrder.items;
-
-          const emailData = {
-            orderId: savedOrder.id.slice(0, 8).toUpperCase(),
-            ...customerData,
-            total_amount: pendingOrder.final_amount,
-            items: parsedItems,
-            payment_method: 'razorpay',
-            partner_phone: 'Contact Soon'
-          };
-
-          sendEmailsToAll('orderPlaced', emailData).catch(err => {
-            console.error('âš ï¸ [WEBHOOK] Email send failed:', err.message);
-          });
-        } catch (emailErr) {
-          console.error('âš ï¸ [WEBHOOK] Email preparation failed:', emailErr.message);
-        }
-
-        break;
-      }
-
-      case 'payment.failed': {
-        const failedPayment = payload.payment.entity;
-        console.log(`âŒ [WEBHOOK] payment.failed: ${failedPayment.id} | reason: ${failedPayment.error_description || 'unknown'}`);
-        // No order created for failed payments â€” this is correct behavior
-        break;
-      }
-
-      case 'order.paid': {
-        const paidOrder = payload.order.entity;
-        console.log(` [WEBHOOK] order.paid: ${paidOrder.id} | amount: ${paidOrder.amount_paid} paise`);
-        break;
-      }
-
-      default:
-        console.log(`â„¹ï¸ [WEBHOOK] Unhandled event: ${event}`);
-    }
-    
-    // Always respond with 200 to acknowledge receipt (Razorpay requires this)
-    res.json({ status: 'ok' });
-  } catch (error) {
-    console.error('âŒ [WEBHOOK] Processing error:', error.message);
-    console.error('  Stack:', error.stack);
-    // Still return 200 to prevent Razorpay from retrying endlessly
-    res.status(200).json({ status: 'error_logged' });
-  }
-});
+app.post('/api/payment/webhook', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
+app.post('/api/webhook/razorpay', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
 
 // Create Order (backward-compatible fallback â€” primary flow now uses /api/payment/verify)
 // SECURITY: Protected - Only authenticated users can create orders

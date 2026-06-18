@@ -10,6 +10,12 @@ const { handleRazorpayWebhook } = require('./lib/paymentWebhookHandler');
 const { handlePaymentVerify } = require('./lib/paymentVerifyHandler');
 const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
 const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
+const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
+const vendorCatalog = require('./lib/vendorCatalog');
+const { createVendorRouter } = require('./routes/vendorRoutes');
+const partnerOrdersRouter = require('./routes/partnerOrders');
+const restaurantPortalRouter = require('./routes/restaurantPortal');
+const adminRestaurantsRouter = require('./routes/adminRestaurants');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -434,20 +440,13 @@ const PRODUCT_CATALOG = {
 /**
  * Get product from catalog by ID and type
  * Returns null if product not found
+ * Now supports both hardcoded catalog and database menu items (for admin-added products)
  */
-const getProductFromCatalog = (productId, productType) => {
-  const id = parseInt(productId);
-  return PRODUCT_CATALOG.fastfoods.find(p => p.id === id) || null;
-};
+const getProductFromCatalog = async (productId, productType, vendorId) =>
+  vendorCatalog.getProductFromCatalog(productId, productType, vendorId, supabase);
 
-/**
- * Get product from catalog by name (fallback)
- */
-const getProductByName = (name) => {
-  if (!name) return null;
-  const searchName = name.toLowerCase().trim();
-  return PRODUCT_CATALOG.fastfoods.find(p => p.name.toLowerCase() === searchName) || null;
-};
+const getProductByName = async (name, vendorId) =>
+  vendorCatalog.getProductByName(name, vendorId, supabase);
 
 // ========================================
 // SECURITY: AUTHENTICATION MIDDLEWARE
@@ -635,6 +634,11 @@ if (isLocalhost && razorpayMode === 'LIVE') {
   );
 }
 console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
+
+app.use(
+  '/api/vendors',
+  createVendorRouter({ supabase, razorpay, razorpayKeyId })
+);
 
 // Common NIVA Footer for all emails - function to generate unique content per email
 // This prevents Gmail from collapsing/trimming the footer as "quoted text"
@@ -1863,28 +1867,21 @@ app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'ad
 
 // Get partner orders (NEW)
 // SECURITY: Protected - Only authenticated Partners/Admins can view orders
+// Only show hostel-delivery orders that are ready for pickup or in delivery pipeline
 app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
-    // Try order_date first, fall back to created_at if column doesn't exist
-    let data, error;
+    // Filter: only room delivery orders in statuses visible to delivery partners
+    // Orders in pending, accepted, preparing are owned by restaurant and invisible to partners
+    const PARTNER_VISIBLE_STATUSES = ['ready_for_pickup', 'picked_up', 'out_for_delivery'];
 
-    const result1 = await supabase
+    const { data, error } = await supabase
       .from('orders')
       .select('*')
+      .eq('delivery_type', 'room')
+      .in('status', PARTNER_VISIBLE_STATUSES)
       .order('created_at', { ascending: false });
 
-    data = result1.data;
-    error = result1.error;
-
-    if (error) {
-      // Fallback: no ordering
-      const result2 = await supabase
-        .from('orders')
-        .select('*');
-      data = result2.data;
-      error = result2.error;
-      if (error) throw error;
-    }
+    if (error) throw error;
 
     // Parse items field for each order
     const parsedOrders = (data || []).map(order => {
@@ -1895,7 +1892,7 @@ app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'
       return { ...order, items };
     });
 
-    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} orders`);
+    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} orders (filtered: delivery_type=room, status in [${PARTNER_VISIBLE_STATUSES.join(', ')}])`);
     res.json({ success: true, orders: parsedOrders });
   } catch (error) {
     console.error('Error fetching partner orders:', error);
@@ -2552,7 +2549,50 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
 app.post('/api/payment/create-order', async (req, res) => {
   try {
-    const { cartItems, couponCode, customerId, deliverySlot, deliveryDate, deliveryType, hostelType, hostelName, roomNumber, roomDeliveryCharge } = req.body;
+    const {
+      cartItems,
+      couponCode,
+      customerId,
+      deliverySlot,
+      deliveryDate,
+      deliveryType,
+      hostelType,
+      hostelName,
+      roomNumber,
+      roomDeliveryCharge,
+      vendorId: bodyVendorId,
+      vendor_id: bodyVendorIdSnake,
+    } = req.body;
+
+    const vendorId = bodyVendorId || bodyVendorIdSnake || vendorCatalog.DEFAULT_VENDOR_ID;
+
+    const { data: vendorRow } = await supabase
+      .from('vendors')
+      .select('id, name, is_active')
+      .eq('id', vendorId)
+      .maybeSingle();
+
+    if (!vendorRow || !vendorRow.is_active) {
+      return res.status(400).json({
+        success: false,
+        message: 'This restaurant is not available right now.',
+        error_code: 'VENDOR_UNAVAILABLE',
+      });
+    }
+
+    const { data: vendorSettings } = await supabase
+      .from('vendor_settings')
+      .select('*')
+      .eq('vendor_id', vendorId)
+      .maybeSingle();
+
+    if (vendorSettings?.is_open === false || vendorSettings?.accepting_orders === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'This restaurant is not accepting orders right now.',
+        error_code: 'VENDOR_CLOSED',
+      });
+    }
     
     // ========================================================================
     // VALIDATION: Ensure cart items exist and have required fields
@@ -2614,49 +2654,73 @@ app.post('/api/payment/create-order', async (req, res) => {
     }
 
     // ========================================================================
-    // VALIDATION: Check if partner has the selected slot active
+    // VALIDATION: Slot active (vendor settings + NIVA uses partner pool)
     // ========================================================================
-    try {
-      const { data: activePartners } = await supabase
-        .from('partners')
-        .select('lunch_slot_active, evening_slot_active')
-        .eq('active', true);
+    const isLunchSlot = deliverySlot === DELIVERY_SLOTS.SLOT_12_2;
+    const isEveningSlot = deliverySlot === DELIVERY_SLOTS.SLOT_630_9;
 
-      if (activePartners && activePartners.length > 0) {
-        const isLunchSlot = deliverySlot === DELIVERY_SLOTS.SLOT_12_2;
-        const isEveningSlot = deliverySlot === DELIVERY_SLOTS.SLOT_630_9;
+    if (isLunchSlot && vendorSettings?.lunch_slot_active === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'Lunch slot is unavailable for this restaurant.',
+        error_code: 'SLOT_UNAVAILABLE',
+      });
+    }
+    if (isEveningSlot && vendorSettings?.evening_slot_active === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'Evening slot is unavailable for this restaurant.',
+        error_code: 'SLOT_UNAVAILABLE',
+      });
+    }
 
-        if (isLunchSlot) {
-          const anyPartnerHasLunch = activePartners.some(p => p.lunch_slot_active !== false);
-          if (!anyPartnerHasLunch) {
+    if (vendorId === vendorCatalog.DEFAULT_VENDOR_ID) {
+      try {
+        const { data: activePartners } = await supabase
+          .from('partners')
+          .select('lunch_slot_active, evening_slot_active')
+          .eq('active', true);
+
+        if (activePartners && activePartners.length > 0) {
+          if (isLunchSlot && !activePartners.some((p) => p.lunch_slot_active !== false)) {
             return res.status(400).json({
               success: false,
-              message: 'The selected time slot is currently unavailable. The owner has stopped taking orders. Please try another slot or come tomorrow.',
-              error_code: 'SLOT_UNAVAILABLE'
+              message: 'The selected time slot is currently unavailable. Please try another slot.',
+              error_code: 'SLOT_UNAVAILABLE',
+            });
+          }
+          if (isEveningSlot && !activePartners.some((p) => p.evening_slot_active !== false)) {
+            return res.status(400).json({
+              success: false,
+              message: 'The selected time slot is currently unavailable. Please try another slot.',
+              error_code: 'SLOT_UNAVAILABLE',
             });
           }
         }
-
-        if (isEveningSlot) {
-          const anyPartnerHasEvening = activePartners.some(p => p.evening_slot_active !== false);
-          if (!anyPartnerHasEvening) {
-            return res.status(400).json({
-              success: false,
-              message: 'The selected time slot is currently unavailable. The owner has stopped taking orders. Please try another slot or come tomorrow.',
-              error_code: 'SLOT_UNAVAILABLE'
-            });
-          }
-        }
+      } catch (slotError) {
+        console.error('Error checking slot availability:', slotError);
       }
-    } catch (slotError) {
-      console.error('Error checking slot availability:', slotError);
-      // Continue with order if slot check fails (fail-open for availability)
     }
 
     // ========================================================================
     // VALIDATION: Check room delivery availability per slot
     // ========================================================================
     if (deliveryType === 'room') {
+      if (isLunchSlot && vendorSettings?.lunch_room_delivery_active === false) {
+        return res.status(400).json({
+          success: false,
+          message: 'Room delivery is unavailable for the lunch slot at this restaurant.',
+          error_code: 'ROOM_DELIVERY_UNAVAILABLE',
+        });
+      }
+      if (isEveningSlot && vendorSettings?.evening_room_delivery_active === false) {
+        return res.status(400).json({
+          success: false,
+          message: 'Room delivery is unavailable for the evening slot at this restaurant.',
+          error_code: 'ROOM_DELIVERY_UNAVAILABLE',
+        });
+      }
+
       try {
         const { data: activePartners } = await supabase
           .from('partners')
@@ -2664,7 +2728,6 @@ app.post('/api/payment/create-order', async (req, res) => {
           .eq('active', true);
 
         if (activePartners && activePartners.length > 0) {
-          const isLunchSlot = deliverySlot === DELIVERY_SLOTS.SLOT_12_2;
           if (isLunchSlot) {
             const anyHasLunchRoom = activePartners.some(p => p.lunch_room_delivery_active !== false);
             if (!anyHasLunchRoom) {
@@ -2693,20 +2756,22 @@ app.post('/api/payment/create-order', async (req, res) => {
     // ========================================================================
     // VALIDATION: Check stock toggles (fast foods / biryani)
     // ========================================================================
-    let stockFastFoodsActive = true;
-    let stockBiryaniActive = true;
-    try {
-      const { data: activePartners } = await supabase
-        .from('partners')
-        .select('fast_foods_active, biryani_active')
-        .eq('active', true);
+    let stockFastFoodsActive = vendorSettings?.fast_foods_active !== false;
+    let stockBiryaniActive = vendorSettings?.biryani_active !== false;
+    if (vendorId === vendorCatalog.DEFAULT_VENDOR_ID) {
+      try {
+        const { data: activePartners } = await supabase
+          .from('partners')
+          .select('fast_foods_active, biryani_active')
+          .eq('active', true);
 
-      if (activePartners && activePartners.length > 0) {
-        stockFastFoodsActive = activePartners.some(p => p.fast_foods_active !== false);
-        stockBiryaniActive = activePartners.some(p => p.biryani_active !== false);
+        if (activePartners && activePartners.length > 0) {
+          stockFastFoodsActive = activePartners.some((p) => p.fast_foods_active !== false);
+          stockBiryaniActive = activePartners.some((p) => p.biryani_active !== false);
+        }
+      } catch (stockErr) {
+        console.error('Error checking stock toggles:', stockErr);
       }
-    } catch (stockErr) {
-      console.error('Error checking stock toggles:', stockErr);
     }
 
     // Validate each cart item has required fields
@@ -2726,20 +2791,29 @@ app.post('/api/payment/create-order', async (req, res) => {
     let serverCalculatedTotal = 0;
     const verifiedItems = [];
 
+    console.log(`[CREATE-ORDER] Processing ${cartItems.length} cart items for vendor: ${vendorId}`);
+
     for (const cartItem of cartItems) {
+      console.log(`[CREATE-ORDER] Processing cart item:`, JSON.stringify({ id: cartItem.id, name: cartItem.name, type: cartItem.productType || cartItem.type, quantity: cartItem.quantity }));
+      
       let productData = null;
 
       // First, try to find product in server-side catalog by ID and type
-      productData = getProductFromCatalog(cartItem.id, cartItem.productType || cartItem.type);
-      
-      // If not found by ID, try by name (fallback)
+      productData = await getProductFromCatalog(
+        cartItem.id,
+        cartItem.productType || cartItem.type,
+        vendorId
+      );
+
       if (!productData && cartItem.name) {
-        productData = getProductByName(cartItem.name);
+        console.log(`[CREATE-ORDER] Product not found by ID, trying name lookup: ${cartItem.name}`);
+        productData = await getProductByName(cartItem.name, vendorId);
       }
 
       // If product still not found, reject the order
       if (!productData) {
-        console.error(`SECURITY: Product not found - ID: ${cartItem.id}, Name: ${cartItem.name}, Type: ${cartItem.productType}`);
+        console.error(`[CREATE-ORDER] SECURITY: Product not found - ID: ${cartItem.id}, Name: ${cartItem.name}, Type: ${cartItem.productType}, VendorId: ${vendorId}`);
+        console.error(`[CREATE-ORDER] Cart item full data:`, JSON.stringify(cartItem));
         return res.status(400).json({ 
           success: false, 
           message: `Product "${cartItem.name || cartItem.id}" not found in catalog. Please refresh your cart.` 
@@ -2770,13 +2844,69 @@ app.post('/api/payment/create-order', async (req, res) => {
       verifiedItems.push({
         id: productData.id,
         name: productData.name,
-        price: serverPrice, // FROM SERVER CATALOG
+        price: serverPrice,
         quantity: quantity,
         total: itemTotal,
         productType: cartItem.productType || productData.type || 'fastfood',
         image: productData.image || cartItem.image,
-        type: cartItem.type || productData.type
+        type: cartItem.type || productData.type,
+        vendorId,
       });
+    }
+
+    // ========================================================================
+    // AVAILABILITY GATING: Check restaurant open/closed and item stock
+    // Validates: Requirements 10.3, 10.4, 10.5, 6.5
+    // ========================================================================
+    {
+      // Look up menu items from the database by name to determine restaurant_id and in_stock
+      const itemNames = verifiedItems.map(item => item.name);
+      const { data: dbMenuItems, error: menuLookupError } = await supabase
+        .from('menu_items')
+        .select('id, name, restaurant_id, in_stock')
+        .in('name', itemNames);
+
+      // Only enforce gating if menu_items exist in the new restaurants system
+      if (!menuLookupError && dbMenuItems && dbMenuItems.length > 0) {
+        // Determine the restaurant_id from items
+        const restaurantIds = [...new Set(dbMenuItems.map(mi => mi.restaurant_id).filter(Boolean))];
+
+        if (restaurantIds.length === 1) {
+          const restaurantId = restaurantIds[0];
+
+          // Check restaurant availability
+          const { data: restaurant, error: restError } = await supabase
+            .from('restaurants')
+            .select('id, restaurant_available')
+            .eq('id', restaurantId)
+            .single();
+
+          if (!restError && restaurant && restaurant.restaurant_available === false) {
+            return res.status(409).json({
+              success: false,
+              error: 'Conflict',
+              message: 'Restaurant is currently closed'
+            });
+          }
+        }
+
+        // Check in_stock for each line item
+        const outOfStockItems = [];
+        for (const verifiedItem of verifiedItems) {
+          const dbItem = dbMenuItems.find(mi => mi.name === verifiedItem.name);
+          if (dbItem && dbItem.in_stock === false) {
+            outOfStockItems.push(dbItem.name);
+          }
+        }
+
+        if (outOfStockItems.length > 0) {
+          return res.status(409).json({
+            success: false,
+            error: 'Conflict',
+            message: `Items unavailable: ${outOfStockItems.join(', ')}`
+          });
+        }
+      }
     }
 
     // ========================================================================
@@ -2882,6 +3012,20 @@ app.post('/api/payment/create-order', async (req, res) => {
     }
 
     // ========================================================================
+    // RESOLVE RESTAURANT ID from line items (single-restaurant constraint)
+    // ========================================================================
+    const { restaurantId: resolvedRestaurantId, error: restaurantError } =
+      await resolveRestaurantFromItems(verifiedItems);
+
+    if (restaurantError) {
+      return res.status(400).json({
+        success: false,
+        error: 'Bad Request',
+        message: restaurantError
+      });
+    }
+
+    // ========================================================================
     // CREATE RAZORPAY ORDER with server-calculated amount
     // ========================================================================
     const receiptId = `rcpt_${Date.now()}_${Math.random().toString(36).substring(7)}`;
@@ -2905,12 +3049,26 @@ app.post('/api/payment/create-order', async (req, res) => {
     const razorpayOrder = await razorpay.orders.create(razorpayOptions);
 
     // ========================================================================
+    // LOOK UP RESTAURANT NAME for vendor attribution in orders
+    // ========================================================================
+    let resolvedVendorName = null;
+    if (resolvedRestaurantId) {
+      const { data: restaurantRow } = await supabase
+        .from('restaurants')
+        .select('name')
+        .eq('id', resolvedRestaurantId)
+        .single();
+      resolvedVendorName = restaurantRow?.name || null;
+    }
+
+    // ========================================================================
     // STORE PENDING ORDER for verification during payment callback
     // ========================================================================
     const { data: pendingOrder, error: pendingError } = await supabase
       .from('pending_orders')
       .upsert({
         razorpay_order_id: razorpayOrder.id,
+        vendor_id: vendorId,
         customer_id: customerId || null,
         items: JSON.stringify(verifiedItems),
         original_amount: serverCalculatedTotal,
@@ -2924,6 +3082,8 @@ app.post('/api/payment/create-order', async (req, res) => {
         hostel_name: deliveryType === 'room' ? hostelName : null,
         room_number: deliveryType === 'room' && hostelType === 'boys' ? roomNumber : null,
         room_delivery_charge: serverRoomDeliveryCharge,
+        restaurant_id: resolvedRestaurantId || null,
+        vendor_name: resolvedVendorName,
         status: 'pending',
         created_at: new Date().toISOString(),
         expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min expiry
@@ -3071,6 +3231,25 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     // Ensure items is properly formatted (handle both array and string)
     const itemsData = typeof items === 'string' ? items : JSON.stringify(items);
 
+    // ========================================================================
+    // RESOLVE RESTAURANT ID from line items (single-restaurant constraint)
+    // ========================================================================
+    const parsedItemsForResolver = typeof items === 'string' ? JSON.parse(items) : items;
+    const { restaurantId: resolvedRestaurantId, error: restaurantError } =
+      await resolveRestaurantFromItems(parsedItemsForResolver);
+
+    if (restaurantError) {
+      return res.status(400).json({
+        success: false,
+        error: 'Bad Request',
+        message: restaurantError
+      });
+    }
+
+    // Determine status and delivery_type for hostel delivery orders
+    const deliveryType = req.body.delivery_type || req.body.deliveryType || 'normal';
+    const { status: resolvedStatus, deliveryType: resolvedDeliveryType } =
+      resolveOrderStatusAndDeliveryType(deliveryType, status || 'placed');
 
     // Insert order into database
     const { data, error } = await supabase
@@ -3083,13 +3262,15 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
         customer_college,
         items: itemsData,
         total_amount,
-        status: status || 'placed',
+        status: resolvedStatus,
         order_date: order_date || new Date().toISOString(),
         placed_at: new Date().toISOString(),
         payment_id: payment_id || null,
         payment_method: payment_method || null,
         delivery_slot: delivery_slot || null,
         delivery_date: delivery_date || null,
+        delivery_type: resolvedDeliveryType,
+        restaurant_id: resolvedRestaurantId || null,
       }])
       .select()
       .single();
@@ -3623,6 +3804,15 @@ app.get('/', (req, res) => {
     }
   });
 });
+
+// ─── Partner Orders Router ─────────────────────────────────────────────────
+app.use('/api/partner/orders', partnerOrdersRouter);
+
+// ─── Restaurant Portal Router ──────────────────────────────────────────────
+app.use('/api/restaurant-portal', restaurantPortalRouter);
+
+// ─── Admin Restaurants Router ──────────────────────────────────────────────
+app.use('/api/admin/restaurants', adminRestaurantsRouter);
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

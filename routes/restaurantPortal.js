@@ -7,10 +7,13 @@
  */
 const express = require('express');
 const bcrypt = require('bcryptjs');
+const { sendStatusUpdateEmail } = require('../lib/emailService');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole, extractRestaurantId } = require('../middleware/auth');
 const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = require('../lib/orderSerializer');
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
+
+
 
 const router = express.Router();
 
@@ -493,9 +496,9 @@ router.get('/profile', authenticateToken, requireRole('restaurant_owner'), extra
  * PUT /orders/:orderId/status
  * Requires restaurant_owner role.
  * Advances an order's status through the restaurant-owner allowed transitions.
- * Allowed transitions: pending→accepted, accepted→preparing, preparing→ready_for_pickup, pending→cancelled
- * Rejects transitions to delivery partner statuses (picked_up, out_for_delivery, delivered) with 403.
- * Rejects invalid transitions with 409 naming the disallowed transition.
+ * Uses the SAME workflow as the Partner Panel:
+ *   pending → taken, placed → taken, taken → out_for_delivery, out_for_delivery → delivered
+ * Also allows cancellation from pending or placed.
  * On success: updates status and sets corresponding timestamp.
  *
  * Validates: Requirements 8.1, 8.2, 8.3, 8.4, 8.5
@@ -515,7 +518,7 @@ router.put(
       // Fetch the order by id
       const { data: order, error: fetchError } = await supabase
         .from('orders')
-        .select('id, status, restaurant_id, accepted_at, preparing_at, ready_for_pickup_at')
+        .select('id, status, restaurant_id, customer_name, customer_email, accepted_at, preparing_at, ready_for_pickup_at')
         .eq('id', orderId)
         .single();
 
@@ -536,21 +539,13 @@ router.put(
         });
       }
 
-      // Reject transitions to delivery partner statuses
-      const deliveryPartnerStatuses = ['picked_up', 'out_for_delivery', 'delivered'];
-      if (deliveryPartnerStatuses.includes(targetStatus)) {
-        return res.status(403).json({
-          success: false,
-          error: 'Forbidden',
-          message: 'Cannot transition to delivery partner statuses'
-        });
-      }
-
-      // Define allowed transitions for restaurant owner
+      // Define allowed transitions for restaurant owner — same as partner panel workflow.
+      // Both 'pending' (room delivery) and 'placed' (normal delivery) are valid start states.
       const allowedTransitions = {
-        pending: ['accepted', 'cancelled'],
-        accepted: ['preparing'],
-        preparing: ['ready_for_pickup']
+        pending: ['taken', 'cancelled'],
+        placed: ['taken', 'cancelled'],
+        taken: ['out_for_delivery'],
+        out_for_delivery: ['delivered'],
       };
 
       const currentStatus = order.status;
@@ -570,12 +565,12 @@ router.put(
 
       // Set timestamp based on target status
       const now = new Date().toISOString();
-      if (targetStatus === 'accepted') {
-        updateObj.accepted_at = now;
-      } else if (targetStatus === 'preparing') {
-        updateObj.preparing_at = now;
-      } else if (targetStatus === 'ready_for_pickup') {
-        updateObj.ready_for_pickup_at = now;
+      if (targetStatus === 'taken') {
+        updateObj.taken_at = now;
+      } else if (targetStatus === 'out_for_delivery') {
+        updateObj.out_for_delivery_at = now;
+      } else if (targetStatus === 'delivered') {
+        updateObj.delivered_at = now;
       }
 
       // Update the order
@@ -583,7 +578,7 @@ router.put(
         .from('orders')
         .update(updateObj)
         .eq('id', orderId)
-        .select('id, status, accepted_at, preparing_at, ready_for_pickup_at')
+        .select('id, status, customer_name, customer_email, taken_at, out_for_delivery_at, delivered_at')
         .single();
 
       if (updateError) {
@@ -595,14 +590,25 @@ router.put(
         });
       }
 
+      // Send email notifications (non-blocking) via centralized emailService
+      // Note: Fire-and-forget; don't await or .catch() to keep response fast
+      sendStatusUpdateEmail(
+        { id: orderId, customer_name: order.customer_name, customer_email: order.customer_email },
+        targetStatus
+      ).then(() => {
+        console.log('[RestaurantPortal] Status email sent successfully for order:', orderId);
+      }).catch(e => {
+        console.error('[RestaurantPortal] Status email failed for order', orderId + ':', e.message);
+      });
+
       return res.status(200).json({
         success: true,
         order: {
           id: updatedOrder.id,
           status: updatedOrder.status,
-          accepted_at: updatedOrder.accepted_at,
-          preparing_at: updatedOrder.preparing_at,
-          ready_for_pickup_at: updatedOrder.ready_for_pickup_at
+          taken_at: updatedOrder.taken_at,
+          out_for_delivery_at: updatedOrder.out_for_delivery_at,
+          delivered_at: updatedOrder.delivered_at
         }
       });
     } catch (err) {
@@ -619,8 +625,10 @@ router.put(
 /**
  * GET /orders
  * Requires restaurant_owner role.
- * Returns hostel-delivery orders for the authenticated owner's restaurant,
+ * Returns orders for the authenticated owner's restaurant,
  * sorted by created_at descending, with all monetary fields stripped.
+ * For normal delivery: restaurant-only orders.
+ * For room delivery: visible to both restaurant and partner panels.
  *
  * Validates: Requirements 7.1, 7.2, 7.3, 7.5
  */
@@ -629,7 +637,7 @@ router.get('/orders', authenticateToken, requireRole('restaurant_owner'), extrac
     const supabase = getSupabase();
     const { data: orders, error } = await supabase
       .from('orders')
-      .select('id, customer_name, room_number, items, status, delivery_type, created_at, accepted_at, preparing_at, ready_for_pickup_at')
+      .select('id, customer_name, customer_phone, customer_college, room_number, hostel_name, hostel_type, items, status, delivery_type, delivery_slot, delivery_date, created_at, taken_at, out_for_delivery_at, delivered_at')
       .eq('restaurant_id', req.restaurantId)
       .order('created_at', { ascending: false });
 

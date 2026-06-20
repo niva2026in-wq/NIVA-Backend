@@ -4,13 +4,13 @@ const compression = require('compression');
 const dotenv = require('dotenv');
 const bodyParser = require('body-parser');
 const { createClient } = require('@supabase/supabase-js');
-const nodemailer = require('nodemailer');
 const Razorpay = require('razorpay');
 const { handleRazorpayWebhook } = require('./lib/paymentWebhookHandler');
 const { handlePaymentVerify } = require('./lib/paymentVerifyHandler');
 const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
 const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
+const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
 const vendorCatalog = require('./lib/vendorCatalog');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
@@ -368,10 +368,11 @@ app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
 // ========================================
 const DELIVERY_SLOTS = {
   SLOT_12_2: '12:00 PM - 2:00 PM',
-  SLOT_630_9: '6:30 PM - 9:00 PM'
+  SLOT_630_9: '6:30 PM - 9:00 PM',
+  INSTANT: 'Instant Delivery'
 };
 
-const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9];
+const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9, DELIVERY_SLOTS.INSTANT];
 
 /**
  * Validate delivery slot.
@@ -598,14 +599,17 @@ const requireOwnOrder = async (req, res, next) => {
   }
 };
 
-// Email Transporter
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS
-  }
-});
+// Email Credentials Validation
+// Validate email credentials at startup before server starts
+console.log('Initializing Email Service...');
+try {
+  validateEmailCredentials();
+  console.log('✓ Email credentials validated');
+} catch (error) {
+  console.error('CRITICAL: Email configuration failed:', error.message);
+  console.error('  → Check EMAIL_USER and EMAIL_PASS in .env');
+  process.exit(1);
+}
 
 // Razorpay Instance
 // Always use the keys from .env — do NOT auto-swap to test keys based on hostname.
@@ -1154,6 +1158,7 @@ async function sendEmailsToAll(templateType, orderData) {
   const partnerEmail = process.env.PARTNER_EMAIL;
   
   const templates = emailTemplates[templateType];
+  const transporter = getTransporter();
   
   try {
     // Send to customer
@@ -1399,6 +1404,7 @@ app.post('/api/admin/send-otp', async (req, res) => {
     if (error) throw error;
     
     // Send OTP via Email
+    const transporter = getTransporter();
     await transporter.sendMail({
       from: process.env.EMAIL_USER,
       to: email,
@@ -1867,12 +1873,17 @@ app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'ad
 
 // Get partner orders (NEW)
 // SECURITY: Protected - Only authenticated Partners/Admins can view orders
-// Only show hostel-delivery orders that are ready for pickup or in delivery pipeline
+// Partners only see ROOM delivery orders (normal delivery is restaurant-only).
 app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
   try {
-    // Filter: only room delivery orders in statuses visible to delivery partners
-    // Orders in pending, accepted, preparing are owned by restaurant and invisible to partners
-    const PARTNER_VISIBLE_STATUSES = ['ready_for_pickup', 'picked_up', 'out_for_delivery'];
+    // Partners see only room-delivery orders at actionable statuses.
+    const PARTNER_VISIBLE_STATUSES = [
+      'placed',           // room delivery order not yet taken
+      'pending',          // room delivery order not yet taken (alternate initial state)
+      'taken',            // partner has taken the order
+      'out_for_delivery', // partner en route
+      'delivered'         // completed
+    ];
 
     const { data, error } = await supabase
       .from('orders')
@@ -1892,7 +1903,7 @@ app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'
       return { ...order, items };
     });
 
-    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} orders (filtered: delivery_type=room, status in [${PARTNER_VISIBLE_STATUSES.join(', ')}])`);
+    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} room-delivery orders`);
     res.json({ success: true, orders: parsedOrders });
   } catch (error) {
     console.error('Error fetching partner orders:', error);
@@ -2222,6 +2233,7 @@ app.put('/api/partner/delivery/:id/status', authenticateToken, requireRole('part
     // Send email notification to customer
     const customer = data.orders?.customers;
     if (customer && customer.email && status === 'delivered') {
+      const transporter = getTransporter();
       await transporter.sendMail({
         from: process.env.EMAIL_USER,
         to: customer.email,
@@ -2435,6 +2447,8 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
           hostel_type: hostelTypeNormalized,
           hostel_name: hostelName,
           room_number: roomNumber || null,
+          number_of_packets: parseInt(numberOfPackets),
+          vendor_platform: vendorPlatform,
           room_delivery_charge: serverCharge,
           order_id: orderId || null,
           cod_tax: codTax,
@@ -2555,6 +2569,7 @@ app.post('/api/payment/create-order', async (req, res) => {
       customerId,
       deliverySlot,
       deliveryDate,
+      deliveryMode,
       deliveryType,
       hostelType,
       hostelName,
@@ -3077,6 +3092,7 @@ app.post('/api/payment/create-order', async (req, res) => {
         coupon_code: appliedCoupon?.code || null,
         delivery_slot: deliverySlot,
         delivery_date: deliveryDate,
+        delivery_mode: deliveryMode || null,
         delivery_type: deliveryType || 'normal',
         hostel_type: deliveryType === 'room' ? hostelType : null,
         hostel_name: deliveryType === 'room' ? hostelName : null,
@@ -3348,12 +3364,26 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       return res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
     }
 
-    // Parse JSON fields
+    // Parse JSON fields and add a normalized display label
+    const STATUS_DISPLAY = {
+      placed: 'Pending',
+      pending: 'Pending',
+      accepted: 'Accepted',
+      preparing: 'Being Prepared',
+      ready_for_pickup: 'Ready for Pickup',
+      taken: 'Accepted',
+      picked_up: 'Out for Delivery',
+      out_for_delivery: 'Out for Delivery',
+      delivered: 'Delivered',
+      cancelled: 'Cancelled'
+    };
+
     const parsedOrders = (data || []).map(order => {
       const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
       return {
         ...order,
-        items
+        items,
+        status_display: STATUS_DISPLAY[order.status] || order.status
       };
     });
 

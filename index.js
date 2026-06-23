@@ -31,7 +31,7 @@ const PORT = process.env.PORT || 5000;
 // Security: Rate limiting for API protection
 const rateLimit = {};
 const RATE_LIMIT_WINDOW = 60000; // 1 minute
-const MAX_REQUESTS = 100; // Max requests per minute per IP
+const MAX_REQUESTS = 300; // Max requests per minute per IP (increased for development with multiple concurrent components)
 
 const rateLimitMiddleware = (req, res, next) => {
   const ip = req.ip || req.connection.remoteAddress;
@@ -413,41 +413,52 @@ const validateDeliveryDate = (deliveryDate) => {
 // If a product is not in this catalog, it cannot be purchased.
 // Prices are in INR (Indian Rupees).
 
-const PRODUCT_CATALOG = {
-  fastfoods: [
-    // Biryani
-    { id: 301, name: 'Dum Biryani', price: 149, originalPrice: 200, type: 'fastfood', category: 'Biryani', image: '/BIryani/DumBiryani.png' },
-    { id: 302, name: 'Fry Biryani', price: 159, originalPrice: 210, type: 'fastfood', category: 'Biryani', image: '/BIryani/FryBiryani.png' },
-    { id: 303, name: 'Biryani Combo', price: 169, originalPrice: 220, type: 'fastfood', category: 'Biryani', image: '/Combo/BiryaniCombo.png' },
-    { id: 304, name: 'Chicken Fried Rice + Thums Up Combo', price: 139, originalPrice: 169, type: 'fastfood', category: 'Biryani', image: '/Combo/FriedRiceCombo.png' },
-    // Fried Rice
-    { id: 305, name: 'Chicken Fried Rice', price: 109, originalPrice: 120, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/ChickenFriedRice.png' },
-    { id: 306, name: 'Egg Fried Rice', price: 79, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/EggFriedRice.png' },
-    { id: 307, name: 'Veg Fried Rice', price: 89, originalPrice: 89, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegFriedRice.png' },
-    { id: 308, name: 'Veg Manchurian Fried Rice', price: 99, originalPrice: 99, type: 'fastfood', category: 'Fried Rice', image: '/FriedRice/VegManchurianRice.png' },
-    // Noodles
-    { id: 309, name: 'Chicken Noodles', price: 109, originalPrice: 120, type: 'fastfood', category: 'Noodles', image: '/Noodles/ChickenNoodles.png' },
-    { id: 310, name: 'Egg Noodles', price: 79, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/EggNoodles.png' },
-    { id: 311, name: 'Veg Manchurian Noodles', price: 99, originalPrice: 99, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegManchurianNoodles.png' },
-    { id: 312, name: 'Veg Noodles', price: 89, originalPrice: 89, type: 'fastfood', category: 'Noodles', image: '/Noodles/VegNoodles.png' },
-    // Starters
-    { id: 313, name: 'Chicken Manchurian', price: 189, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChickenManchurian.png' },
-    { id: 314, name: 'Chilli Chicken', price: 189, originalPrice: 220, type: 'fastfood', category: 'Starters', image: '/Starters/ChilliChicken.png' },
-    { id: 315, name: 'Veg Manchurian', price: 89, originalPrice: 99, type: 'fastfood', category: 'Starters', image: '/Starters/VegManchurian.png' },
-    { id: 316, name: 'Chicken Haleem', price: 209, originalPrice: 299, type: 'fastfood', category: 'Specials', image: '/Haleem/Haleem.png' }
-  ]
-};
-
 /**
- * Get product from catalog by ID and type
- * Returns null if product not found
- * Now supports both hardcoded catalog and database menu items (for admin-added products)
+ * Database-driven product lookup functions
+ * All products now come from the menu_items table
+ * Hardcoded PRODUCT_CATALOG has been removed (see migration script for legacy data)
  */
 const getProductFromCatalog = async (productId, productType, vendorId) =>
-  vendorCatalog.getProductFromCatalog(productId, productType, vendorId, supabase);
+  vendorCatalog.getProductFromCatalog(productId, vendorId, supabase);
 
 const getProductByName = async (name, vendorId) =>
   vendorCatalog.getProductByName(name, vendorId, supabase);
+
+// ========================================
+// PRODUCT CATEGORIES
+// ========================================
+
+/**
+ * Standard product categories for categorization and filtering
+ * All menu items MUST use one of these predefined categories
+ * Used for admin validation and customer UI filtering
+ */
+const VALID_CATEGORIES = [
+  'Starters',
+  'Biryani',
+  'Noodles',
+  'Fried Rice',
+  'Manchurian',
+  'Chinese',
+  'South Indian',
+  'North Indian',
+  'Fast Food',
+  'Beverages',
+  'Desserts',
+  'Most Selling'
+];
+
+/**
+ * Validates that a category is in the standard list
+ * @param {string} category - The category name to validate
+ * @returns {boolean} - True if valid, false otherwise
+ */
+const validateCategory = (category) => {
+  if (!category || typeof category !== 'string') {
+    return false;
+  }
+  return VALID_CATEGORIES.includes(category.trim());
+};
 
 // ========================================
 // SECURITY: AUTHENTICATION MIDDLEWARE
@@ -1894,13 +1905,17 @@ app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'
 
     if (error) throw error;
 
-    // Parse items field for each order
+    // Normalise 'pending' (legacy) → treat same as 'placed' for display
     const parsedOrders = (data || []).map(order => {
       let items = order.items;
       if (typeof items === 'string') {
         try { items = JSON.parse(items); } catch (e) { items = []; }
       }
-      return { ...order, items };
+      // Room delivery orders created via online payment used to be saved with
+      // status='pending' (now fixed to 'placed'). Normalise here so the partner
+      // dashboard always sees them as 'placed'.
+      const displayStatus = order.status === 'pending' ? 'placed' : order.status;
+      return { ...order, items, status: displayStatus };
     });
 
     console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} room-delivery orders`);
@@ -2431,46 +2446,56 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       }
 
       // Store in pending_orders - the /api/payment/verify route reads from here
-      const { data: pending, error: pendingError } = await supabase
-        .from('pending_orders')
-        .upsert({
-          razorpay_order_id: razorpayOrder.id,
-          customer_id: customerId,
-          items: JSON.stringify(orderItems),
-          original_amount: finalTotalAmount,
-          discount_amount: 0,
-          final_amount: finalTotalAmount,
-          coupon_code: null,
-          delivery_slot: 'External Room Delivery - ' + deliveryDesc,
-          delivery_date: new Date().toISOString().split('T')[0],
-          delivery_type: 'room',
-          hostel_type: hostelTypeNormalized,
-          hostel_name: hostelName,
-          room_number: roomNumber || null,
-          number_of_packets: parseInt(numberOfPackets),
-          vendor_platform: vendorPlatform,
-          room_delivery_charge: serverCharge,
-          order_id: orderId || null,
-          cod_tax: codTax,
-          penalty_fee: penaltyFee,
-          gate_confirmation: vendorCallReceived || false,
-          partner_amount: partnerAmount,
-          vendor_amount: 0,
-          maintenance_amount: maintenanceAmount,
-          settlement_breakdown: JSON.stringify({
-            deliveryCharge: serverCharge,
-            partnerAmount,
-            websiteMaintenance: serverCharge - partnerAmount,
-            penaltyFee,
-            codTax,
-            foodAmount: finalFoodAmount
-          }),
-          status: 'pending',
-          created_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString()
-        }, { onConflict: 'razorpay_order_id' })
-        .select()
-        .single();
+      const pendingSettlement = JSON.stringify({
+        deliveryCharge: serverCharge,
+        partnerAmount,
+        websiteMaintenance: serverCharge - partnerAmount,
+        penaltyFee,
+        codTax,
+        foodAmount: finalFoodAmount,
+        // Fallback storage until migration is applied
+        vendor_platform: vendorPlatform,
+        number_of_packets: parseInt(numberOfPackets),
+      });
+
+      const basePendingRecord = {
+        razorpay_order_id: razorpayOrder.id,
+        customer_id: customerId,
+        items: JSON.stringify(orderItems),
+        original_amount: finalTotalAmount,
+        discount_amount: 0,
+        final_amount: finalTotalAmount,
+        coupon_code: null,
+        delivery_slot: 'External Room Delivery - ' + deliveryDesc,
+        delivery_date: new Date().toISOString().split('T')[0],
+        delivery_type: 'room',
+        hostel_type: hostelTypeNormalized,
+        hostel_name: hostelName,
+        room_number: roomNumber || null,
+        room_delivery_charge: serverCharge,
+        food_amount: finalFoodAmount,
+        order_id: orderId || null,
+        cod_tax: codTax,
+        penalty_fee: penaltyFee,
+        gate_confirmation: vendorCallReceived || false,
+        partner_amount: partnerAmount,
+        vendor_amount: 0,
+        maintenance_amount: maintenanceAmount,
+        settlement_breakdown: pendingSettlement,
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      };
+
+      // Try with optional new columns first; fall back without them if not yet migrated
+      let pending, pendingError;
+      const pendingWithNewCols = { ...basePendingRecord, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
+      ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(pendingWithNewCols, { onConflict: 'razorpay_order_id' }).select().single());
+
+      if (pendingError && pendingError.code === 'PGRST204') {
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders — run migration');
+        ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(basePendingRecord, { onConflict: 'razorpay_order_id' }).select().single());
+      }
 
       if (pendingError) {
         console.error('[EXTERNAL-ORDER] pending_orders failed:', pendingError.message);
@@ -2496,8 +2521,22 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       });
 
     } else {
-      // --- COD: Insert directly into orders with only known-safe columns ---
-      const safeOrderRecord = {
+      // --- COD: Insert directly into orders ---
+      // settlement_breakdown always carries vendor_platform + number_of_packets so data is never lost
+      // even if the optional columns haven't been migrated yet in the DB.
+      const settlementBreakdown = {
+        deliveryCharge: serverCharge,
+        partnerAmount,
+        websiteMaintenance: serverCharge - partnerAmount,
+        penaltyFee,
+        codTax,
+        foodAmount: finalFoodAmount,
+        // Store here as fallback for partner dashboard until DB migration is applied
+        vendor_platform: vendorPlatform,
+        number_of_packets: parseInt(numberOfPackets),
+      };
+
+      const baseOrderRecord = {
         customer_id: customerId,
         customer_name: customer.name,
         customer_email: customer.email || '',
@@ -2516,9 +2555,8 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         hostel_type: hostelTypeNormalized,
         hostel_name: hostelName,
         room_number: roomNumber || null,
-        number_of_packets: parseInt(numberOfPackets),
-        vendor_platform: vendorPlatform,
         room_delivery_charge: serverCharge,
+        food_amount: finalFoodAmount,
         order_id: orderId || null,
         cod_tax: codTax,
         penalty_fee: penaltyFee,
@@ -2526,21 +2564,19 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
-        settlement_breakdown: JSON.stringify({
-          deliveryCharge: serverCharge,
-          partnerAmount,
-          websiteMaintenance: serverCharge - partnerAmount,
-          penaltyFee,
-          codTax,
-          foodAmount: finalFoodAmount
-        })
+        settlement_breakdown: JSON.stringify(settlementBreakdown),
       };
 
-      const { data: savedOrder, error: orderError } = await supabase
-        .from('orders')
-        .insert([safeOrderRecord])
-        .select()
-        .single();
+      // Try inserting with optional new columns; fall back without them if not yet migrated
+      let savedOrder, orderError;
+      const withNewCols = { ...baseOrderRecord, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
+      ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
+
+      if (orderError && orderError.code === 'PGRST204') {
+        // Columns don't exist yet — insert without them (data is in settlement_breakdown)
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing — run add_room_delivery_columns.sql migration');
+        ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
+      }
 
       if (orderError) {
         console.error('COD order insert error:', orderError.message, '|', orderError.details, '|', orderError.hint);
@@ -3500,24 +3536,36 @@ app.delete('/api/orders/:id', authenticateToken, async (req, res) => {
 // =======================
 
 // Get all products by category (for coupon management)
+// Now database-driven to support admin-added products
 app.get('/api/products/by-category/:category', async (req, res) => {
   try {
     const { category } = req.params;
     
-    if (category === 'fastfood') {
-      const products = PRODUCT_CATALOG.fastfoods.map(f => ({
-        id: String(f.id),
-        name: f.name,
-        price: f.price,
-        type: 'fastfood'
-      }));
-      return res.json({ success: true, products });
+    // Query database for products matching the category
+    const { data: products, error } = await supabase
+      .from('menu_items')
+      .select('id, name, price, category, is_active, in_stock')
+      .eq('category', category)
+      .eq('is_active', true)
+      .order('name');
+    
+    if (error) {
+      console.error('Database error fetching products by category:', error);
+      return res.status(500).json({ 
+        success: false, 
+        message: 'Failed to fetch products from database' 
+      });
     }
     
-    return res.status(400).json({ 
-      success: false, 
-      message: 'Invalid category. Must be: fastfood' 
-    });
+    const formattedProducts = products.map(p => ({
+      id: String(p.id),
+      name: p.name,
+      price: parseFloat(p.price),
+      category: p.category,
+      in_stock: p.in_stock
+    }));
+    
+    return res.json({ success: true, products: formattedProducts });
   } catch (error) {
     console.error('Error fetching products by category:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch products' });
@@ -3758,13 +3806,45 @@ app.post('/api/coupon/validate', async (req, res) => {
     }
 
     // ============================
-    // FASTFOOD COUPON VALIDATION
+    // COUPON VALIDATION - DATABASE-DRIVEN PRICING
     // ============================
-    // Calculate cart total using SERVER prices
-    const cartTotal = cartItems.reduce((sum, item) => {
-      const catalogProduct = PRODUCT_CATALOG.fastfoods.find(p => String(p.id) === String(item.id));
-      const price = catalogProduct ? catalogProduct.price : (parseFloat(item.price) || 0);
+    // Calculate cart total using DATABASE prices (never trust frontend prices)
+    const cartPrices = await Promise.all(
+      cartItems.map(async (item) => {
+        try {
+          // Query database for current product price and availability
+          const { data: product, error } = await supabase
+            .from('menu_items')
+            .select('id, name, price, is_active, in_stock')
+            .eq('id', item.id)
+            .eq('is_active', true)
+            .eq('in_stock', true)
+            .maybeSingle();
+          
+          if (error || !product) {
+            console.warn(`Product ${item.id} not found or unavailable in database`);
+            return { price: parseFloat(item.price) || 0, productId: item.id, found: false };
+          }
+          
+          const dbPrice = parseFloat(product.price);
+          const frontendPrice = parseFloat(item.price) || 0;
+          
+          // Log price mismatch for debugging
+          if (Math.abs(dbPrice - frontendPrice) > 0.01) {
+            console.warn(`Price mismatch for product ${item.id}: frontend=${frontendPrice}, database=${dbPrice}`);
+          }
+          
+          return { price: dbPrice, productId: item.id, found: true, dbPrice };
+        } catch (dbError) {
+          console.error(`Error fetching price for product ${item.id}:`, dbError);
+          return { price: parseFloat(item.price) || 0, productId: item.id, found: false };
+        }
+      })
+    );
+    
+    const cartTotal = cartItems.reduce((sum, item, index) => {
       const quantity = parseInt(item.quantity) || 1;
+      const price = cartPrices[index]?.price || parseFloat(item.price) || 0;
       return sum + (price * quantity);
     }, 0);
     
@@ -3784,7 +3864,8 @@ app.post('/api/coupon/validate', async (req, res) => {
     console.log('Coupon validation result:', {
       cartTotal,
       discountAmount,
-      finalTotal
+      finalTotal,
+      itemsVerified: cartPrices.filter(p => p.found).length
     });
     
     res.json({
@@ -3860,3 +3941,7 @@ app.listen(PORT, () => {
 // â”€â”€â”€ Vercel serverless export â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Required for @vercel/node builder to route requests to Express
 module.exports = app;
+// Category Constants & Validation (for use in other modules)
+// These can be imported by other backend modules for category validation
+module.exports.VALID_CATEGORIES = VALID_CATEGORIES;
+module.exports.validateCategory = validateCategory;

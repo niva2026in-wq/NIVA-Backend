@@ -303,6 +303,180 @@ function createVendorRouter({ supabase, razorpay, razorpayKeyId }) {
     }
   });
 
+  // ========================================
+  // MENU ITEM MANAGEMENT ENDPOINTS
+  // ========================================
+
+  /**
+   * POST /:vendorId/menu-items
+   * Create a new menu item for a vendor
+   * Validates: category must be in VALID_CATEGORIES
+   * Returns 400 if category is invalid with message listing valid categories
+   */
+  router.post('/:vendorId/menu-items', async (req, res) => {
+    try {
+      const { vendorId } = req.params;
+      const { name, description, category, price, is_veg, image_url } = req.body;
+
+      // Validate required fields
+      if (!name || !category) {
+        return res.status(400).json({
+          success: false,
+          message: 'Name and category are required'
+        });
+      }
+
+      // Validate category
+      const VALID_CATEGORIES = [
+        'Starters',
+        'Biryani',
+        'Noodles',
+        'Fried Rice',
+        'Manchurian',
+        'Chinese',
+        'South Indian',
+        'North Indian',
+        'Fast Food',
+        'Beverages',
+        'Desserts',
+        'Most Selling'
+      ];
+
+      const validateCategory = (cat) => {
+        if (!cat || typeof cat !== 'string') {
+          return false;
+        }
+        return VALID_CATEGORIES.includes(cat.trim());
+      };
+
+      if (!validateCategory(category)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid category. Valid categories are: ${VALID_CATEGORIES.join(', ')}`
+        });
+      }
+
+      // Insert the menu item
+      const { data: menuItem, error: insertError } = await supabase
+        .from('menu_items')
+        .insert([{
+          restaurant_id: vendorId,
+          name,
+          description: description || null,
+          category: category.trim(),
+          price: price || null,
+          is_veg: is_veg !== undefined ? is_veg : false,
+          image_url: image_url || null,
+          is_active: true,
+          in_stock: true,
+          created_at: new Date().toISOString()
+        }])
+        .select()
+        .single();
+
+      if (insertError) {
+        console.error('[MenuItems] POST insert error:', insertError.message);
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to create menu item'
+        });
+      }
+
+      res.status(201).json({ success: true, menuItem });
+    } catch (e) {
+      console.error('[MenuItems] POST error:', e.message);
+      res.status(500).json({ success: false, message: e.message });
+    }
+  });
+
+  /**
+   * PUT /:vendorId/menu-items/:itemId
+   * Update an existing menu item
+   * Validates: category must be in VALID_CATEGORIES
+   * Returns 400 if category is invalid with message listing valid categories
+   */
+  router.put('/:vendorId/menu-items/:itemId', async (req, res) => {
+    try {
+      const { vendorId, itemId } = req.params;
+      const { name, description, category, price, is_veg, image_url } = req.body;
+
+      // Validate category if provided
+      const VALID_CATEGORIES = [
+        'Starters',
+        'Biryani',
+        'Noodles',
+        'Fried Rice',
+        'Manchurian',
+        'Chinese',
+        'South Indian',
+        'North Indian',
+        'Fast Food',
+        'Beverages',
+        'Desserts',
+        'Most Selling'
+      ];
+
+      const validateCategory = (cat) => {
+        if (!cat || typeof cat !== 'string') {
+          return false;
+        }
+        return VALID_CATEGORIES.includes(cat.trim());
+      };
+
+      if (category !== undefined && !validateCategory(category)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid category. Valid categories are: ${VALID_CATEGORIES.join(', ')}`
+        });
+      }
+
+      // Build update object
+      const updateObj = {};
+      if (name !== undefined) updateObj.name = name;
+      if (description !== undefined) updateObj.description = description;
+      if (category !== undefined) updateObj.category = category.trim();
+      if (price !== undefined) updateObj.price = price;
+      if (is_veg !== undefined) updateObj.is_veg = is_veg;
+      if (image_url !== undefined) updateObj.image_url = image_url;
+      updateObj.updated_at = new Date().toISOString();
+
+      // Update the menu item
+      const { data: menuItem, error: updateError } = await supabase
+        .from('menu_items')
+        .update(updateObj)
+        .eq('id', itemId)
+        .eq('restaurant_id', vendorId)
+        .select()
+        .single();
+
+      if (updateError) {
+        if (updateError.code === 'PGRST116') {
+          return res.status(404).json({
+            success: false,
+            message: 'Menu item not found'
+          });
+        }
+        console.error('[MenuItems] PUT update error:', updateError.message);
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to update menu item'
+        });
+      }
+
+      if (!menuItem) {
+        return res.status(404).json({
+          success: false,
+          message: 'Menu item not found'
+        });
+      }
+
+      res.json({ success: true, menuItem });
+    } catch (e) {
+      console.error('[MenuItems] PUT error:', e.message);
+      res.status(500).json({ success: false, message: e.message });
+    }
+  });
+
   return router;
 }
 

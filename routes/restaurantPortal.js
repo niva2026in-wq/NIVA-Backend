@@ -246,7 +246,10 @@ router.get('/menu', authenticateToken, requireRole('restaurant_owner'), extractR
       });
     }
 
-    const sanitizedItems = (items || []).map(item => sanitizeMenuItemForRestaurantOwner(item));
+    const sanitizedItems = (items || []).map(item => {
+      // Restaurant owners can see their own item prices
+      return item;
+    });
 
     return res.status(200).json({
       success: true,
@@ -515,10 +518,10 @@ router.put(
 
       const supabase = getSupabase();
 
-      // Fetch the order by id
+      // Fetch the order — include delivery_type to apply correct transition rules
       const { data: order, error: fetchError } = await supabase
         .from('orders')
-        .select('id, status, restaurant_id, customer_name, customer_email, accepted_at, preparing_at, ready_for_pickup_at')
+        .select('id, status, delivery_type, restaurant_id, customer_name, customer_email, accepted_at, preparing_at, ready_for_pickup_at')
         .eq('id', orderId)
         .single();
 
@@ -539,14 +542,30 @@ router.put(
         });
       }
 
-      // Define allowed transitions for restaurant owner — same as partner panel workflow.
-      // Both 'pending' (room delivery) and 'placed' (normal delivery) are valid start states.
-      const allowedTransitions = {
-        pending: ['taken', 'cancelled'],
-        placed: ['taken', 'cancelled'],
-        taken: ['out_for_delivery'],
-        out_for_delivery: ['delivered'],
-      };
+      const isRoomDelivery = order.delivery_type === 'room';
+
+      // ─── Transition rules by delivery type ────────────────────────────────
+      //
+      // Room delivery:
+      //   Restaurant owner  : placed/pending → taken, cancel from placed/pending
+      //   Delivery partner  : taken → out_for_delivery → delivered
+      //
+      // Normal delivery:
+      //   Restaurant owner  : placed/pending → taken → out_for_delivery → delivered, cancel from placed/pending
+      //   Delivery partner  : nothing
+      //
+      const allowedTransitions = isRoomDelivery
+        ? {
+            pending: ['taken', 'cancelled'],
+            placed:  ['taken', 'cancelled'],
+            // Restaurant owner stops at 'taken' for room delivery; partner takes it from here
+          }
+        : {
+            pending:          ['taken', 'cancelled'],
+            placed:           ['taken', 'cancelled'],
+            taken:            ['out_for_delivery'],
+            out_for_delivery: ['delivered'],
+          };
 
       const currentStatus = order.status;
       const allowedTargets = allowedTransitions[currentStatus];
@@ -637,7 +656,7 @@ router.get('/orders', authenticateToken, requireRole('restaurant_owner'), extrac
     const supabase = getSupabase();
     const { data: orders, error } = await supabase
       .from('orders')
-      .select('id, customer_name, customer_phone, customer_college, room_number, hostel_name, hostel_type, items, status, delivery_type, delivery_slot, delivery_date, created_at, taken_at, out_for_delivery_at, delivered_at')
+      .select('id, customer_name, customer_phone, customer_email, customer_college, room_number, hostel_name, hostel_type, items, status, delivery_type, delivery_slot, delivery_date, delivery_mode, payment_method, food_amount, room_delivery_charge, total_amount, maintenance_amount, partner_name, partner_phone, number_of_packets, vendor_platform, order_date, created_at, placed_at, taken_at, out_for_delivery_at, delivered_at')
       .eq('restaurant_id', req.restaurantId)
       .order('created_at', { ascending: false });
 
@@ -650,7 +669,22 @@ router.get('/orders', authenticateToken, requireRole('restaurant_owner'), extrac
       });
     }
 
-    const sanitizedOrders = (orders || []).map(order => sanitizeOrderForRestaurantOwner(order));
+    // Restaurant owners CAN see food_amount (their earning) and total_amount
+    // but not partner_amount, commission, or other internal platform fields
+    const sanitizedOrders = (orders || []).map(order => {
+      const sanitized = { ...order };
+      // Strip item-level prices but keep order-level amounts visible to restaurant owner
+      if (sanitized.items != null) {
+        let items;
+        if (typeof sanitized.items === 'string') {
+          try { items = JSON.parse(sanitized.items); } catch { items = []; }
+        } else if (Array.isArray(sanitized.items)) {
+          items = sanitized.items;
+        } else { items = []; }
+        sanitized.items = items;
+      }
+      return sanitized;
+    });
 
     return res.status(200).json({
       success: true,

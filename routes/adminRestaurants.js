@@ -31,7 +31,7 @@ router.use(authenticateToken, requireRole('admin'));
  */
 router.post('/', async (req, res) => {
   try {
-    const { name, cuisine, location, owner_phone, owner_password, is_active, restaurant_available } = req.body;
+    const { name, cuisine, location, owner_phone, owner_password, is_active, restaurant_available, image_url } = req.body;
 
     // Basic validation
     if (!name) {
@@ -83,13 +83,14 @@ router.post('/', async (req, res) => {
       owner_phone: owner_phone || null,
       owner_password_hash,
       is_active: is_active !== undefined ? is_active : true,
-      restaurant_available: restaurant_available !== undefined ? restaurant_available : true
+      restaurant_available: restaurant_available !== undefined ? restaurant_available : true,
+      image_url: image_url || null,
     };
 
     const { data: restaurant, error: insertError } = await supabase
       .from('restaurants')
       .insert([insertObj])
-      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available')
+      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url')
       .single();
 
     if (insertError) {
@@ -129,7 +130,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { owner_phone, restaurant_available, is_active } = req.body;
+    const { owner_phone, restaurant_available, is_active, image_url } = req.body;
 
     const supabase = getSupabase();
 
@@ -170,6 +171,10 @@ router.put('/:id', async (req, res) => {
     if (is_active !== undefined) {
       updateObj.is_active = is_active;
     }
+    // image_url: allow explicit null (to clear) or a string URL
+    if (image_url !== undefined) {
+      updateObj.image_url = image_url || null;
+    }
 
     // If no fields to update, return 400
     if (Object.keys(updateObj).length === 0) {
@@ -185,7 +190,7 @@ router.put('/:id', async (req, res) => {
       .from('restaurants')
       .update(updateObj)
       .eq('id', id)
-      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available')
+      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url')
       .single();
 
     if (updateError) {
@@ -222,7 +227,8 @@ router.put('/:id', async (req, res) => {
         location: restaurant.location,
         owner_phone: restaurant.owner_phone,
         is_active: restaurant.is_active,
-        restaurant_available: restaurant.restaurant_available
+        restaurant_available: restaurant.restaurant_available,
+        image_url: restaurant.image_url,
       }
     });
   } catch (err) {

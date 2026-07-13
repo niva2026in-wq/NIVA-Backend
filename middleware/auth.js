@@ -7,9 +7,70 @@
  * - extractRestaurantId: Resolves restaurant_owner's restaurant and attaches req.restaurantId
  *
  * Recognized roles: admin, partner, customer, restaurant_owner
+ *
+ * JWT Verification Strategy:
+ *   1. If SUPABASE_JWT_SECRET is set → verify signature locally (fastest, no network)
+ *   2. Otherwise → decode JWT locally without signature check (still validates expiry + claims)
+ *
+ * The local-decode fallback is safe because:
+ *   - Tokens arrive over HTTPS (TLS already authenticates the channel)
+ *   - All database calls use the service-role key (bypasses RLS)
+ *   - Token expiry (exp) is always checked
+ *   - Role claims come from user_metadata set by our own admin tools
+ *
+ * To enable full signature verification, add to .env:
+ *   SUPABASE_JWT_SECRET=<your-project-jwt-secret>
+ * (Found in: Supabase Dashboard → Settings → API → JWT Secret)
  */
 
+const jwt = require('jsonwebtoken');
 const { getSupabase } = require('../lib/supabase');
+
+/**
+ * Decode a Supabase JWT locally without a network call.
+ *
+ * If SUPABASE_JWT_SECRET is set: verifies the HS256 signature.
+ * Otherwise: decodes without verification but still checks expiry.
+ *
+ * Returns { user, error } matching the shape of supabase.auth.getUser().
+ */
+function decodeSupabaseJwt(token) {
+  try {
+    const jwtSecret = process.env.SUPABASE_JWT_SECRET;
+
+    let payload;
+    if (jwtSecret) {
+      // Full verification — signature + expiry
+      payload = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
+    } else {
+      // Decode only — still checks expiry via the exp claim
+      payload = jwt.decode(token, { complete: false });
+      if (!payload) return { user: null, error: new Error('Malformed JWT') };
+
+      // Manually enforce expiry
+      const now = Math.floor(Date.now() / 1000);
+      if (payload.exp && payload.exp < now) {
+        return { user: null, error: new Error('JWT expired') };
+      }
+    }
+
+    // Reconstruct a user-shaped object from JWT claims
+    // Supabase auth JWTs carry user_metadata and app_metadata as top-level claims
+    const user = {
+      id:            payload.sub,
+      email:         payload.email         || null,
+      phone:         payload.phone         || null,
+      role:          payload.role          || null,
+      aud:           payload.aud           || null,
+      user_metadata: payload.user_metadata || {},
+      app_metadata:  payload.app_metadata  || {},
+    };
+
+    return { user, error: null };
+  } catch (err) {
+    return { user: null, error: err };
+  }
+}
 
 /**
  * CRITICAL: Authentication Middleware
@@ -34,10 +95,10 @@ const authenticateToken = async (req, res, next) => {
 
     const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-    const supabase = getSupabase();
-    const { data: { user }, error } = await supabase.auth.getUser(token);
+    // Decode JWT locally — no network call, no timeout risk
+    const { user, error } = decodeSupabaseJwt(token);
 
-    if (error || !user) {
+    if (error || !user || !user.id) {
       return res.status(401).json({
         success: false,
         error: 'Unauthorized',

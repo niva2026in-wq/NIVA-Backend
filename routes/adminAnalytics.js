@@ -1,0 +1,526 @@
+/**
+ * Admin Analytics Router
+ *
+ * Mounted at /api/admin/analytics
+ * Provides comprehensive analytics endpoints for the admin dashboard:
+ *   - Overview statistics
+ *   - College-wise analytics
+ *   - Restaurant-wise analytics
+ *   - NIVA Foods vs NIVA Deliveries comparison
+ *   - Delivery partner performance & rankings
+ *   - Restaurant performance & rankings
+ *   - Settlement management
+ */
+const express = require('express');
+const { getSupabase } = require('../lib/supabase');
+const { authenticateToken, requireRole } = require('../middleware/auth');
+
+const router = express.Router();
+
+// All routes require admin authentication
+router.use(authenticateToken, requireRole('admin'));
+
+// ─── GET /overview ──────────────────────────────────────────────────────────
+router.get('/overview', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { dateFrom, dateTo } = req.query;
+
+    let ordersQuery = supabase.from('orders').select('id, total_amount, status, delivery_type, delivery_mode, restaurant_id, created_at, delivered_at', { count: 'exact' });
+    if (dateFrom) ordersQuery = ordersQuery.gte('created_at', dateFrom);
+    if (dateTo) ordersQuery = ordersQuery.lte('created_at', dateTo);
+
+    const [ordersResult, customersResult, restaurantsResult, partnersResult] = await Promise.all([
+      ordersQuery,
+      supabase.from('customers').select('id', { count: 'exact' }),
+      supabase.from('restaurants').select('id', { count: 'exact' }).eq('is_active', true),
+      supabase.from('partners').select('id', { count: 'exact' }).eq('active', true),
+    ]);
+
+    const orders = ordersResult.data || [];
+    const totalRevenue = orders.reduce((sum, o) => sum + (parseFloat(o.total_amount) || 0), 0);
+    const deliveredOrders = orders.filter(o => o.status === 'delivered');
+    const cancelledOrders = orders.filter(o => o.status === 'cancelled');
+    const nivaFoodsOrders = orders.filter(o => !!o.restaurant_id);
+    const nivaDeliveriesOrders = orders.filter(o => !o.restaurant_id);
+
+    return res.json({
+      success: true,
+      data: {
+        totalUsers: customersResult.count || 0,
+        totalRestaurants: restaurantsResult.count || 0,
+        totalPartners: partnersResult.count || 0,
+        totalOrders: orders.length,
+        totalRevenue: Number(totalRevenue.toFixed(2)),
+        totalDelivered: deliveredOrders.length,
+        totalCancelled: cancelledOrders.length,
+        totalPending: orders.length - deliveredOrders.length - cancelledOrders.length,
+        nivaFoodsOrders: nivaFoodsOrders.length,
+        nivaDeliveriesOrders: nivaDeliveriesOrders.length,
+        nivaFoodsRevenue: Number(nivaFoodsOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0).toFixed(2)),
+        nivaDeliveriesRevenue: Number(nivaDeliveriesOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0).toFixed(2)),
+      }
+    });
+  } catch (err) {
+    console.error('[Analytics] GET /overview error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch analytics overview' });
+  }
+});
+
+// ─── GET /orders-by-date ────────────────────────────────────────────────────
+router.get('/orders-by-date', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { days = 30 } = req.query;
+    const fromDate = new Date();
+    fromDate.setDate(fromDate.getDate() - parseInt(days));
+
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('id, total_amount, status, delivery_type, restaurant_id, created_at')
+      .gte('created_at', fromDate.toISOString())
+      .order('created_at', { ascending: true });
+
+    if (error) throw error;
+
+    // Group by date
+    const byDate = {};
+    (orders || []).forEach(order => {
+      const date = order.created_at.split('T')[0];
+      if (!byDate[date]) byDate[date] = { date, orders: 0, revenue: 0, delivered: 0, cancelled: 0, nivaFoods: 0, nivaDeliveries: 0 };
+      byDate[date].orders++;
+      byDate[date].revenue += parseFloat(order.total_amount) || 0;
+      if (order.status === 'delivered') byDate[date].delivered++;
+      if (order.status === 'cancelled') byDate[date].cancelled++;
+      if (order.restaurant_id) byDate[date].nivaFoods++;
+      else byDate[date].nivaDeliveries++;
+    });
+
+    return res.json({ success: true, data: Object.values(byDate) });
+  } catch (err) {
+    console.error('[Analytics] GET /orders-by-date error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch orders by date' });
+  }
+});
+
+// ─── GET /college-stats ─────────────────────────────────────────────────────
+router.get('/college-stats', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+
+    const { data: customers, error: custErr } = await supabase
+      .from('customers')
+      .select('college');
+
+    if (custErr) throw custErr;
+
+    const { data: orders, error: ordErr } = await supabase
+      .from('orders')
+      .select('customer_college, total_amount, status, restaurant_id');
+
+    if (ordErr) throw ordErr;
+
+    // Group by college
+    const colleges = {};
+    (customers || []).forEach(c => {
+      const col = c.college || 'Unknown';
+      if (!colleges[col]) colleges[col] = { college: col, users: 0, orders: 0, revenue: 0, delivered: 0 };
+      colleges[col].users++;
+    });
+
+    (orders || []).forEach(o => {
+      const col = o.customer_college || 'Unknown';
+      if (!colleges[col]) colleges[col] = { college: col, users: 0, orders: 0, revenue: 0, delivered: 0 };
+      colleges[col].orders++;
+      colleges[col].revenue += parseFloat(o.total_amount) || 0;
+      if (o.status === 'delivered') colleges[col].delivered++;
+    });
+
+    return res.json({ success: true, data: Object.values(colleges).sort((a, b) => b.orders - a.orders) });
+  } catch (err) {
+    console.error('[Analytics] GET /college-stats error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch college stats' });
+  }
+});
+
+// ─── GET /restaurant-stats ──────────────────────────────────────────────────
+router.get('/restaurant-stats', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { restaurantId } = req.query;
+
+    const { data: restaurants, error: restErr } = await supabase
+      .from('restaurants')
+      .select('id, name, cuisine, location, is_active');
+
+    if (restErr) throw restErr;
+
+    let ordersQuery = supabase.from('orders').select('id, total_amount, status, restaurant_id, created_at, delivered_at');
+    if (restaurantId) ordersQuery = ordersQuery.eq('restaurant_id', restaurantId);
+    else ordersQuery = ordersQuery.not('restaurant_id', 'is', null);
+
+    const { data: orders, error: ordErr } = await ordersQuery;
+    if (ordErr) throw ordErr;
+
+    // Group by restaurant
+    const stats = {};
+    (restaurants || []).forEach(r => {
+      stats[r.id] = { id: r.id, name: r.name, cuisine: r.cuisine, location: r.location, isActive: r.is_active, orders: 0, revenue: 0, delivered: 0, cancelled: 0, avgOrderValue: 0 };
+    });
+
+    (orders || []).forEach(o => {
+      if (!o.restaurant_id || !stats[o.restaurant_id]) return;
+      stats[o.restaurant_id].orders++;
+      stats[o.restaurant_id].revenue += parseFloat(o.total_amount) || 0;
+      if (o.status === 'delivered') stats[o.restaurant_id].delivered++;
+      if (o.status === 'cancelled') stats[o.restaurant_id].cancelled++;
+    });
+
+    Object.values(stats).forEach(s => {
+      s.avgOrderValue = s.orders > 0 ? Number((s.revenue / s.orders).toFixed(2)) : 0;
+      s.revenue = Number(s.revenue.toFixed(2));
+    });
+
+    const result = Object.values(stats).sort((a, b) => b.revenue - a.revenue);
+    return res.json({ success: true, data: result });
+  } catch (err) {
+    console.error('[Analytics] GET /restaurant-stats error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch restaurant stats' });
+  }
+});
+
+// ─── GET /restaurant-daily/:restaurantId ────────────────────────────────────
+router.get('/restaurant-daily/:restaurantId', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { restaurantId } = req.params;
+    const { days = 30 } = req.query;
+    const fromDate = new Date();
+    fromDate.setDate(fromDate.getDate() - parseInt(days));
+
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('id, total_amount, status, created_at')
+      .eq('restaurant_id', restaurantId)
+      .gte('created_at', fromDate.toISOString())
+      .order('created_at', { ascending: true });
+
+    if (error) throw error;
+
+    const byDate = {};
+    (orders || []).forEach(o => {
+      const date = o.created_at.split('T')[0];
+      if (!byDate[date]) byDate[date] = { date, orders: 0, revenue: 0, delivered: 0, cancelled: 0 };
+      byDate[date].orders++;
+      byDate[date].revenue += parseFloat(o.total_amount) || 0;
+      if (o.status === 'delivered') byDate[date].delivered++;
+      if (o.status === 'cancelled') byDate[date].cancelled++;
+    });
+
+    return res.json({ success: true, data: Object.values(byDate) });
+  } catch (err) {
+    console.error('[Analytics] GET /restaurant-daily error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch restaurant daily stats' });
+  }
+});
+
+// ─── GET /partner-rankings ──────────────────────────────────────────────────
+router.get('/partner-rankings', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+
+    const { data: partners, error: partErr } = await supabase
+      .from('partners')
+      .select('id, name, phone, gender, is_online, active, created_at');
+
+    if (partErr) throw partErr;
+
+    const { data: orders, error: ordErr } = await supabase
+      .from('orders')
+      .select('id, total_amount, status, assigned_partner_id, partner_amount, number_of_packets, created_at, delivered_at, taken_at')
+      .not('assigned_partner_id', 'is', null);
+
+    if (ordErr) throw ordErr;
+
+    const rankings = {};
+    (partners || []).filter(p => p.active).forEach(p => {
+      rankings[p.id] = {
+        id: p.id, name: p.name, phone: p.phone, gender: p.gender,
+        isOnline: p.is_online, totalOrders: 0, deliveredOrders: 0,
+        totalEarnings: 0, avgDeliveryTime: 0, deliveryTimes: [],
+        todayOrders: 0, weekOrders: 0, monthOrders: 0,
+      };
+    });
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+    const weekStart = new Date(now.getTime() - 7 * 86400000).toISOString();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+
+    (orders || []).forEach(o => {
+      const pid = o.assigned_partner_id;
+      if (!rankings[pid]) return;
+      rankings[pid].totalOrders++;
+      if (o.status === 'delivered') {
+        rankings[pid].deliveredOrders++;
+        const earning = parseFloat(o.partner_amount) || 20;
+        rankings[pid].totalEarnings += earning;
+        if (o.delivered_at && o.taken_at) {
+          const diff = (new Date(o.delivered_at) - new Date(o.taken_at)) / 60000;
+          if (diff > 0 && diff < 300) rankings[pid].deliveryTimes.push(diff);
+        }
+      }
+      if (o.created_at >= todayStart) rankings[pid].todayOrders++;
+      if (o.created_at >= weekStart) rankings[pid].weekOrders++;
+      if (o.created_at >= monthStart) rankings[pid].monthOrders++;
+    });
+
+    Object.values(rankings).forEach(r => {
+      r.acceptanceRate = r.totalOrders > 0 ? Number(((r.deliveredOrders / r.totalOrders) * 100).toFixed(1)) : 0;
+      r.avgDeliveryTime = r.deliveryTimes.length > 0 ? Number((r.deliveryTimes.reduce((a, b) => a + b, 0) / r.deliveryTimes.length).toFixed(1)) : 0;
+      r.totalEarnings = Number(r.totalEarnings.toFixed(2));
+      delete r.deliveryTimes;
+    });
+
+    const result = Object.values(rankings).sort((a, b) => b.deliveredOrders - a.deliveredOrders);
+    return res.json({ success: true, data: result });
+  } catch (err) {
+    console.error('[Analytics] GET /partner-rankings error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch partner rankings' });
+  }
+});
+
+// ─── GET /restaurant-rankings ───────────────────────────────────────────────
+router.get('/restaurant-rankings', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+
+    const { data: restaurants, error: restErr } = await supabase
+      .from('restaurants')
+      .select('id, name, cuisine, location, is_active');
+
+    if (restErr) throw restErr;
+
+    const { data: orders, error: ordErr } = await supabase
+      .from('orders')
+      .select('id, total_amount, status, restaurant_id, created_at, taken_at, delivered_at')
+      .not('restaurant_id', 'is', null);
+
+    if (ordErr) throw ordErr;
+
+    const rankings = {};
+    (restaurants || []).filter(r => r.is_active).forEach(r => {
+      rankings[r.id] = {
+        id: r.id, name: r.name, cuisine: r.cuisine, location: r.location,
+        totalOrders: 0, deliveredOrders: 0, cancelledOrders: 0, revenue: 0,
+        avgOrderValue: 0, prepTimes: [],
+      };
+    });
+
+    (orders || []).forEach(o => {
+      if (!o.restaurant_id || !rankings[o.restaurant_id]) return;
+      const r = rankings[o.restaurant_id];
+      r.totalOrders++;
+      r.revenue += parseFloat(o.total_amount) || 0;
+      if (o.status === 'delivered') r.deliveredOrders++;
+      if (o.status === 'cancelled') r.cancelledOrders++;
+    });
+
+    Object.values(rankings).forEach(r => {
+      r.avgOrderValue = r.totalOrders > 0 ? Number((r.revenue / r.totalOrders).toFixed(2)) : 0;
+      r.revenue = Number(r.revenue.toFixed(2));
+      r.completionRate = r.totalOrders > 0 ? Number(((r.deliveredOrders / r.totalOrders) * 100).toFixed(1)) : 0;
+      delete r.prepTimes;
+    });
+
+    const result = Object.values(rankings).sort((a, b) => b.revenue - a.revenue);
+    return res.json({ success: true, data: result });
+  } catch (err) {
+    console.error('[Analytics] GET /restaurant-rankings error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch restaurant rankings' });
+  }
+});
+
+// ─── GET /comparison ────────────────────────────────────────────────────────
+router.get('/comparison', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { days = 30 } = req.query;
+    const fromDate = new Date();
+    fromDate.setDate(fromDate.getDate() - parseInt(days));
+
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('id, total_amount, status, restaurant_id, delivery_mode, created_at, delivered_at, taken_at')
+      .gte('created_at', fromDate.toISOString());
+
+    if (error) throw error;
+
+    const nivaFoods = { orders: 0, revenue: 0, delivered: 0, cancelled: 0, deliveryTimes: [] };
+    const nivaDeliveries = { orders: 0, revenue: 0, delivered: 0, cancelled: 0, deliveryTimes: [] };
+
+    (orders || []).forEach(o => {
+      const target = o.restaurant_id ? nivaFoods : nivaDeliveries;
+      target.orders++;
+      target.revenue += parseFloat(o.total_amount) || 0;
+      if (o.status === 'delivered') {
+        target.delivered++;
+        if (o.delivered_at && o.taken_at) {
+          const diff = (new Date(o.delivered_at) - new Date(o.taken_at)) / 60000;
+          if (diff > 0 && diff < 300) target.deliveryTimes.push(diff);
+        }
+      }
+      if (o.status === 'cancelled') target.cancelled++;
+    });
+
+    const formatResult = (data) => ({
+      orders: data.orders,
+      revenue: Number(data.revenue.toFixed(2)),
+      delivered: data.delivered,
+      cancelled: data.cancelled,
+      completionRate: data.orders > 0 ? Number(((data.delivered / data.orders) * 100).toFixed(1)) : 0,
+      cancellationRate: data.orders > 0 ? Number(((data.cancelled / data.orders) * 100).toFixed(1)) : 0,
+      avgDeliveryTime: data.deliveryTimes.length > 0 ? Number((data.deliveryTimes.reduce((a, b) => a + b, 0) / data.deliveryTimes.length).toFixed(1)) : 0,
+    });
+
+    return res.json({
+      success: true,
+      data: { nivaFoods: formatResult(nivaFoods), nivaDeliveries: formatResult(nivaDeliveries) }
+    });
+  } catch (err) {
+    console.error('[Analytics] GET /comparison error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch comparison data' });
+  }
+});
+
+// ─── GET /settlements ───────────────────────────────────────────────────────
+router.get('/settlements', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { type } = req.query; // 'restaurant' or 'partner'
+
+    if (type === 'partner') {
+      const { data: partners, error: pErr } = await supabase
+        .from('partners')
+        .select('id, name, phone, gender, active');
+      if (pErr) throw pErr;
+
+      const { data: orders, error: oErr } = await supabase
+        .from('orders')
+        .select('id, total_amount, partner_amount, status, assigned_partner_id, delivered_at, number_of_packets')
+        .eq('status', 'delivered')
+        .not('assigned_partner_id', 'is', null);
+      if (oErr) throw oErr;
+
+      const settlements = {};
+      (partners || []).filter(p => p.active).forEach(p => {
+        settlements[p.id] = { id: p.id, name: p.name, phone: p.phone, gender: p.gender, totalEarnings: 0, pendingSettlement: 0, settledAmount: 0, orderCount: 0 };
+      });
+
+      (orders || []).forEach(o => {
+        if (!settlements[o.assigned_partner_id]) return;
+        const earning = parseFloat(o.partner_amount) || 20;
+        settlements[o.assigned_partner_id].totalEarnings += earning;
+        settlements[o.assigned_partner_id].pendingSettlement += earning;
+        settlements[o.assigned_partner_id].orderCount++;
+      });
+
+      Object.values(settlements).forEach(s => {
+        s.totalEarnings = Number(s.totalEarnings.toFixed(2));
+        s.pendingSettlement = Number(s.pendingSettlement.toFixed(2));
+      });
+
+      return res.json({ success: true, data: Object.values(settlements).sort((a, b) => b.totalEarnings - a.totalEarnings) });
+    }
+
+    // Restaurant settlements
+    const { data: restaurants, error: rErr } = await supabase
+      .from('restaurants')
+      .select('id, name, cuisine, location, is_active');
+    if (rErr) throw rErr;
+
+    const { data: orders, error: oErr } = await supabase
+      .from('orders')
+      .select('id, total_amount, food_amount, status, restaurant_id, delivered_at')
+      .eq('status', 'delivered')
+      .not('restaurant_id', 'is', null);
+    if (oErr) throw oErr;
+
+    const settlements = {};
+    (restaurants || []).forEach(r => {
+      settlements[r.id] = { id: r.id, name: r.name, cuisine: r.cuisine, isActive: r.is_active, totalEarnings: 0, pendingSettlement: 0, settledAmount: 0, orderCount: 0 };
+    });
+
+    (orders || []).forEach(o => {
+      if (!o.restaurant_id || !settlements[o.restaurant_id]) return;
+      const earning = parseFloat(o.food_amount) || parseFloat(o.total_amount) || 0;
+      settlements[o.restaurant_id].totalEarnings += earning;
+      settlements[o.restaurant_id].pendingSettlement += earning;
+      settlements[o.restaurant_id].orderCount++;
+    });
+
+    Object.values(settlements).forEach(s => {
+      s.totalEarnings = Number(s.totalEarnings.toFixed(2));
+      s.pendingSettlement = Number(s.pendingSettlement.toFixed(2));
+    });
+
+    return res.json({ success: true, data: Object.values(settlements).sort((a, b) => b.totalEarnings - a.totalEarnings) });
+  } catch (err) {
+    console.error('[Analytics] GET /settlements error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch settlements' });
+  }
+});
+
+// ─── GET /orders-search ─────────────────────────────────────────────────────
+router.get('/orders-search', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { q, status, deliveryType, limit = 50, offset = 0 } = req.query;
+
+    let query = supabase
+      .from('orders')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(parseInt(offset), parseInt(offset) + parseInt(limit) - 1);
+
+    if (status && status !== 'all') query = query.eq('status', status);
+    if (deliveryType && deliveryType !== 'all') query = query.eq('delivery_type', deliveryType);
+
+    if (q) {
+      // Search across multiple fields using OR
+      query = query.or(`customer_name.ilike.%${q}%,customer_phone.ilike.%${q}%,partner_name.ilike.%${q}%,payment_id.ilike.%${q}%,id.ilike.%${q}%`);
+    }
+
+    const { data: orders, error } = await query;
+    if (error) throw error;
+
+    // Enrich orders with restaurant name if they have a restaurant_id
+    const enrichedOrders = orders || [];
+    const restaurantIds = [...new Set(enrichedOrders.filter(o => o.restaurant_id).map(o => o.restaurant_id))];
+    
+    if (restaurantIds.length > 0) {
+      const { data: restaurants } = await supabase
+        .from('restaurants')
+        .select('id, name, owner_phone, location')
+        .in('id', restaurantIds);
+      
+      const restMap = {};
+      (restaurants || []).forEach(r => { restMap[r.id] = r; });
+      
+      enrichedOrders.forEach(order => {
+        if (order.restaurant_id && restMap[order.restaurant_id]) {
+          order.restaurant_name = restMap[order.restaurant_id].name;
+          order.restaurant_phone = restMap[order.restaurant_id].owner_phone;
+          order.restaurant_location = restMap[order.restaurant_id].location;
+        }
+      });
+    }
+
+    return res.json({ success: true, data: enrichedOrders });
+  } catch (err) {
+    console.error('[Analytics] GET /orders-search error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to search orders' });
+  }
+});
+
+module.exports = router;

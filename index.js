@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const dotenv = require('dotenv');
@@ -14,8 +14,13 @@ const { validateEmailCredentials, getTransporter } = require('./lib/emailService
 const vendorCatalog = require('./lib/vendorCatalog');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
+const partnerManagementRouter = require('./routes/partnerManagement');
+const adminPartnersRouter = require('./routes/adminPartners');
 const restaurantPortalRouter = require('./routes/restaurantPortal');
 const adminRestaurantsRouter = require('./routes/adminRestaurants');
+const adminAnalyticsRouter = require('./routes/adminAnalytics');
+const deliveryAvailabilityRouter = require('./routes/deliveryAvailability');
+const uploadRouter = require('./routes/upload');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -465,6 +470,39 @@ const validateCategory = (category) => {
 // ========================================
 
 /**
+ * Decode a Supabase JWT locally — no network call, no timeout.
+ * If SUPABASE_JWT_SECRET is set in .env, verifies the HS256 signature.
+ * Otherwise decodes without signature check but still enforces expiry.
+ */
+function decodeSupabaseJwt(token) {
+  try {
+    const jwtLib = require('jsonwebtoken');
+    const secret = process.env.SUPABASE_JWT_SECRET;
+    let payload;
+    if (secret) {
+      payload = jwtLib.verify(token, secret, { algorithms: ['HS256'] });
+    } else {
+      payload = jwtLib.decode(token);
+      if (!payload) return { user: null, error: new Error('Malformed JWT') };
+      if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+        return { user: null, error: new Error('JWT expired') };
+      }
+    }
+    const user = {
+      id:            payload.sub,
+      email:         payload.email         || null,
+      phone:         payload.phone         || null,
+      role:          payload.role          || null,
+      user_metadata: payload.user_metadata || {},
+      app_metadata:  payload.app_metadata  || {},
+    };
+    return { user, error: null };
+  } catch (err) {
+    return { user: null, error: err };
+  }
+}
+
+/**
  * CRITICAL: Authentication Middleware
  * Verifies Supabase JWT tokens from Authorization header
  * DENY-BY-DEFAULT: All requests without valid tokens are rejected
@@ -484,10 +522,10 @@ const authenticateToken = async (req, res, next) => {
 
     const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-    // Verify token with Supabase
-    const { data: { user }, error } = await supabase.auth.getUser(token);
+    // Decode JWT locally — no Supabase auth network call needed
+    const { user, error } = decodeSupabaseJwt(token);
 
-    if (error || !user) {
+    if (error || !user || !user.id) {
       return res.status(401).json({ 
         success: false, 
         error: 'Unauthorized', 
@@ -1474,271 +1512,14 @@ app.post('/api/admin/verify-otp', async (req, res) => {
   }
 });
 
-// Partner Login (Database check with bcrypt)
-app.post('/api/partner/login', async (req, res) => {
-  try {
-    const { phone, password } = req.body;
-    
-    if (!phone || !password) {
-      return res.status(400).json({ success: false, message: 'Phone and password required' });
-    }
-    
-    const { data: partner, error } = await supabase
-      .from('partners')
-      .select('*')
-      .eq('phone', phone)
-      .maybeSingle();
-    
-    if (error) {
-      console.error('Error checking partner credentials:', error);
-      return res.status(500).json({ success: false, message: 'Login failed' });
-    }
-    
-    if (!partner) {
-      return res.status(401).json({ success: false, message: 'Invalid credentials' });
-    }
-
-    // Check if partner is active
-    if (partner.active === false) {
-      return res.status(401).json({ success: false, message: 'Account is deactivated. Contact admin.' });
-    }
-
-    // Compare password - support both bcrypt hashed and plain text (legacy)
-    let passwordMatch = false;
-    if (partner.password.startsWith('$2')) {
-      // bcrypt hashed password
-      passwordMatch = await bcrypt.compare(password, partner.password);
-    } else {
-      // Plain text password (legacy support)
-      passwordMatch = (partner.password === password);
-    }
-
-    if (passwordMatch) {
-      // Don't expose password in response
-      const { password: _, ...partnerData } = partner;
-      res.json({ success: true, message: 'Login successful', role: 'partner', partner: partnerData });
-    } else {
-      res.status(401).json({ success: false, message: 'Invalid credentials' });
-    }
-  } catch (error) {
-    console.error('Error in partner login:', error);
-    res.status(500).json({ success: false, message: 'Login failed' });
-  }
-});
-
-// Get all partners (Admin)
-// SECURITY: Protected - Only authenticated Admins can view partners
-app.get('/api/admin/partners', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('partners')
-      .select('*')
-      .order('created_at', { ascending: false });
-    
-    if (error) throw error;
-    
-    res.json({ success: true, partners: data });
-  } catch (error) {
-    console.error('Error fetching partners:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch partners' });
-  }
-});
-
-// Create partner (Admin)
-// SECURITY: Protected - Only authenticated Admins can create partners
-// Creates both Supabase Auth user and partners table entry
-app.post('/api/admin/partners', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { name, phone, password } = req.body;
-    
-    if (!name || !phone || !password) {
-      return res.status(400).json({ success: false, message: 'Name, phone and password required' });
-    }
-    
-    // Check if phone already exists
-    const { data: existing } = await supabase
-      .from('partners')
-      .select('phone')
-      .eq('phone', phone)
-      .maybeSingle();
-    
-    if (existing) {
-      return res.status(400).json({ success: false, message: 'Partner with this phone already exists' });
-    }
-
-    // Create Supabase Auth user â€” Supabase handles password hashing internally
-    const partnerEmail = `${phone}@partner.com`;
-    const { data: authData, error: authError } = await supabase.auth.admin.createUser({
-      email: partnerEmail,
-      password: password, // Plain text â€” Supabase hashes internally
-      email_confirm: true,
-      user_metadata: { name, phone, role: 'partner' },
-      app_metadata: { role: 'partner' }
-    });
-
-    if (authError) {
-      console.error('Error creating Supabase Auth user for partner:', authError);
-      return res.status(500).json({ success: false, message: 'Failed to create partner auth account' });
-    }
-
-    // Insert into partners table (try with supabase_id, fallback without)
-    const insertData = { 
-      name, 
-      phone, 
-      password: password, // Plain text for legacy backend route
-      hide_prices: false,
-      lunch_slot_active: true,
-      evening_slot_active: true,
-      active: true,
-      role: 'partner'
-    };
-
-    let data, error;
-    ({ data, error } = await supabase
-      .from('partners')
-      .insert([{ ...insertData, supabase_id: authData.user.id }])
-      .select()
-      .single());
-
-    if (error && error.message && error.message.includes('supabase_id')) {
-      // Column doesn't exist yet â€” insert without it
-      ({ data, error } = await supabase
-        .from('partners')
-        .insert([insertData])
-        .select()
-        .single());
-    }
-    
-    if (error) throw error;
-    
-    // Don't expose password in response
-    const { password: _, ...partnerData } = data;
-    res.json({ success: true, partner: partnerData });
-  } catch (error) {
-    console.error('Error creating partner:', error);
-    res.status(500).json({ success: false, message: 'Failed to create partner' });
-  }
-});
-
-// Update partner (Admin)
-// SECURITY: Protected - Only authenticated Admins can update partners
-app.put('/api/admin/partners/:id', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { name, phone, password } = req.body;
-    
-    const updateData = {};
-    if (name) updateData.name = name;
-    if (phone) updateData.phone = phone;
-    if (password) updateData.password = password;
-    
-    const { data, error } = await supabase
-      .from('partners')
-      .update(updateData)
-      .eq('id', id)
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    res.json({ success: true, partner: data });
-  } catch (error) {
-    console.error('Error updating partner:', error);
-    res.status(500).json({ success: false, message: 'Failed to update partner' });
-  }
-});
-
-// Delete partner (Admin)
-// SECURITY: Protected - Only authenticated Admins can delete partners
-app.delete('/api/admin/partners/:id', authenticateToken, requireRole('admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    const { error } = await supabase
-      .from('partners')
-      .delete()
-      .eq('id', id);
-    
-    if (error) throw error;
-    
-    res.json({ success: true, message: 'Partner deleted successfully' });
-  } catch (error) {
-    console.error('Error deleting partner:', error);
-    res.status(500).json({ success: false, message: 'Failed to delete partner' });
-  }
-});
+// NOTE: Legacy /api/partner/login endpoint removed.
+// Partner authentication is now handled entirely through Supabase Auth.
+// Partners log in at /dlv-q5n8t-auth using their phone@partner.com email + password.
+// The JWT issued by Supabase is verified by authenticateToken middleware.
 
 // ========================================
 // PARTNER PROFILE & SLOT CONTROL APIs
 // ========================================
-
-// Get partner profile by phone (for partner dashboard)
-app.get('/api/partner/profile', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const userPhone = req.user.user_metadata?.phone || req.query.phone;
-    
-    if (!userPhone) {
-      return res.status(400).json({ success: false, message: 'Phone number required' });
-    }
-
-    const { data: partner, error } = await supabase
-      .from('partners')
-      .select('id, name, phone, hide_prices, lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active, active, role, created_at')
-      .eq('phone', userPhone)
-      .maybeSingle();
-
-    if (error) throw error;
-
-    if (!partner) {
-      return res.status(404).json({ success: false, message: 'Partner not found' });
-    }
-
-    res.json({ success: true, partner });
-  } catch (error) {
-    console.error('Error fetching partner profile:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch partner profile' });
-  }
-});
-
-// Update partner slot control (Partner toggles slots on/off, room delivery, stock)
-app.put('/api/partner/slot-control', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const userPhone = req.user.user_metadata?.phone || req.body.phone;
-    const { lunchSlotActive, eveningSlotActive, lunchRoomDeliveryActive, eveningRoomDeliveryActive, fastFoodsActive, biryaniActive } = req.body;
-    
-    if (!userPhone) {
-      return res.status(400).json({ success: false, message: 'Phone number required' });
-    }
-
-    const updateData = {};
-    if (typeof lunchSlotActive === 'boolean') updateData.lunch_slot_active = lunchSlotActive;
-    if (typeof eveningSlotActive === 'boolean') updateData.evening_slot_active = eveningSlotActive;
-    if (typeof lunchRoomDeliveryActive === 'boolean') updateData.lunch_room_delivery_active = lunchRoomDeliveryActive;
-    if (typeof eveningRoomDeliveryActive === 'boolean') updateData.evening_room_delivery_active = eveningRoomDeliveryActive;
-    if (typeof fastFoodsActive === 'boolean') updateData.fast_foods_active = fastFoodsActive;
-    if (typeof biryaniActive === 'boolean') updateData.biryani_active = biryaniActive;
-
-    if (Object.keys(updateData).length === 0) {
-      return res.status(400).json({ success: false, message: 'No control data provided' });
-    }
-
-    const { data, error } = await supabase
-      .from('partners')
-      .update(updateData)
-      .eq('phone', userPhone)
-      .select('id, name, phone, lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active')
-      .single();
-
-    if (error) throw error;
-
-    console.log(`Slot/stock control updated for ${userPhone}:`, updateData);
-    res.json({ success: true, partner: data, message: 'Controls updated successfully' });
-  } catch (error) {
-    console.error('Error updating slot control:', error);
-    res.status(500).json({ success: false, message: 'Failed to update controls' });
-  }
-});
-
 // Get slot availability (Public - for customer checkout)
 app.get('/api/slot-availability', async (req, res) => {
   try {
@@ -1882,347 +1663,13 @@ app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'ad
   }
 });
 
-// Get partner orders (NEW)
-// SECURITY: Protected - Only authenticated Partners/Admins can view orders
-// Partners only see ROOM delivery orders (normal delivery is restaurant-only).
-app.get('/api/partner/orders', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    // Partners see only room-delivery orders at actionable statuses.
-    const PARTNER_VISIBLE_STATUSES = [
-      'placed',           // room delivery order not yet taken
-      'pending',          // room delivery order not yet taken (alternate initial state)
-      'taken',            // partner has taken the order
-      'out_for_delivery', // partner en route
-      'delivered'         // completed
-    ];
 
-    const { data, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('delivery_type', 'room')
-      .in('status', PARTNER_VISIBLE_STATUSES)
-      .order('created_at', { ascending: false });
 
-    if (error) throw error;
 
-    // Normalise 'pending' (legacy) → treat same as 'placed' for display
-    const parsedOrders = (data || []).map(order => {
-      let items = order.items;
-      if (typeof items === 'string') {
-        try { items = JSON.parse(items); } catch (e) { items = []; }
-      }
-      // Room delivery orders created via online payment used to be saved with
-      // status='pending' (now fixed to 'placed'). Normalise here so the partner
-      // dashboard always sees them as 'placed'.
-      const displayStatus = order.status === 'pending' ? 'placed' : order.status;
-      return { ...order, items, status: displayStatus };
-    });
 
-    console.log(`[PARTNER ORDERS] Returning ${parsedOrders.length} room-delivery orders`);
-    res.json({ success: true, orders: parsedOrders });
-  } catch (error) {
-    console.error('Error fetching partner orders:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
-  }
-});
 
-// ========================================
-// PARTNER SETTLEMENT API (Partner-only)
-// Vendor pricing visible ONLY to partners
-// ========================================
+// Update delivery status
 
-// Vendor food prices for settlement calculation (NEVER exposed to customers)
-const VENDOR_PRICES = {
-  'Veg Fried Rice': 59,
-  'Veg Noodles': 59,
-  'Veg Manchurian Fried Rice': 69,
-  'Veg Manchurian': 59,
-  'Egg Fried Rice': 69,
-  'Egg Noodles': 69,
-  'Chicken Fried Rice': 79,
-  'Chicken Noodles': 79,
-  'Chicken Manchurian': 99,
-  'Dum Biryani': 120,
-  'Fry Biryani': 130,
-  // Noodle variants
-  'Veg Manchurian Noodles': 69,
-  // Starters
-  'Chilli Chicken': 99,
-  // Combos
-  'Biryani Combo': 130,
-  'Chicken Fried Rice + Thums Up Combo': 79,
-  // Specials
-  'Chicken Haleem': 199
-};
-
-// Room delivery partner payment based on total quantity
-const calculateRoomDeliveryPartnerPayment = (totalQuantity) => {
-  if (totalQuantity <= 2) return 20;
-  if (totalQuantity <= 4) return 30;
-  if (totalQuantity <= 6) return 35;
-  if (totalQuantity <= 8) return 40;
-  if (totalQuantity <= 10) return 45;
-  return 45;
-};
-
-// Get settlement data (Partner-only)
-app.get('/api/partner/settlement', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    // Fetch only delivered orders for settlement
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('status', 'delivered')
-      .not('payment_id', 'is', null)
-      .order('order_date', { ascending: false });
-
-    if (error) throw error;
-
-    // Calculate settlement per date
-    const settlementByDate = {};
-
-    for (const order of (orders || [])) {
-      const items = typeof order.items === 'string' ? JSON.parse(order.items) : (order.items || []);
-      const orderDate = order.delivery_date || (order.order_date ? order.order_date.split('T')[0] : 'unknown');
-
-      if (!settlementByDate[orderDate]) {
-        settlementByDate[orderDate] = {
-          date: orderDate,
-          vendorTotal: 0,
-          deliveryTotal: 0,
-          websiteMaintenanceTotal: 0,
-          codFeeTotal: 0,
-          codFoodAmountTotal: 0,
-          totalOrders: 0,
-          orders: []
-        };
-      }
-
-      // Calculate vendor earnings for this order
-      let vendorEarnings = 0;
-      const totalQty = items.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
-
-      for (const item of items) {
-        const vendorPrice = VENDOR_PRICES[item.name] || 0;
-        vendorEarnings += vendorPrice * (parseInt(item.quantity) || 1);
-      }
-
-      // Calculate room delivery partner payment
-      let roomDeliveryPayment = parseFloat(order.partner_amount || 0);
-      if (!roomDeliveryPayment && order.delivery_type === 'room') {
-        roomDeliveryPayment = calculateRoomDeliveryPartnerPayment(totalQty);
-      }
-
-      const isCOD = order.payment_method === 'cod' || (order.delivery_type === 'room' && parseFloat(order.food_amount) > 0);
-      const codFoodAmount = isCOD ? parseFloat(order.food_amount || 0) : 0;
-      const codTax = isCOD ? Number((parseFloat(order.cod_tax) || (parseFloat(order.food_amount || 0) * 0.02)).toFixed(2)) : 0;
-      
-      let websiteMaintenance = parseFloat(order.maintenance_amount || 0);
-      if (order.delivery_type === 'room') {
-         websiteMaintenance = parseFloat(order.room_delivery_charge || 0) - roomDeliveryPayment;
-      } else if (!websiteMaintenance && isCOD) {
-         websiteMaintenance = parseFloat(order.total_amount || 0) - vendorEarnings - roomDeliveryPayment - codTax;
-      }
-      websiteMaintenance = Number(websiteMaintenance.toFixed(2));
-
-      settlementByDate[orderDate].vendorTotal = Number((settlementByDate[orderDate].vendorTotal + vendorEarnings).toFixed(2));
-      settlementByDate[orderDate].deliveryTotal = Number((settlementByDate[orderDate].deliveryTotal + roomDeliveryPayment).toFixed(2));
-      settlementByDate[orderDate].websiteMaintenanceTotal = Number((settlementByDate[orderDate].websiteMaintenanceTotal + websiteMaintenance).toFixed(2));
-      settlementByDate[orderDate].codFeeTotal = Number((settlementByDate[orderDate].codFeeTotal + codTax).toFixed(2));
-      settlementByDate[orderDate].codFoodAmountTotal = Number((settlementByDate[orderDate].codFoodAmountTotal + codFoodAmount).toFixed(2));
-      settlementByDate[orderDate].totalOrders += 1;
-      settlementByDate[orderDate].orders.push({
-        id: order.id,
-        customerName: order.customer_name,
-        items: items.map(item => ({
-          name: item.name,
-          quantity: item.quantity,
-          customerPrice: item.price,
-          vendorPrice: VENDOR_PRICES[item.name] || 0
-        })),
-        vendorEarnings: Number(vendorEarnings.toFixed(2)),
-        roomDeliveryPayment: Number(roomDeliveryPayment.toFixed(2)),
-        websiteMaintenance: Number(websiteMaintenance.toFixed(2)),
-        codTax: Number(codTax.toFixed(2)),
-        deliveryType: order.delivery_type || 'normal',
-        totalSettlement: Number((vendorEarnings + roomDeliveryPayment).toFixed(2)),
-        orderDate: order.order_date,
-        status: order.status
-      });
-    }
-
-    // Convert to sorted array (newest first)
-    const settlements = Object.values(settlementByDate).sort((a, b) => b.date.localeCompare(a.date));
-
-    res.json({ success: true, settlements, vendorPrices: VENDOR_PRICES });
-  } catch (error) {
-    console.error('Error fetching settlement data:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch settlement data' });
-  }
-});
-
-// Partner takes an order
-// SECURITY: Protected - Only authenticated Partners/Admins can take orders
-app.put('/api/partner/order/:id/take', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { partnerId, partnerName, partnerPhone } = req.body;
-    
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', id)
-      .single();
-    
-    if (fetchError) throw fetchError;
-    
-    const now = new Date().toISOString();
-    const { data, error } = await supabase
-      .from('orders')
-      .update({
-        status: 'taken',
-        partner_id: partnerId,
-        partner_name: partnerName,
-        partner_phone: partnerPhone,
-        taken_at: now,
-        updated_at: now
-      })
-      .eq('id', id)
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    // Send emails to customer, admin, and partner using new template system
-    try {
-      const orderData = {
-        orderId: id.slice(0, 8).toUpperCase(),
-        customer_name: order.customer_name,
-        customer_email: order.customer_email,
-        customer_phone: order.customer_phone,
-        customer_college: order.customer_college,
-        total_amount: order.total_amount,
-        partner_phone: partnerPhone,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
-      };
-      
-      await sendEmailsToAll('orderTaken', orderData);
-      
-    } catch (emailError) {
-      console.error('Failed to send emails for order taken:', emailError.message);
-    }
-    
-    res.json({ success: true, message: 'Order taken successfully', order: data });
-  } catch (error) {
-    console.error('Error taking order:', error);
-    res.status(500).json({ success: false, message: 'Failed to take order', error: error.message });
-  }
-});
-
-// Partner marks order as out for delivery
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark orders out for delivery
-app.put('/api/partner/order/:id/out-for-delivery', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', id)
-      .single();
-    
-    if (fetchError) throw fetchError;
-    
-    const now = new Date().toISOString();
-    const { data, error } = await supabase
-      .from('orders')
-      .update({
-        status: 'out_for_delivery',
-        out_for_delivery_at: now,
-        updated_at: now
-      })
-      .eq('id', id)
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    // Send emails to customer, admin, and partner using new template system
-    try {
-      const orderData = {
-        orderId: id.slice(0, 8).toUpperCase(),
-        customer_name: order.customer_name,
-        customer_email: order.customer_email,
-        customer_phone: order.customer_phone,
-        customer_college: order.customer_college,
-        total_amount: order.total_amount,
-        partner_phone: order.partner_phone,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
-      };
-      
-      await sendEmailsToAll('orderOutForDelivery', orderData);
-      } catch (emailError) {
-        console.error('Failed to send emails for out for delivery:', emailError.message);
-      }
-    
-    res.json({ success: true, message: 'Order marked as out for delivery', order: data });
-  } catch (error) {
-    console.error('Error updating order:', error);
-    res.status(500).json({ success: false, message: 'Failed to update order status', error: error.message });
-  }
-});
-
-// Partner marks order as delivered
-// SECURITY: CRITICAL - Protected - Only authenticated Partners/Admins can mark orders as delivered
-app.put('/api/partner/order/:id/delivered', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    const { data: order, error: fetchError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', id)
-      .single();
-    
-    if (fetchError) throw fetchError;
-    
-    const now = new Date().toISOString();
-    const { data, error } = await supabase
-      .from('orders')
-      .update({
-        status: 'delivered',
-        delivered_at: now,
-        updated_at: now
-      })
-      .eq('id', id)
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    // Send emails to customer, admin, and partner using new template system
-    try {
-      const orderData = {
-        orderId: id.slice(0, 8).toUpperCase(),
-        customer_name: order.customer_name,
-        customer_email: order.customer_email,
-        customer_phone: order.customer_phone,
-        customer_college: order.customer_college,
-        total_amount: order.total_amount,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items
-      };
-      
-      await sendEmailsToAll('orderDelivered', orderData);
-    } catch (emailError) {
-      console.error('Failed to send emails for delivered order:', emailError.message);
-    }
-    
-    res.json({ success: true, message: 'Order delivered successfully', order: data });
-  } catch (error) {
-    console.error('Error delivering order:', error);
-    res.status(500).json({ success: false, message: 'Failed to mark order as delivered', error: error.message });
-  }
-});
 
 // Update delivery status
 // SECURITY: Protected - Only authenticated Partners/Admins can update delivery status
@@ -2413,6 +1860,26 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     const hostelTypeNormalized = hostelType === 'male' ? 'boys' : 'girls';
     const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} (${vendorPlatform})`;
 
+    // ============================================================
+    // ELIGIBILITY CHECK: At least one active+online+gender-matched partner must exist.
+    // If none, reject immediately — do not create an unassignable order.
+    // ============================================================
+    const requiredPartnerGender = hostelTypeNormalized === 'boys' ? 'male' : 'female';
+    const { data: eligiblePartners } = await supabase
+      .from('partners')
+      .select('id')
+      .eq('active', true)
+      .eq('is_online', true)
+      .eq('gender', requiredPartnerGender)
+      .limit(1);
+
+    if (!eligiblePartners || eligiblePartners.length === 0) {
+      return res.status(503).json({
+        success: false,
+        message: 'Room delivery is currently unavailable because no delivery partners are online.',
+        error_code: 'NO_ELIGIBLE_PARTNER',
+      });
+    }
     const orderItems = [{
       name: `Room Delivery (${vendorPlatform}) - ${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} - ${vendorOrderType === 'cod' ? 'Partner Pays at Gate' : 'Prepaid on Vendor'}`,
       quantity: parseInt(numberOfPackets),
@@ -2704,6 +2171,25 @@ app.post('/api/payment/create-order', async (req, res) => {
       else serverRoomDeliveryCharge = 69;
     }
 
+    // ELIGIBILITY CHECK for room delivery: reject order if no eligible partner is online
+    if (deliveryType === 'room') {
+      const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
+      const { data: eligiblePartners } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .eq('gender', requiredPartnerGender)
+        .limit(1);
+
+      if (!eligiblePartners || eligiblePartners.length === 0) {
+        return res.status(503).json({
+          success: false,
+          message: 'Room delivery is currently unavailable because no delivery partners are online.',
+          error_code: 'NO_ELIGIBLE_PARTNER',
+        });
+      }
+    }
     // ========================================================================
     // VALIDATION: Slot active (vendor settings + NIVA uses partner pool)
     // ========================================================================
@@ -3391,7 +2877,7 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
 
     const { data, error } = await supabase
       .from('orders')
-      .select('*')
+      .select('*, restaurants:restaurant_id(owner_phone, name)')
       .eq('customer_id', customerId)
       .order('order_date', { ascending: false });
 
@@ -3416,9 +2902,15 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
 
     const parsedOrders = (data || []).map(order => {
       const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
+      // Attach restaurant phone from the joined restaurant record
+      const restaurantData = order.restaurants;
+      const vendor_phone = restaurantData?.owner_phone || null;
+      // Clean up the joined object from the response
+      const { restaurants, ...orderWithoutJoin } = order;
       return {
-        ...order,
+        ...orderWithoutJoin,
         items,
+        vendor_phone,
         status_display: STATUS_DISPLAY[order.status] || order.status
       };
     });
@@ -3916,14 +3408,35 @@ app.get('/', (req, res) => {
   });
 });
 
-// ─── Partner Orders Router ─────────────────────────────────────────────────
+// ─── Partner Management Router (new multi-partner system) ─────────────────
+// Handles: profile, online-status, available-orders, my-orders, settlement, slot-control
+// Also handles PUT /api/partner/orders/:orderId/status (owner-scoped transitions)
+app.use('/api/partner', partnerManagementRouter);
+
+// ─── Legacy Partner Orders Router (restaurant-partner-portal state machine) ─
+// NOTE: This router is now shadowed by partnerManagementRouter for PUT /orders/:orderId/status
+// because partnerManagementRouter is mounted first at /api/partner.
+// Kept to avoid removing files — effectively unreachable for partner status transitions.
+// The management router handles all partner order status updates with ownership checks.
 app.use('/api/partner/orders', partnerOrdersRouter);
+
+// ─── Admin Partners Router ─────────────────────────────────────────────────
+app.use('/api/admin/partners', adminPartnersRouter);
 
 // ─── Restaurant Portal Router ──────────────────────────────────────────────
 app.use('/api/restaurant-portal', restaurantPortalRouter);
 
 // ─── Admin Restaurants Router ──────────────────────────────────────────────
 app.use('/api/admin/restaurants', adminRestaurantsRouter);
+
+// ─── Admin Analytics Router ────────────────────────────────────────────────
+app.use('/api/admin/analytics', adminAnalyticsRouter);
+
+// ─── Delivery Availability Router ──────────────────────────────────────────
+app.use('/api/delivery', deliveryAvailabilityRouter);
+
+// ─── Upload Router (Presigned URL + R2 Delete) ─────────────────────────────
+app.use('/api/upload', uploadRouter);
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

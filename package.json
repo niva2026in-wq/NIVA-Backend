@@ -9,6 +9,8 @@
     "test": "vitest --run"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.637.0",
+    "@aws-sdk/s3-request-presigner": "^3.637.0",
     "@supabase/supabase-js": "^2.39.3",
     "axios": "^1.13.2",
     "bcryptjs": "^3.0.3",

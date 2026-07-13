@@ -76,11 +76,25 @@ router.put(
         });
       }
 
-      // Define allowed transitions for delivery partner
+      // ─── Partner transition rules by delivery type ────────────────────────
+      //
+      // Room delivery:   partner handles taken → out_for_delivery → delivered
+      // Normal delivery: partner has no role — restaurant owner handles the full chain
+      //
+      const isRoomDelivery = order.delivery_type === 'room';
+
+      if (!isRoomDelivery) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Delivery partners can only update room delivery orders'
+        });
+      }
+
+      // Define allowed transitions for delivery partner (room delivery only)
       const allowedTransitions = {
-        ready_for_pickup: ['picked_up'],
-        picked_up: ['out_for_delivery'],
-        out_for_delivery: ['delivered']
+        taken:            ['out_for_delivery'],
+        out_for_delivery: ['delivered'],
       };
 
       const currentStatus = order.status;
@@ -100,8 +114,8 @@ router.put(
 
       // Set timestamp based on target status
       const now = new Date().toISOString();
-      if (targetStatus === 'picked_up') {
-        updateObj.picked_up_at = now;
+      if (targetStatus === 'out_for_delivery') {
+        updateObj.out_for_delivery_at = now;
       } else if (targetStatus === 'delivered') {
         updateObj.delivered_at = now;
       }
@@ -111,7 +125,7 @@ router.put(
         .from('orders')
         .update(updateObj)
         .eq('id', orderId)
-        .select('id, status, delivery_type, picked_up_at, delivered_at')
+        .select('id, status, delivery_type, out_for_delivery_at, delivered_at')
         .single();
 
       if (updateError) {
@@ -129,7 +143,7 @@ router.put(
           id: updatedOrder.id,
           status: updatedOrder.status,
           delivery_type: updatedOrder.delivery_type,
-          picked_up_at: updatedOrder.picked_up_at,
+          out_for_delivery_at: updatedOrder.out_for_delivery_at,
           delivered_at: updatedOrder.delivered_at
         }
       });

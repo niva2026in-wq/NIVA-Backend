@@ -27,7 +27,7 @@ const { authenticateToken, requireRole } = require('../middleware/auth');
 const router = express.Router();
 
 // Valid upload folders — enforced server-side to prevent arbitrary paths
-const VALID_FOLDERS = ['restaurants', 'menus', 'banners'];
+const VALID_FOLDERS = ['restaurants', 'menus', 'banners', 'badges'];
 
 // Presigned URL expiry: 5 minutes
 const PRESIGNED_URL_EXPIRY_SECONDS = 300;
@@ -87,12 +87,37 @@ router.post('/generate-url', async (req, res) => {
     const bucket = process.env.R2_BUCKET_NAME;
     const publicBaseUrl = process.env.R2_PUBLIC_URL;
 
-    if (!bucket || !publicBaseUrl) {
-      console.error('[Upload] R2_BUCKET_NAME or R2_PUBLIC_URL not configured');
+    if (!bucket) {
+      console.error('[Upload] R2_BUCKET_NAME not configured');
       return res.status(500).json({
         success: false,
         error: 'Internal Server Error',
-        message: 'Storage not configured',
+        message: 'Storage not configured — R2_BUCKET_NAME missing',
+      });
+    }
+
+    // Derive public base URL from R2_PUBLIC_URL if set, otherwise build from endpoint + bucket
+    let resolvedPublicBase = publicBaseUrl;
+    if (!resolvedPublicBase) {
+      const endpoint = process.env.R2_ENDPOINT;
+      if (endpoint) {
+        // Build public URL as: https://<bucket>.<account_id>.r2.cloudflarestorage.com
+        // by inserting bucket before the account_id portion
+        try {
+          const endpointUrl = new URL(endpoint);
+          resolvedPublicBase = `${endpointUrl.protocol}//${bucket}.${endpointUrl.host}`;
+        } catch {
+          console.error('[Upload] Could not derive public URL from R2_ENDPOINT');
+        }
+      }
+    }
+
+    if (!resolvedPublicBase) {
+      console.error('[Upload] R2_PUBLIC_URL not configured and could not be derived');
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Storage public URL not configured — set R2_PUBLIC_URL in .env',
       });
     }
 
@@ -113,7 +138,7 @@ router.post('/generate-url', async (req, res) => {
     });
 
     // Strip trailing slash from public base URL
-    const base = publicBaseUrl.replace(/\/$/, '');
+    const base = resolvedPublicBase.replace(/\/$/, '');
     const publicUrl = `${base}/${fileKey}`;
 
     console.log(`[Upload] Generated presigned URL for ${fileKey}`);

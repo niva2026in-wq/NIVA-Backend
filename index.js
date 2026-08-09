@@ -1425,6 +1425,253 @@ app.get('/api/customers/:id', async (req, res) => {
   }
 });
 
+// ============================================================
+// Saved Addresses — customer delivery addresses (saved_addresses)
+// Uses the existing saved_addresses table. Service key bypasses RLS.
+// ============================================================
+
+// The saved_addresses table enforces a CHECK constraint on hostel_type
+// (only 'boys' / 'girls' are allowed). Normalize whatever the client sends.
+function normalizeHostelType(value) {
+  if (!value) return null;
+  const s = String(value).trim().toLowerCase();
+  if (['boys', 'boy', 'male', 'men', 'm'].includes(s)) return 'boys';
+  if (['girls', 'girl', 'female', 'women', 'f'].includes(s)) return 'girls';
+  return s;
+}
+
+// List all saved addresses for a customer (default first, newest first)
+app.get('/api/customers/:id/addresses', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .select('*')
+      .eq('customer_id', id)
+      .order('is_default', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching saved addresses:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    res.json({ success: true, data: data || [] });
+  } catch (error) {
+    console.error('Error in saved addresses fetch:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch saved addresses' });
+  }
+});
+
+// Create a new saved address (first address is always the default)
+app.post('/api/customers/:id/addresses', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      label, college, hostelType, hostelName,
+      roomNumber, landmark, deliveryNotes, isDefault,
+      recipientName, recipientPhone, addressType
+    } = req.body;
+
+    if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    if (!hostelName || !String(hostelName).trim()) {
+      return res.status(400).json({ success: false, message: 'Hostel name is required' });
+    }
+    if (!roomNumber || !String(roomNumber).trim()) {
+      return res.status(400).json({ success: false, message: 'Room number is required' });
+    }
+
+    // First address for this customer is always made the default
+    const { count, error: countError } = await supabase
+      .from('saved_addresses')
+      .select('id', { count: 'exact', head: true })
+      .eq('customer_id', id);
+
+    if (countError) {
+      console.error('Error counting saved addresses:', countError);
+      return res.status(500).json({ success: false, message: countError.message });
+    }
+
+    const isFirst = (count || 0) === 0;
+    const makeDefault = isFirst || isDefault === true;
+
+    // Only one default per customer
+    if (makeDefault && !isFirst) {
+      await supabase
+        .from('saved_addresses')
+        .update({ is_default: false })
+        .eq('customer_id', id);
+    }
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .insert([{
+        customer_id: id,
+        label: (label || '').trim() || 'Home',
+        college: (college || '').trim() || null,
+        hostel_type: normalizeHostelType(hostelType),
+        hostel_name: String(hostelName).trim(),
+        room_number: String(roomNumber).trim(),
+        landmark: (landmark || '').trim() || null,
+        delivery_notes: (deliveryNotes || '').trim() || null,
+        is_default: makeDefault,
+        recipient_name: (recipientName || '').trim() || null,
+        recipient_phone: (recipientPhone || '').trim() || null,
+        address_type: addressType === 'other' ? 'other' : 'self'
+      }])
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error creating saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in saved address create:', error);
+    res.status(500).json({ success: false, message: 'Failed to create saved address' });
+  }
+});
+
+// Update an existing saved address
+app.put('/api/customers/:id/addresses/:addressId', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    const {
+      label, college, hostelType, hostelName,
+      roomNumber, landmark, deliveryNotes,
+      recipientName, recipientPhone, addressType
+    } = req.body;
+
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    const updateData = { updated_at: new Date().toISOString() };
+    if (label !== undefined) updateData.label = (label || '').trim() || 'Home';
+    if (college !== undefined) updateData.college = (college || '').trim() || null;
+    if (hostelType !== undefined) updateData.hostel_type = normalizeHostelType(hostelType);
+    if (hostelName !== undefined) updateData.hostel_name = String(hostelName).trim();
+    if (roomNumber !== undefined) updateData.room_number = String(roomNumber).trim();
+    if (landmark !== undefined) updateData.landmark = (landmark || '').trim() || null;
+    if (deliveryNotes !== undefined) updateData.delivery_notes = (deliveryNotes || '').trim() || null;
+    if (recipientName !== undefined) updateData.recipient_name = (recipientName || '').trim() || null;
+    if (recipientPhone !== undefined) updateData.recipient_phone = (recipientPhone || '').trim() || null;
+    if (addressType !== undefined) updateData.address_type = addressType === 'other' ? 'other' : 'self';
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .update(updateData)
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error updating saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in saved address update:', error);
+    res.status(500).json({ success: false, message: 'Failed to update saved address' });
+  }
+});
+
+// Set a saved address as the default
+app.put('/api/customers/:id/addresses/:addressId/default', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    await supabase
+      .from('saved_addresses')
+      .update({ is_default: false })
+      .eq('customer_id', id);
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .update({ is_default: true, updated_at: new Date().toISOString() })
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error setting default address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in set default address:', error);
+    res.status(500).json({ success: false, message: 'Failed to set default address' });
+  }
+});
+
+// Delete a saved address
+app.delete('/api/customers/:id/addresses/:addressId', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    // Was this the default? If so we promote another address afterwards.
+    const { data: target } = await supabase
+      .from('saved_addresses')
+      .select('is_default')
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .maybeSingle();
+
+    const { error } = await supabase
+      .from('saved_addresses')
+      .delete()
+      .eq('id', addressId)
+      .eq('customer_id', id);
+
+    if (error) {
+      console.error('Error deleting saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    // Promote the most recent remaining address to default
+    if (target?.is_default) {
+      const { data: remaining } = await supabase
+        .from('saved_addresses')
+        .select('id')
+        .eq('customer_id', id)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (remaining && remaining.length > 0) {
+        await supabase
+          .from('saved_addresses')
+          .update({ is_default: true })
+          .eq('id', remaining[0].id);
+      }
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error in saved address delete:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete saved address' });
+  }
+});
+
 // Admin OTP Login via Email
 app.post('/api/admin/send-otp', async (req, res) => {
   try {
@@ -1801,10 +2048,11 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       foodAmount,
       vendorOrderType,
       description,
-      orderId,
-      vendorCallReceived,
       codTax: frontendCodTax,
-      penaltyFee: frontendPenaltyFee
+      penaltyFee: frontendPenaltyFee,
+      recipientName,
+      recipientPhone,
+      college
     } = req.body;
 
     if (!customerId || !hostelType || !hostelName || !numberOfPackets || !vendorPlatform) {
@@ -1834,7 +2082,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
     
     // Server-side validation of penalty and COD tax
-    const penaltyFee = vendorCallReceived ? 0 : 5;
+    const penaltyFee = 0;
     const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
     const codTax = (vendorOrderType === 'cod') ? Number((finalFoodAmount * 0.02).toFixed(2)) : 0;
     
@@ -1857,8 +2105,13 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Customer not found. Please ensure you are logged in.' });
     }
 
-    const hostelTypeNormalized = hostelType === 'male' ? 'boys' : 'girls';
-    const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} (${vendorPlatform})`;
+    // Use recipient details from the selected address, falling back to customer profile
+    const orderRecipientName = (recipientName || '').trim() || customer.name;
+    const orderRecipientPhone = (recipientPhone || '').trim() || customer.phone || '';
+    const orderCollege = (college || '').trim() || customer.college || '';
+
+    const hostelTypeNormalized = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
+    const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''}${orderCollege ? ' - ' + orderCollege : ''} (${vendorPlatform})`;
 
     // ============================================================
     // ELIGIBILITY CHECK: At least one active+online+gender-matched partner must exist.
@@ -1920,9 +2173,11 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         penaltyFee,
         codTax,
         foodAmount: finalFoodAmount,
-        // Fallback storage until migration is applied
         vendor_platform: vendorPlatform,
         number_of_packets: parseInt(numberOfPackets),
+        recipient_name: orderRecipientName,
+        recipient_phone: orderRecipientPhone,
+        recipient_college: orderCollege,
       });
 
       const basePendingRecord = {
@@ -1941,10 +2196,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         room_number: roomNumber || null,
         room_delivery_charge: serverCharge,
         food_amount: finalFoodAmount,
-        order_id: orderId || null,
+        order_id: null,
         cod_tax: codTax,
         penalty_fee: penaltyFee,
-        gate_confirmation: vendorCallReceived || false,
+        gate_confirmation: false,
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
@@ -2005,10 +2260,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
       const baseOrderRecord = {
         customer_id: customerId,
-        customer_name: customer.name,
+        customer_name: orderRecipientName,
         customer_email: customer.email || '',
-        customer_phone: customer.phone || '',
-        customer_college: customer.college || '',
+        customer_phone: orderRecipientPhone,
+        customer_college: orderCollege,
         items: JSON.stringify(orderItems),
         total_amount: finalTotalAmount,
         status: 'placed',
@@ -2024,10 +2279,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         room_number: roomNumber || null,
         room_delivery_charge: serverCharge,
         food_amount: finalFoodAmount,
-        order_id: orderId || null,
+        order_id: null,
         cod_tax: codTax,
         penalty_fee: penaltyFee,
-        gate_confirmation: vendorCallReceived || false,
+        gate_confirmation: false,
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
@@ -2148,7 +2403,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     // VALIDATION: Room delivery fields
     // ========================================================================
     const VALID_HOSTEL_TYPES = ['girls', 'boys'];
-    const VALID_HOSTELS = { girls: ['Narmada', 'Krishna', 'Yamuna', 'Godavari', 'Ganga'], boys: ['Ganga-A', 'Vedhavathi', 'Ganga-B', 'New Hostel'] };
+    const VALID_HOSTELS = { girls: ['Narmada', 'Krishna', 'Yamuna', 'Godavari', 'Ganga'], boys: ['Ganga-A', 'Ganga A', 'Vedhavathi', 'Vedavathi', 'Ganga-B', 'Ganga B', 'New Hostel'] };
     let serverRoomDeliveryCharge = 0;
 
     if (deliveryType === 'room') {
@@ -2156,6 +2411,7 @@ app.post('/api/payment/create-order', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Invalid hostel type for room delivery.' });
       }
       if (!hostelName || !VALID_HOSTELS[hostelType].includes(hostelName)) {
+        console.error(`[CREATE-ORDER] Invalid hostel name: "${hostelName}" for type "${hostelType}". Valid: ${VALID_HOSTELS[hostelType].join(', ')}`);
         return res.status(400).json({ success: false, message: 'Invalid hostel name for room delivery.' });
       }
       if (hostelType === 'boys' && (!roomNumber || !roomNumber.trim())) {

@@ -31,7 +31,7 @@ router.use(authenticateToken, requireRole('admin'));
  */
 router.post('/', async (req, res) => {
   try {
-    const { name, cuisine, location, owner_phone, owner_password, is_active, restaurant_available, image_url } = req.body;
+    const { name, cuisine, location, owner_phone, owner_password, is_active, restaurant_available, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max } = req.body;
 
     // Basic validation
     if (!name) {
@@ -85,12 +85,17 @@ router.post('/', async (req, res) => {
       is_active: is_active !== undefined ? is_active : true,
       restaurant_available: restaurant_available !== undefined ? restaurant_available : true,
       image_url: image_url || null,
+      badge_url: badge_url || null,
+      rating: rating !== undefined && rating !== null && rating !== '' ? parseFloat(rating) : null,
+      rating_count: rating_count !== undefined && rating_count !== null && rating_count !== '' ? parseInt(rating_count, 10) : null,
+      delivery_time_min: delivery_time_min !== undefined && delivery_time_min !== null && delivery_time_min !== '' ? parseInt(delivery_time_min, 10) : null,
+      delivery_time_max: delivery_time_max !== undefined && delivery_time_max !== null && delivery_time_max !== '' ? parseInt(delivery_time_max, 10) : null,
     };
 
     const { data: restaurant, error: insertError } = await supabase
       .from('restaurants')
       .insert([insertObj])
-      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url')
+      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max')
       .single();
 
     if (insertError) {
@@ -130,7 +135,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { owner_phone, restaurant_available, is_active, image_url } = req.body;
+    const { owner_phone, restaurant_available, is_active, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max } = req.body;
 
     const supabase = getSupabase();
 
@@ -175,6 +180,26 @@ router.put('/:id', async (req, res) => {
     if (image_url !== undefined) {
       updateObj.image_url = image_url || null;
     }
+    // badge_url: allow explicit null (to clear) or a string URL
+    if (badge_url !== undefined) {
+      updateObj.badge_url = badge_url || null;
+    }
+    // rating: allow explicit null (to clear) or a numeric value 0–5
+    if (rating !== undefined) {
+      updateObj.rating = rating !== null && rating !== '' ? parseFloat(rating) : null;
+    }
+    // rating_count: allow explicit null (to clear) or an integer
+    if (rating_count !== undefined) {
+      updateObj.rating_count = rating_count !== null && rating_count !== '' ? parseInt(rating_count, 10) : null;
+    }
+    // delivery_time_min
+    if (delivery_time_min !== undefined) {
+      updateObj.delivery_time_min = delivery_time_min !== null && delivery_time_min !== '' ? parseInt(delivery_time_min, 10) : null;
+    }
+    // delivery_time_max
+    if (delivery_time_max !== undefined) {
+      updateObj.delivery_time_max = delivery_time_max !== null && delivery_time_max !== '' ? parseInt(delivery_time_max, 10) : null;
+    }
 
     // If no fields to update, return 400
     if (Object.keys(updateObj).length === 0) {
@@ -190,7 +215,7 @@ router.put('/:id', async (req, res) => {
       .from('restaurants')
       .update(updateObj)
       .eq('id', id)
-      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url')
+      .select('id, name, cuisine, location, owner_phone, is_active, restaurant_available, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max')
       .single();
 
     if (updateError) {
@@ -229,6 +254,11 @@ router.put('/:id', async (req, res) => {
         is_active: restaurant.is_active,
         restaurant_available: restaurant.restaurant_available,
         image_url: restaurant.image_url,
+        badge_url: restaurant.badge_url,
+        rating: restaurant.rating,
+        rating_count: restaurant.rating_count,
+        delivery_time_min: restaurant.delivery_time_min,
+        delivery_time_max: restaurant.delivery_time_max,
       }
     });
   } catch (err) {
@@ -334,5 +364,227 @@ router.post('/:id/reset-password', async (req, res) => {
     });
   }
 });
+
+// ─── DELETE /:id — Permanently delete a restaurant ───────────────────────────
+
+/**
+ * DELETE /:id
+ * Requires admin role (enforced by router-level middleware).
+ *
+ * Performs a complete, dependency-aware restaurant deletion:
+ *   1. Validates restaurant exists
+ *   2. Collects all image URLs (restaurant + menu items) for storage cleanup
+ *   3. Deletes menu_items belonging to this restaurant
+ *   4. Nullifies restaurant_id on historical orders (preserves order/settlement data)
+ *   5. Nullifies restaurant_id on pending_orders
+ *   6. Deactivates the restaurant owner's Supabase Auth account
+ *   7. Deletes the restaurant row
+ *   8. Deletes images from R2 storage (non-blocking, best-effort)
+ *
+ * Historical orders/settlements are preserved with restaurant_id = NULL.
+ * The order rows still contain all financial data (amounts, items, timestamps).
+ *
+ * Returns 200 on success, 404 if not found, 500 on failure.
+ */
+router.delete('/:id', async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const supabase = getSupabase();
+
+    // ─── Step 1: Fetch restaurant (validate existence) ─────────────────────
+    const { data: restaurant, error: fetchError } = await supabase
+      .from('restaurants')
+      .select('id, name, owner_phone, image_url, badge_url')
+      .eq('id', id)
+      .single();
+
+    if (fetchError || !restaurant) {
+      return res.status(404).json({
+        success: false,
+        error: 'Not Found',
+        message: 'Restaurant not found'
+      });
+    }
+
+    // ─── Step 2: Collect all image URLs for later R2 cleanup ───────────────
+    const imageUrlsToDelete = [];
+    if (restaurant.image_url) {
+      imageUrlsToDelete.push(restaurant.image_url);
+    }
+    if (restaurant.badge_url) {
+      imageUrlsToDelete.push(restaurant.badge_url);
+    }
+
+    // Fetch menu item images
+    const { data: menuItems } = await supabase
+      .from('menu_items')
+      .select('image_url')
+      .eq('restaurant_id', id)
+      .not('image_url', 'is', null);
+
+    if (menuItems && menuItems.length > 0) {
+      menuItems.forEach(item => {
+        if (item.image_url) imageUrlsToDelete.push(item.image_url);
+      });
+    }
+
+    // ─── Step 3: Delete menu_items for this restaurant ─────────────────────
+    const { error: menuDeleteError } = await supabase
+      .from('menu_items')
+      .delete()
+      .eq('restaurant_id', id);
+
+    if (menuDeleteError) {
+      console.error('[AdminRestaurants] DELETE /:id menu_items deletion failed:', menuDeleteError.message);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to delete restaurant menu items. Restaurant was not deleted.'
+      });
+    }
+
+    // ─── Step 4: Nullify restaurant_id on historical orders ────────────────
+    // This preserves order/settlement/analytics data while removing the FK reference
+    const { error: ordersUpdateError } = await supabase
+      .from('orders')
+      .update({ restaurant_id: null })
+      .eq('restaurant_id', id);
+
+    if (ordersUpdateError) {
+      console.error('[AdminRestaurants] DELETE /:id orders nullify failed:', ordersUpdateError.message);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to update order records. Restaurant was not deleted.'
+      });
+    }
+
+    // ─── Step 5: Nullify restaurant_id on pending_orders ───────────────────
+    const { error: pendingUpdateError } = await supabase
+      .from('pending_orders')
+      .update({ restaurant_id: null })
+      .eq('restaurant_id', id);
+
+    if (pendingUpdateError) {
+      console.error('[AdminRestaurants] DELETE /:id pending_orders nullify failed:', pendingUpdateError.message);
+      // Non-fatal: pending_orders may not have any rows referencing this restaurant
+      // Log and continue
+    }
+
+    // ─── Step 6: Deactivate Supabase Auth account ──────────────────────────
+    if (restaurant.owner_phone) {
+      const syntheticEmail = `${restaurant.owner_phone}@restaurant.niva.in`;
+      try {
+        const { data: { users }, error: listError } = await supabase.auth.admin.listUsers();
+        if (!listError && users) {
+          const authUser = users.find(u => u.email === syntheticEmail);
+          if (authUser) {
+            // Ban the user (prevents login) rather than deleting
+            // This is safer — deletion could fail if user has other references
+            await supabase.auth.admin.updateUserById(authUser.id, {
+              ban_duration: '876000h', // ~100 years = effectively permanent
+              user_metadata: { ...authUser.user_metadata, restaurant_deleted: true, deleted_at: new Date().toISOString() }
+            });
+            console.log(`[AdminRestaurants] Banned auth user for deleted restaurant: ${syntheticEmail}`);
+          }
+        }
+      } catch (authErr) {
+        // Auth cleanup failure is non-fatal — log and continue
+        console.error('[AdminRestaurants] Auth deactivation warning:', authErr.message);
+      }
+    }
+
+    // ─── Step 7: Delete the restaurant row ─────────────────────────────────
+    const { error: deleteError } = await supabase
+      .from('restaurants')
+      .delete()
+      .eq('id', id);
+
+    if (deleteError) {
+      console.error('[AdminRestaurants] DELETE /:id restaurant deletion failed:', deleteError.message);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to delete restaurant. Some related records may have been modified.'
+      });
+    }
+
+    // ─── Step 8: Delete R2 images (best-effort, non-blocking) ──────────────
+    // This runs async — we don't wait for it or fail the request if storage cleanup fails
+    if (imageUrlsToDelete.length > 0) {
+      deleteR2Images(imageUrlsToDelete).catch(err => {
+        console.error('[AdminRestaurants] R2 image cleanup error (non-fatal):', err.message);
+      });
+    }
+
+    console.log(`[AdminRestaurants] Restaurant deleted successfully: ${restaurant.name} (${id})`);
+
+    return res.status(200).json({
+      success: true,
+      message: `Restaurant "${restaurant.name}" deleted successfully`,
+      deletedImages: imageUrlsToDelete.length
+    });
+  } catch (err) {
+    console.error('[AdminRestaurants] DELETE /:id unexpected error:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Internal Server Error',
+      message: 'An unexpected error occurred while deleting the restaurant'
+    });
+  }
+});
+
+/**
+ * Delete images from Cloudflare R2 storage.
+ * Best-effort — logs failures but does not throw.
+ *
+ * @param {string[]} imageUrls - Array of public CDN URLs to delete
+ */
+async function deleteR2Images(imageUrls) {
+  const { S3Client, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+
+  const endpoint = process.env.R2_ENDPOINT;
+  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
+  const bucket = process.env.R2_BUCKET_NAME;
+
+  if (!endpoint || !accessKeyId || !secretAccessKey || !bucket) {
+    console.warn('[AdminRestaurants] R2 credentials not configured — skipping image cleanup');
+    return;
+  }
+
+  const client = new S3Client({
+    region: 'auto',
+    endpoint,
+    credentials: { accessKeyId, secretAccessKey },
+  });
+
+  for (const url of imageUrls) {
+    try {
+      const fileKey = extractKeyFromUrl(url);
+      if (!fileKey) continue;
+
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: fileKey }));
+      console.log(`[AdminRestaurants] Deleted R2 image: ${fileKey}`);
+    } catch (err) {
+      console.warn(`[AdminRestaurants] Failed to delete R2 image ${url}: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Extract R2 object key from a full public CDN URL.
+ * e.g. "https://cdn.example.com/menus/uuid.webp" → "menus/uuid.webp"
+ */
+function extractKeyFromUrl(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname.replace(/^\//, '');
+  } catch {
+    return null;
+  }
+}
 
 module.exports = router;

@@ -2339,18 +2339,48 @@ app.post('/api/payment/create-order', async (req, res) => {
 
     const vendorId = bodyVendorId || bodyVendorIdSnake || vendorCatalog.DEFAULT_VENDOR_ID;
 
-    const { data: vendorRow } = await supabase
-      .from('vendors')
-      .select('id, name, is_active')
-      .eq('id', vendorId)
-      .maybeSingle();
+    // If vendorId looks like a UUID (restaurant ID), check the restaurants table directly.
+    // Legacy 'niva-fastfoods' style IDs go through the vendors table as before.
+    const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
 
-    if (!vendorRow || !vendorRow.is_active) {
-      return res.status(400).json({
-        success: false,
-        message: 'This restaurant is not available right now.',
-        error_code: 'VENDOR_UNAVAILABLE',
-      });
+    if (isRestaurantUUID) {
+      // Direct restaurant lookup — check is_active and restaurant_available
+      const { data: restaurantRow } = await supabase
+        .from('restaurants')
+        .select('id, name, is_active, restaurant_available')
+        .eq('id', vendorId)
+        .maybeSingle();
+
+      if (!restaurantRow || !restaurantRow.is_active) {
+        return res.status(400).json({
+          success: false,
+          message: 'This restaurant is not available right now.',
+          error_code: 'VENDOR_UNAVAILABLE',
+        });
+      }
+
+      if (restaurantRow.restaurant_available === false) {
+        return res.status(400).json({
+          success: false,
+          message: 'This restaurant is currently closed.',
+          error_code: 'VENDOR_CLOSED',
+        });
+      }
+    } else {
+      // Legacy vendor table check
+      const { data: vendorRow } = await supabase
+        .from('vendors')
+        .select('id, name, is_active')
+        .eq('id', vendorId)
+        .maybeSingle();
+
+      if (!vendorRow || !vendorRow.is_active) {
+        return res.status(400).json({
+          success: false,
+          message: 'This restaurant is not available right now.',
+          error_code: 'VENDOR_UNAVAILABLE',
+        });
+      }
     }
 
     const { data: vendorSettings } = await supabase

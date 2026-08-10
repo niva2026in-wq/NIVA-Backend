@@ -107,6 +107,52 @@ router.post('/', async (req, res) => {
       });
     }
 
+    // Create Supabase Auth user if phone + password were provided
+    // This is required so the restaurant owner can sign in via the portal
+    if (owner_phone && owner_password) {
+      const syntheticEmail = `${owner_phone}@restaurant.niva.in`;
+      try {
+        const { data: authData, error: authError } = await supabase.auth.admin.createUser({
+          email: syntheticEmail,
+          password: owner_password,
+          email_confirm: true,
+          user_metadata: {
+            name: restaurant.name,
+            phone: owner_phone,
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id,
+          },
+          app_metadata: {
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id,
+          },
+        });
+
+        if (authError) {
+          // If user already exists, update them instead
+          if (authError.message && authError.message.includes('already been registered')) {
+            const { data: { users } } = await supabase.auth.admin.listUsers();
+            const existing = users?.find(u => u.email === syntheticEmail);
+            if (existing) {
+              await supabase.auth.admin.updateUserById(existing.id, {
+                password: owner_password,
+                app_metadata: { role: 'restaurant_owner', restaurantId: restaurant.id },
+                user_metadata: { name: restaurant.name, phone: owner_phone, role: 'restaurant_owner', restaurantId: restaurant.id },
+              });
+            }
+          } else {
+            console.error('[AdminRestaurants] POST / Supabase Auth create warning:', authError.message);
+          }
+        } else if (authData?.user) {
+          // Store the supabase_id on the restaurant row (best-effort)
+          await supabase.from('restaurants').update({ supabase_id: authData.user.id }).eq('id', restaurant.id);
+        }
+      } catch (authErr) {
+        // Auth creation failure is non-fatal for the admin — restaurant row is already saved
+        console.error('[AdminRestaurants] POST / Supabase Auth sync warning:', authErr.message);
+      }
+    }
+
     return res.status(201).json({
       success: true,
       restaurant
@@ -332,17 +378,38 @@ router.post('/:id/reset-password', async (req, res) => {
     }
 
     // Sync with Supabase Auth if owner_phone exists
+    // Creates the auth user if they don't exist yet (handles restaurants created before this fix)
     if (restaurant.owner_phone) {
       const syntheticEmail = `${restaurant.owner_phone}@restaurant.niva.in`;
       try {
-        // Find the Supabase Auth user by email
         const { data: { users }, error: listError } = await supabase.auth.admin.listUsers();
         if (!listError && users) {
           const authUser = users.find(u => u.email === syntheticEmail);
           if (authUser) {
+            // User exists — update password (and unban in case they were banned)
             await supabase.auth.admin.updateUserById(authUser.id, {
-              password: new_password
+              password: new_password,
+              ban_duration: 'none',
             });
+            console.log('[AdminRestaurants] Updated Supabase Auth password for:', syntheticEmail);
+          } else {
+            // User doesn't exist yet — create them now
+            const { data: authData, error: createError } = await supabase.auth.admin.createUser({
+              email: syntheticEmail,
+              password: new_password,
+              email_confirm: true,
+              user_metadata: { phone: restaurant.owner_phone, role: 'restaurant_owner', restaurantId: id },
+              app_metadata: { role: 'restaurant_owner', restaurantId: id },
+            });
+            if (createError) {
+              console.error('[AdminRestaurants] Supabase Auth create warning on reset:', createError.message);
+            } else {
+              console.log('[AdminRestaurants] Created Supabase Auth user on reset for:', syntheticEmail);
+              // Store supabase_id if not already set
+              if (authData?.user) {
+                await supabase.from('restaurants').update({ supabase_id: authData.user.id }).eq('id', id);
+              }
+            }
           }
         }
       } catch (syncErr) {

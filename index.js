@@ -2062,7 +2062,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     // Delivery charge tiers (matches frontend roomDeliveryUtils.js)
     const calculateCharge = (packets) => {
       const count = parseInt(packets) || 0;
-      if (count <= 2) return 29;
+      if (count <= 2) return 15;
       if (count <= 4) return 49;
       if (count <= 6) return 55;
       if (count <= 8) return 59;
@@ -2071,7 +2071,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
     const calculatePartnerEarning = (packets) => {
       const count = parseInt(packets) || 0;
-      if (count <= 2) return 20;
+      if (count <= 2) return 15;
       if (count <= 4) return 30;
       if (count <= 6) return 38;
       if (count <= 8) return 42;

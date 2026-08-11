@@ -149,23 +149,82 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    // Credentials valid — sign into Supabase Auth with synthetic email
+    // Credentials valid — sign into Supabase Auth with synthetic email.
+    // Auto-provision the Auth user if it doesn't exist yet.
     const syntheticEmail = `${phone}@restaurant.niva.in`;
-    const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
+    let authData = null;
+
+    const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
       email: syntheticEmail,
       password: password
     });
 
-    if (authError || !authData?.session) {
-      // Auth sign-in failed; still consider credentials valid from our perspective
-      // but we can't issue a session token
-      console.error('[RestaurantPortal] POST /login Supabase auth error:', authError?.message);
-      recordFailedAttempt(phone);
-      return res.status(401).json({
-        success: false,
-        error: 'Unauthorized',
-        message: 'Invalid credentials'
+    if (signInError || !signInData?.session) {
+      // Auth user missing or password mismatch in Supabase — try to create/update it
+      console.warn('[RestaurantPortal] signInWithPassword failed, attempting auto-provision:', signInError?.message);
+
+      // Check if the user already exists (password may be stale after re-hash)
+      const { data: { users }, error: listError } = await supabase.auth.admin.listUsers({ perPage: 1000 });
+      const existingUser = !listError && users?.find(u => u.email === syntheticEmail);
+
+      if (existingUser) {
+        // User exists but password is out of sync — update it to match the DB hash
+        const { error: updateError } = await supabase.auth.admin.updateUserById(existingUser.id, {
+          password: password,
+          email_confirm: true,
+          user_metadata: {
+            name: restaurant.name,
+            phone,
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id
+          },
+          app_metadata: {
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id
+          }
+        });
+        if (updateError) {
+          console.error('[RestaurantPortal] Failed to update auth user:', updateError.message);
+          recordFailedAttempt(phone);
+          return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Invalid credentials' });
+        }
+      } else {
+        // No auth user at all — create one now
+        const { error: createError } = await supabase.auth.admin.createUser({
+          email: syntheticEmail,
+          password: password,
+          email_confirm: true,
+          user_metadata: {
+            name: restaurant.name,
+            phone,
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id
+          },
+          app_metadata: {
+            role: 'restaurant_owner',
+            restaurantId: restaurant.id
+          }
+        });
+        if (createError) {
+          console.error('[RestaurantPortal] Failed to create auth user:', createError.message);
+          recordFailedAttempt(phone);
+          return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Invalid credentials' });
+        }
+      }
+
+      // Retry sign-in now that the user is provisioned / updated
+      const { data: retryData, error: retryError } = await supabase.auth.signInWithPassword({
+        email: syntheticEmail,
+        password: password
       });
+      if (retryError || !retryData?.session) {
+        console.error('[RestaurantPortal] Retry sign-in failed:', retryError?.message);
+        recordFailedAttempt(phone);
+        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Invalid credentials' });
+      }
+      authData = retryData;
+    } else {
+      authData = signInData;
     }
 
     // Reset rate limiter on success

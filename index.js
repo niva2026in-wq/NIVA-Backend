@@ -2450,7 +2450,7 @@ app.post('/api/payment/create-order', async (req, res) => {
 
       // Server-side room delivery charge calculation (never trust client)
       const totalQty = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
-      if (totalQty <= 2) serverRoomDeliveryCharge = 29;
+      if (totalQty <= 2) serverRoomDeliveryCharge = 15;
       else if (totalQty <= 4) serverRoomDeliveryCharge = 49;
       else if (totalQty <= 6) serverRoomDeliveryCharge = 55;
       else if (totalQty <= 8) serverRoomDeliveryCharge = 59;

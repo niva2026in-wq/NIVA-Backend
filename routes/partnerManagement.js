@@ -25,6 +25,41 @@ const router = express.Router();
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
 /**
+ * Attach the restaurant contact phone (and name) to each order so the partner
+ * UI can show a "Call Restaurant" action for NIVA Foods orders.
+ * The restaurant's contact number is stored in restaurants.owner_phone.
+ * NIVA Deliveries orders (no restaurant_id) are returned unchanged.
+ */
+async function enrichOrdersWithRestaurant(supabase, orders) {
+  if (!Array.isArray(orders) || orders.length === 0) return orders;
+
+  const restaurantIds = [...new Set(orders.map((o) => o.restaurant_id).filter(Boolean))];
+  if (restaurantIds.length === 0) return orders;
+
+  const { data: restaurants, error } = await supabase
+    .from('restaurants')
+    .select('id, name, owner_phone')
+    .in('id', restaurantIds);
+
+  if (error) {
+    // Non-fatal: return orders without the phone rather than failing the request.
+    console.error('[PARTNER] enrichOrdersWithRestaurant failed:', error.message);
+    return orders;
+  }
+
+  const byId = new Map((restaurants || []).map((r) => [r.id, r]));
+  return orders.map((o) => {
+    const r = o.restaurant_id ? byId.get(o.restaurant_id) : null;
+    if (!r) return o;
+    return {
+      ...o,
+      restaurant_phone: o.restaurant_phone || r.owner_phone || null,
+      vendor_name: o.vendor_name || r.name || null,
+    };
+  });
+}
+
+/**
  * Resolve partner row from the authenticated Supabase user.
  * Primary lookup: supabase_id (set on new partners or after migration).
  * Fallback: phone extracted from the synthetic email (phone@partner.com).
@@ -207,7 +242,8 @@ router.get(
 
       if (error) throw error;
 
-      return res.json({ success: true, orders: orders || [] });
+      const enriched = await enrichOrdersWithRestaurant(supabase, orders || []);
+      return res.json({ success: true, orders: enriched });
     } catch (err) {
       console.error('[PARTNER] GET /available-orders error:', err.message);
       return res.status(500).json({ success: false, message: 'Failed to fetch available orders' });
@@ -390,7 +426,8 @@ router.get(
           'number_of_packets, vendor_platform, room_delivery_charge, partner_amount, ' +
           'payment_method, food_amount, created_at, placed_at, taken_at, ' +
           'out_for_delivery_at, delivered_at, delivery_slot, delivery_date, ' +
-          'delivery_mode, order_date, updated_at, cod_tax, settlement_breakdown'
+          'delivery_mode, order_date, updated_at, cod_tax, settlement_breakdown, ' +
+          'restaurant_id, vendor_name'
         )
         .eq('assigned_partner_id', partner.id)
         .order('created_at', { ascending: false });
@@ -404,7 +441,8 @@ router.get(
       const { data: orders, error } = await query;
       if (error) throw error;
 
-      return res.json({ success: true, orders: orders || [] });
+      const enriched = await enrichOrdersWithRestaurant(supabase, orders || []);
+      return res.json({ success: true, orders: enriched });
     } catch (err) {
       console.error('[PARTNER] GET /my-orders error:', err.message);
       return res.status(500).json({ success: false, message: 'Failed to fetch orders' });

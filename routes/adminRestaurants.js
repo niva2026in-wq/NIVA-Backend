@@ -31,7 +31,7 @@ router.use(authenticateToken, requireRole('admin'));
  */
 router.post('/', async (req, res) => {
   try {
-    const { name, cuisine, location, owner_phone, owner_password, is_active, restaurant_available, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max } = req.body;
+    const { name, cuisine, location, owner_phone, owner_password, owner_email, is_active, restaurant_available, image_url, badge_url, rating, rating_count, delivery_time_min, delivery_time_max } = req.body;
 
     // Basic validation
     if (!name) {
@@ -81,6 +81,7 @@ router.post('/', async (req, res) => {
       cuisine: cuisine || null,
       location: location || null,
       owner_phone: owner_phone || null,
+      owner_email: owner_email ? owner_email.trim().toLowerCase() : null,
       owner_password_hash,
       is_active: is_active !== undefined ? is_active : true,
       restaurant_available: restaurant_available !== undefined ? restaurant_available : true,

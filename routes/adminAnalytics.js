@@ -487,8 +487,18 @@ router.get('/orders-search', async (req, res) => {
     if (deliveryType && deliveryType !== 'all') query = query.eq('delivery_type', deliveryType);
 
     if (q) {
-      // Search across multiple fields using OR
-      query = query.or(`customer_name.ilike.%${q}%,customer_phone.ilike.%${q}%,partner_name.ilike.%${q}%,payment_id.ilike.%${q}%,id.ilike.%${q}%`);
+      // Sanitize the search term to avoid breaking the .or() filter's comma-delimited
+      // grammar. Commas, parentheses and control characters are stripped.
+      const safeQ = String(q).replace(/[,()]/g, ' ').trim();
+      if (safeQ.length > 0) {
+        // Search across multiple fields using OR — includes the human-readable order_number
+        // (e.g. MN247, MR102) alongside existing search targets.
+        query = query.or(
+          `order_number.ilike.%${safeQ}%,customer_name.ilike.%${safeQ}%,` +
+          `customer_phone.ilike.%${safeQ}%,partner_name.ilike.%${safeQ}%,` +
+          `payment_id.ilike.%${safeQ}%,id.ilike.%${safeQ}%`
+        );
+      }
     }
 
     const { data: orders, error } = await query;

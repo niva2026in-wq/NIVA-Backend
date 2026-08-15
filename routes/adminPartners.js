@@ -44,7 +44,7 @@ router.get('/', async (req, res) => {
     const { data, error } = await supabase
       .from('partners')
       .select(
-        'id, supabase_id, name, phone, gender, is_online, active, role, ' +
+        'id, supabase_id, name, phone, email, gender, is_online, active, role, ' +
         'lunch_slot_active, evening_slot_active, ' +
         'lunch_room_delivery_active, evening_room_delivery_active, ' +
         'fast_foods_active, biryani_active, created_at, updated_at'
@@ -62,7 +62,7 @@ router.get('/', async (req, res) => {
 // ─── POST / (create partner) ────────────────────────────────────────────────
 router.post('/', async (req, res) => {
   try {
-    const { name, phone, password, gender } = req.body;
+    const { name, phone, password, gender, email } = req.body;
 
     if (!name || !phone || !password) {
       return res.status(400).json({ success: false, message: 'name, phone, and password are required' });
@@ -114,6 +114,7 @@ router.post('/', async (req, res) => {
         supabase_id: supabaseUid,
         name,
         phone,
+        email: email && email.includes('@') ? email.trim().toLowerCase() : null,
         password: '[managed_by_supabase_auth]', // sentinel — never used for auth
         gender: gender || null,
         is_online: false,
@@ -127,7 +128,7 @@ router.post('/', async (req, res) => {
         biryani_active: true,
       }])
       .select(
-        'id, supabase_id, name, phone, gender, is_online, active, role, created_at'
+        'id, supabase_id, name, phone, email, gender, is_online, active, role, created_at'
       )
       .single();
 
@@ -170,9 +171,9 @@ router.get('/online-status', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, phone, gender } = req.body;
+    const { name, phone, gender, email } = req.body;
 
-    if (!name && !phone && gender === undefined) {
+    if (!name && !phone && gender === undefined && email === undefined) {
       return res.status(400).json({ success: false, message: 'No fields to update' });
     }
     if (phone && !/^[0-9]{10}$/.test(phone)) {
@@ -201,12 +202,13 @@ router.put('/:id', async (req, res) => {
     if (name) updates.name = name;
     if (phone) updates.phone = phone;
     if (gender !== undefined) updates.gender = gender;
+    if (email !== undefined) updates.email = email ? email.trim().toLowerCase() : null;
 
     const { data, error } = await supabase
       .from('partners')
       .update(updates)
       .eq('id', id)
-      .select('id, name, phone, gender, is_online, active, role, created_at, updated_at')
+      .select('id, name, phone, email, gender, is_online, active, role, created_at, updated_at')
       .single();
 
     if (error) throw error;

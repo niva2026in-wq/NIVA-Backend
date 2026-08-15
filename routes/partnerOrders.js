@@ -67,7 +67,7 @@ router.put(
       }
 
       // Reject transitions to restaurant owner statuses
-      const restaurantOwnerStatuses = ['accepted', 'preparing', 'ready_for_pickup'];
+      const restaurantOwnerStatuses = ['accepted', 'preparing', 'prepared', 'arrived_at_campus', 'ready_for_pickup'];
       if (restaurantOwnerStatuses.includes(targetStatus)) {
         return res.status(403).json({
           success: false,

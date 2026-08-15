@@ -11,6 +11,7 @@ const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
 const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
 const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
+const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
 const vendorCatalog = require('./lib/vendorCatalog');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
@@ -226,11 +227,9 @@ const supabase = createClient(
 );
 
 // ========================================
-// DEBUG: Order verification endpoint
+// DEBUG: Order verification endpoint (ADMIN ONLY)
 // ========================================
-// Use this to verify the orders table schema and recent orders.
-// Call: GET /api/debug/orders-check
-app.get('/api/debug/orders-check', async (req, res) => {
+app.get('/api/debug/orders-check', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     console.log('ðŸ” [DEBUG] Orders check endpoint hit');
 
@@ -319,9 +318,9 @@ app.get('/api/debug/orders-check', async (req, res) => {
 });
 
 // ========================================
-// DEBUG: Verify a specific payment ID
+// DEBUG: Verify a specific payment ID (ADMIN ONLY)
 // ========================================
-app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
+app.get('/api/debug/payment-status/:paymentId', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { paymentId } = req.params;
     console.log(`ðŸ” [DEBUG] Checking payment status for: ${paymentId}`);
@@ -694,29 +693,42 @@ app.use(
 );
 
 // Common NIVA Footer for all emails - function to generate unique content per email
-// This prevents Gmail from collapsing/trimming the footer as "quoted text"
+// Updated: Instagram + WhatsApp Channel + 8332929646
 const getNivaEmailFooter = () => {
   const uniqueId = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
   return `
-              <div style="margin-top: 30px; padding-top: 25px; border-top: 2px solid #E5E7EB;">
-                <h3 style="margin: 0 0 15px 0; color: #16A34A; text-align: center;">Stay Connected with NIVA </h3>
-              
-                <div style="background-color: #F0FDF4; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 8px 0;">Join our official WhatsApp Channel for updates &amp; offers:</p>
-                  <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #16A34A; font-weight: bold; text-decoration: underline;">https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v</a>
-                </div>
-                
-                <div style="background-color: #F3F4F6; padding: 15px; border-radius: 8px; margin-bottom: 15px; text-align: center;">
-                  <p style="margin: 0 0 10px 0; font-weight: bold;">Thank you for ordering with us!</p>
-                  <p style="margin: 0 0 5px 0;">For Room Deliveries(Boys): <strong>9876027082</strong></p>
-                  <p style="margin: 0 0 5px 0;">For Room Deliveries(Girls): <strong>9618263400</strong></p>
-                  <p style="margin: 0 0 0 0;">For Any Issues: <strong>9392178949</strong></p>
-                </div>
-                
-                <p style="text-align: center; color: #6B7280; margin: 15px 0 5px 0;">Thank you for choosing <strong>NIVA</strong></p>
-                <p style="text-align: center; color: #6B7280; margin: 0; font-weight: bold;">Team NIVA</p>
+              <div style="margin-top: 30px; padding-top: 20px; border-top: 1px solid #E5E7EB;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="text-align: center;">
+                  <tr>
+                    <td style="padding: 15px 0;">
+                      <p style="margin: 0 0 12px 0; font-size: 16px; color: #111827; font-weight: 700; letter-spacing: 0.5px;">NIVA</p>
+                      <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 auto;">
+                        <tr>
+                          <td style="padding: 0 12px;">
+                            <a href="https://www.instagram.com/niva2026.in/" style="text-decoration: none; display: inline-block;">
+                              <img src="https://cdn-icons-png.flaticon.com/32/174/174855.png" alt="Instagram" width="24" height="24" style="display: block; border: 0;" />
+                            </a>
+                          </td>
+                          <td style="padding: 0 12px;">
+                            <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="text-decoration: none; display: inline-block;">
+                              <img src="https://cdn-icons-png.flaticon.com/32/733/733585.png" alt="WhatsApp" width="24" height="24" style="display: block; border: 0;" />
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                      <p style="margin: 12px 0 4px 0; font-size: 12px; color: #9CA3AF;">
+                        <a href="https://www.instagram.com/niva2026.in/" style="color: #6B7280; text-decoration: none;">Instagram</a>
+                        &nbsp;&nbsp;&middot;&nbsp;&nbsp;
+                        <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #6B7280; text-decoration: none;">WhatsApp Channel</a>
+                      </p>
+                      <p style="margin: 8px 0 0 0; font-size: 12px; color: #9CA3AF;">
+                        For any other queries: <strong style="color: #374151;">8332929646</strong>
+                      </p>
+                    </td>
+                  </tr>
+                </table>
               </div>
-              <div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">&#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; &#847; ${uniqueId}</div>`;
+              <div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">&#847; &#847; &#847; ${uniqueId}</div>`;
 };
 // Keep backward compat reference
 const nivaEmailFooter = getNivaEmailFooter();
@@ -1201,16 +1213,14 @@ const emailTemplates = {
   }
 };
 
-// Helper function to send emails to all stakeholders
+// Helper function to send emails to customer ONLY
+// Admin and partner notifications are handled by the targeted notificationService
 async function sendEmailsToAll(templateType, orderData) {
-  const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
-  const partnerEmail = process.env.PARTNER_EMAIL;
-  
   const templates = emailTemplates[templateType];
   const transporter = getTransporter();
   
   try {
-    // Send to customer
+    // Send to customer ONLY
     if (orderData.customer_email) {
       const customerEmail = templates.customer(orderData);
       await transporter.sendMail({
@@ -1219,32 +1229,12 @@ async function sendEmailsToAll(templateType, orderData) {
         subject: customerEmail.subject,
         html: customerEmail.html
       });
-      console.log(` Customer email sent for ${templateType}`);
+      console.log('[EMAIL] Customer email sent for ' + templateType);
     }
-    
-    // Send to admin
-    const adminEmailTemplate = templates.admin(orderData);
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: adminEmail,
-      subject: adminEmailTemplate.subject,
-      html: adminEmailTemplate.html
-    });
-    console.log(` Admin email sent for ${templateType}`);
-    
-    // Send to partner
-    if (partnerEmail) {
-      const partnerEmailTemplate = templates.partner(orderData);
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: partnerEmail,
-        subject: partnerEmailTemplate.subject,
-        html: partnerEmailTemplate.html
-      });
-      console.log(` Partner email sent for ${templateType}`);
-    }
+    // NOTE: Admin and partner emails are NOT sent from here.
+    // They are routed by lib/notificationService.js to the correct recipients.
   } catch (error) {
-    console.error(`âŒ Error sending emails for ${templateType}:`, error.message);
+    console.error('[EMAIL] Error sending customer email for ' + templateType + ':', error.message);
   }
 }
 
@@ -1264,6 +1254,19 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
       partner_phone: 'Contact Soon',
       source: meta.source || 'payment',
     });
+
+    // Trigger targeted notification system (restaurant + partner based on routing)
+    if (order.restaurant_id) {
+      // NIVA Foods order
+      notifyNivaFoodsOrderPlaced(order).catch(err => {
+        console.error('[NOTIFY] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
+      });
+    } else if (order.delivery_type === 'room') {
+      // NIVA Deliveries (external room delivery)
+      notifyNivaDeliveriesOrderPlaced(order).catch(err => {
+        console.error('[NOTIFY] notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
+      });
+    }
   } catch (e) {
     console.error('[NOTIFY] registerOrderPlacedNotifier:', e.message);
   }
@@ -2306,6 +2309,12 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       }
 
       console.log('COD room delivery order created:', savedOrder.id, '| amount:', finalTotalAmount);
+
+      // Trigger notifications for COD order (non-blocking)
+      notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
+        console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
+      });
+
       return res.json({ success: true, orderId: savedOrder.id });
     }
 
@@ -3172,18 +3181,48 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       return res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
     }
 
-    // Parse JSON fields and add a normalized display label
-    const STATUS_DISPLAY = {
-      placed: 'Pending',
-      pending: 'Pending',
-      accepted: 'Accepted',
-      preparing: 'Being Prepared',
-      ready_for_pickup: 'Ready for Pickup',
-      taken: 'Accepted',
-      picked_up: 'Out for Delivery',
-      out_for_delivery: 'Out for Delivery',
-      delivered: 'Delivered',
-      cancelled: 'Cancelled'
+    // Parse JSON fields and add a normalized display label.
+    // NIVA Foods Room Delivery introduces two additional customer-visible statuses:
+    //   - 'prepared'          → "Order Prepared"
+    //   - 'arrived_at_campus' → "Arrived at Campus"
+    // For room-delivery orders, 'out_for_delivery' displays as
+    // "Delivery Partner Took Order" (the customer never sees the words
+    // "Out for Delivery" for room delivery).
+    const buildStatusDisplay = (order) => {
+      const s = order.status;
+      const isRoom = order.delivery_type === 'room';
+      if (isRoom) {
+        const map = {
+          placed:            'Order Placed',
+          pending:           'Order Placed',
+          taken:             'Restaurant is Preparing',
+          accepted:          'Restaurant is Preparing',
+          preparing:         'Restaurant is Preparing',
+          prepared:          'Order Prepared',
+          arrived_at_campus: 'Arrived at Campus',
+          ready_for_pickup:  'Arrived at Campus',
+          picked_up:         'Out for Delivery',
+          out_for_delivery:  'Out for Delivery',
+          delivered:         'Delivered',
+          cancelled:         'Cancelled',
+          rejected:          'Cancelled',
+        };
+        return map[s] || s;
+      }
+      const map = {
+        placed:           'Pending',
+        pending:          'Pending',
+        accepted:         'Accepted',
+        preparing:        'Being Prepared',
+        prepared:         'Order Prepared',
+        ready_for_pickup: 'Ready for Pickup',
+        taken:            'Accepted',
+        picked_up:        'Out for Delivery',
+        out_for_delivery: 'Out for Delivery',
+        delivered:        'Delivered',
+        cancelled:        'Cancelled',
+      };
+      return map[s] || s;
     };
 
     const parsedOrders = (data || []).map(order => {
@@ -3197,7 +3236,7 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
         ...orderWithoutJoin,
         items,
         vendor_phone,
-        status_display: STATUS_DISPLAY[order.status] || order.status
+        status_display: buildStatusDisplay(order)
       };
     });
 

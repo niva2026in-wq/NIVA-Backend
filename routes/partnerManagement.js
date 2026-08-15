@@ -189,15 +189,18 @@ router.put(
  * Returns unassigned delivery orders eligible for this partner.
  *
  * Business rules:
- *   - NIVA Deliveries (delivery_type=room, no restaurant_id): Always show
- *   - NIVA Foods Room Delivery (delivery_type=room, has restaurant_id): Show (partner can claim delivery assignment)
- *   - NIVA Foods Normal Delivery (delivery_type=normal): NEVER show to partners
+ *   - NIVA Deliveries (delivery_type=room, no restaurant_id):
+ *       Show status='placed' — partner assigns partner + status becomes 'taken'.
+ *   - NIVA Foods Room Delivery (delivery_type=room, has restaurant_id):
+ *       Show ANY unclaimed room order (placed, taken, prepared, arrived_at_campus).
+ *       Partner CAN take/accept at any time. However, the partner cannot update
+ *       to 'out_for_delivery' until the restaurant reaches 'arrived_at_campus'.
+ *   - NIVA Foods Normal Delivery (delivery_type=normal): NEVER show to partners.
  *
  * Eligibility:
  *   1. Partner must be active and online
- *   2. Order must be status = 'placed' (or 'taken' for NIVA Foods room delivery where restaurant accepted but no partner yet)
- *   3. No assigned_partner_id
- *   4. hostel_type matches partner gender
+ *   2. No assigned_partner_id
+ *   3. hostel_type matches partner gender
  */
 router.get(
   '/available-orders',
@@ -221,26 +224,46 @@ router.get(
       const supabase = getSupabase();
       const requiredHostelType = partner.gender === 'male' ? 'boys' : 'girls';
 
-      // Fetch NIVA Deliveries orders (no restaurant_id, status=placed)
-      // AND NIVA Foods Room Delivery orders (has restaurant_id, status=placed OR taken)
-      // Exclude: NIVA Foods Normal Delivery (delivery_type=normal)
-      const { data: orders, error } = await supabase
+      const baseSelect =
+        'id, order_number, customer_name, customer_phone, items, total_amount, status, ' +
+        'delivery_type, hostel_type, hostel_name, room_number, ' +
+        'number_of_packets, vendor_platform, room_delivery_charge, ' +
+        'payment_method, food_amount, created_at, placed_at, ' +
+        'taken_at, prepared_at, arrived_at_campus_at, ' +
+        'delivery_slot, delivery_date, delivery_mode, order_date, ' +
+        'vendor_name, restaurant_id';
+
+      // NIVA Deliveries (no restaurant): status='placed'
+      const nivaDeliveriesPromise = supabase
         .from('orders')
-        .select(
-          'id, customer_name, customer_phone, items, total_amount, status, ' +
-          'delivery_type, hostel_type, hostel_name, room_number, ' +
-          'number_of_packets, vendor_platform, room_delivery_charge, ' +
-          'payment_method, food_amount, created_at, placed_at, ' +
-          'delivery_slot, delivery_date, delivery_mode, order_date, ' +
-          'vendor_name, restaurant_id'
-        )
+        .select(baseSelect)
         .eq('delivery_type', 'room')
         .eq('hostel_type', requiredHostelType)
         .is('assigned_partner_id', null)
-        .in('status', ['placed', 'taken'])
+        .is('restaurant_id', null)
+        .eq('status', 'placed')
         .order('created_at', { ascending: false });
 
-      if (error) throw error;
+      // NIVA Foods Room: ANY unclaimed room order that the restaurant has started
+      // (placed, taken, prepared, arrived_at_campus). Partner can take at any time.
+      const nivaFoodsPromise = supabase
+        .from('orders')
+        .select(baseSelect)
+        .eq('delivery_type', 'room')
+        .eq('hostel_type', requiredHostelType)
+        .is('assigned_partner_id', null)
+        .not('restaurant_id', 'is', null)
+        .in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus'])
+        .order('created_at', { ascending: false });
+
+      const [nivaDelRes, nivaFoodsRes] = await Promise.all([nivaDeliveriesPromise, nivaFoodsPromise]);
+      if (nivaDelRes.error) throw nivaDelRes.error;
+      if (nivaFoodsRes.error) throw nivaFoodsRes.error;
+
+      const orders = [
+        ...(nivaDelRes.data || []),
+        ...(nivaFoodsRes.data || []),
+      ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
       const enriched = await enrichOrdersWithRestaurant(supabase, orders || []);
       return res.json({ success: true, orders: enriched });
@@ -289,15 +312,15 @@ router.post(
       const requiredHostelType = partner.gender === 'male' ? 'boys' : 'girls';
       const now = new Date().toISOString();
 
-      // Atomic conditional update:
-      // Only matches if: correct order id + placed status +
-      //                  correct hostel type + not yet assigned
-      // Returns the updated row if successful, zero rows if already claimed.
-      //
       // Business logic:
-      //   - NIVA Deliveries (no restaurant_id): Partner accept → status becomes 'taken'
-      //   - NIVA Foods Room (has restaurant_id): Partner accept → only assigns partner, does NOT change status
-      //     (restaurant must accept the order separately via their own Take Order action)
+      //   - NIVA Deliveries (no restaurant_id):
+      //       Partner accept → status transitions 'placed' → 'taken'.
+      //       Partner then continues taken → out_for_delivery → delivered.
+      //   - NIVA Foods Room (has restaurant_id):
+      //       Partner can accept at ANY time (placed, taken, prepared, arrived_at_campus).
+      //       On accept: partner is ASSIGNED but the order status does NOT change.
+      //       The partner must wait for the restaurant to reach 'arrived_at_campus'
+      //       before they can update to 'out_for_delivery'.
 
       // First, fetch the order to determine its type
       const { data: orderCheck, error: checkError } = await supabase
@@ -321,18 +344,16 @@ router.post(
       const isNivaFoodsRoom = !!orderCheck.restaurant_id;
       const isNivaDeliveries = !orderCheck.restaurant_id;
 
-      // For NIVA Deliveries: order must be 'placed', we set status to 'taken'
-      // For NIVA Foods Room: order can be 'placed' or 'taken' (restaurant may have accepted already)
-      //   - We only assign the partner, we do NOT change the status
       if (isNivaDeliveries && orderCheck.status !== 'placed') {
         return res.status(409).json({ success: false, message: 'Order is no longer available', error_code: 'ORDER_ALREADY_CLAIMED' });
       }
 
-      if (isNivaFoodsRoom && !['placed', 'taken'].includes(orderCheck.status)) {
+      // NIVA Foods Room: partner can accept at any active status
+      if (isNivaFoodsRoom && !['placed', 'taken', 'prepared', 'arrived_at_campus'].includes(orderCheck.status)) {
         return res.status(409).json({ success: false, message: 'Order is no longer available', error_code: 'ORDER_ALREADY_CLAIMED' });
       }
 
-      // Build update payload
+      // Build update payload — assign partner to the order
       const updatePayload = {
         assigned_partner_id: partner.id,
         partner_id: partner.id,
@@ -342,11 +363,14 @@ router.post(
       };
 
       if (isNivaDeliveries) {
-        // Partner owns the lifecycle — set status to taken
+        // Partner owns the full lifecycle — set status to 'taken'
         updatePayload.status = 'taken';
         updatePayload.taken_at = now;
       }
-      // For NIVA Foods Room: do NOT set status or taken_at — restaurant controls that
+      // For NIVA Foods Room: Do NOT change the order status.
+      // The partner is assigned, but the restaurant still controls
+      // the status until 'arrived_at_campus'. The partner can only
+      // update to 'out_for_delivery' after that.
 
       const { data: updated, error } = await supabase
         .from('orders')
@@ -421,10 +445,11 @@ router.get(
       let query = supabase
         .from('orders')
         .select(
-          'id, customer_name, customer_phone, customer_email, items, total_amount, ' +
+          'id, order_number, customer_name, customer_phone, customer_email, items, total_amount, ' +
           'status, delivery_type, hostel_type, hostel_name, room_number, ' +
           'number_of_packets, vendor_platform, room_delivery_charge, partner_amount, ' +
           'payment_method, food_amount, created_at, placed_at, taken_at, ' +
+          'prepared_at, arrived_at_campus_at, ' +
           'out_for_delivery_at, delivered_at, delivery_slot, delivery_date, ' +
           'delivery_mode, order_date, updated_at, cod_tax, settlement_breakdown, ' +
           'restaurant_id, vendor_name'
@@ -433,7 +458,7 @@ router.get(
         .order('created_at', { ascending: false });
 
       if (statusFilter === 'active') {
-        query = query.in('status', ['taken', 'out_for_delivery']);
+        query = query.in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus', 'out_for_delivery']);
       } else if (statusFilter === 'completed') {
         query = query.eq('status', 'delivered');
       }
@@ -483,7 +508,7 @@ router.put(
       // Fetch order and verify ownership
       const { data: order, error: fetchErr } = await supabase
         .from('orders')
-        .select('id, status, delivery_type, assigned_partner_id')
+        .select('id, status, delivery_type, assigned_partner_id, restaurant_id')
         .eq('id', orderId)
         .single();
 
@@ -500,20 +525,44 @@ router.put(
         return res.status(403).json({ success: false, message: 'Partners can only update room delivery orders' });
       }
 
-      // Reject restaurant-owner statuses
-      const restaurantStatuses = ['accepted', 'preparing', 'ready_for_pickup', 'picked_up', 'pending'];
+      // Reject restaurant-owner statuses (partners cannot touch these)
+      const restaurantStatuses = ['accepted', 'preparing', 'prepared', 'arrived_at_campus', 'ready_for_pickup', 'picked_up', 'pending'];
       if (restaurantStatuses.includes(targetStatus)) {
         return res.status(403).json({ success: false, message: 'Cannot transition to a restaurant owner status' });
       }
 
-      // Allowed partner transitions
-      const allowedTransitions = {
-        taken: ['out_for_delivery'],
-        out_for_delivery: ['delivered'],
-      };
+      // Allowed partner transitions differ by order source:
+      //   NIVA Deliveries (no restaurant): taken → out_for_delivery → delivered
+      //   NIVA Foods Room (has restaurant):
+      //     - Partner can only move to 'out_for_delivery' AFTER the restaurant
+      //       has reached 'arrived_at_campus'. The order status at that point IS
+      //       'arrived_at_campus' (restaurant controls it up to that point).
+      //     - Then: out_for_delivery → delivered
+      //     - The backend REJECTS any attempt to go to 'out_for_delivery' if the
+      //       current status is not 'arrived_at_campus'.
+      const isNivaFoodsRoom = !!order.restaurant_id;
+
+      const allowedTransitions = isNivaFoodsRoom
+        ? {
+            arrived_at_campus: ['out_for_delivery'],
+            out_for_delivery:  ['delivered'],
+          }
+        : {
+            taken:             ['out_for_delivery'],
+            out_for_delivery:  ['delivered'],
+          };
 
       const allowed = allowedTransitions[order.status];
       if (!allowed || !allowed.includes(targetStatus)) {
+        // Provide a clear message for the common case where partner tries to
+        // go out_for_delivery before restaurant has arrived.
+        if (isNivaFoodsRoom && targetStatus === 'out_for_delivery' && order.status !== 'arrived_at_campus') {
+          return res.status(409).json({
+            success: false,
+            message: 'Cannot start delivery until the restaurant has arrived at campus.',
+            error_code: 'RESTAURANT_NOT_ARRIVED',
+          });
+        }
         return res.status(409).json({
           success: false,
           message: `Cannot transition from '${order.status}' to '${targetStatus}'`,

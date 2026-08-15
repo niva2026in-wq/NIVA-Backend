@@ -12,6 +12,7 @@ const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole, extractRestaurantId } = require('../middleware/auth');
 const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = require('../lib/orderSerializer');
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
+const { notifyRestaurantOrderAccepted, notifyRestaurantOrderPrepared, notifyArrivedAtCampus } = require('../lib/notificationService');
 
 
 
@@ -580,7 +581,7 @@ router.put(
       // Fetch the order — include delivery_type to apply correct transition rules
       const { data: order, error: fetchError } = await supabase
         .from('orders')
-        .select('id, status, delivery_type, restaurant_id, customer_name, customer_email, accepted_at, preparing_at, ready_for_pickup_at')
+        .select('id, status, delivery_type, restaurant_id, customer_name, customer_email, customer_phone, customer_college, hostel_type, hostel_name, room_number, items, total_amount, payment_method, order_number, assigned_partner_id, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at')
         .eq('id', orderId)
         .single();
 
@@ -605,19 +606,25 @@ router.put(
 
       // ─── Transition rules by delivery type ────────────────────────────────
       //
-      // Room delivery:
-      //   Restaurant owner  : placed/pending → taken, cancel from placed/pending
-      //   Delivery partner  : taken → out_for_delivery → delivered
+      // ROOM DELIVERY (NIVA Foods):
+      //   Restaurant : placed/pending → taken → prepared → arrived_at_campus
+      //                (cancel allowed from placed/pending)
+      //   Partner    : arrived_at_campus → out_for_delivery → delivered
+      //   Restaurant CANNOT mark the order as delivered — that's the partner's job.
       //
-      // Normal delivery:
-      //   Restaurant owner  : placed/pending → taken → out_for_delivery → delivered, cancel from placed/pending
-      //   Delivery partner  : nothing
+      // NORMAL DELIVERY (NIVA Foods):
+      //   Restaurant : placed/pending → taken → out_for_delivery → delivered
+      //                (cancel allowed from placed/pending)
+      //   Partner    : has no role in normal delivery
       //
       const allowedTransitions = isRoomDelivery
         ? {
-            pending: ['taken', 'cancelled'],
-            placed:  ['taken', 'cancelled'],
-            // Restaurant owner stops at 'taken' for room delivery; partner takes it from here
+            pending:  ['taken', 'cancelled'],
+            placed:   ['taken', 'cancelled'],
+            taken:    ['prepared'],
+            prepared: ['arrived_at_campus'],
+            // Restaurant workflow ends at 'arrived_at_campus'.
+            // The delivery partner takes over from here.
           }
         : {
             pending:          ['taken', 'cancelled'],
@@ -645,6 +652,10 @@ router.put(
       const now = new Date().toISOString();
       if (targetStatus === 'taken') {
         updateObj.taken_at = now;
+      } else if (targetStatus === 'prepared') {
+        updateObj.prepared_at = now;
+      } else if (targetStatus === 'arrived_at_campus') {
+        updateObj.arrived_at_campus_at = now;
       } else if (targetStatus === 'out_for_delivery') {
         updateObj.out_for_delivery_at = now;
       } else if (targetStatus === 'delivered') {
@@ -656,7 +667,7 @@ router.put(
         .from('orders')
         .update(updateObj)
         .eq('id', orderId)
-        .select('id, status, customer_name, customer_email, taken_at, out_for_delivery_at, delivered_at')
+        .select('id, status, order_number, customer_name, customer_email, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at, delivered_at')
         .single();
 
       if (updateError) {
@@ -679,12 +690,24 @@ router.put(
         console.error('[RestaurantPortal] Status email failed for order', orderId + ':', e.message);
       });
 
+      // Targeted notification system — sends to correct restaurant/partner recipients
+      const fullOrder = { ...order, id: orderId, order_number: updatedOrder.order_number || order.order_number };
+      if (targetStatus === 'taken') {
+        notifyRestaurantOrderAccepted(fullOrder).catch(() => {});
+      } else if (targetStatus === 'prepared') {
+        notifyRestaurantOrderPrepared(fullOrder).catch(() => {});
+      } else if (targetStatus === 'arrived_at_campus') {
+        notifyArrivedAtCampus(fullOrder).catch(() => {});
+      }
+
       return res.status(200).json({
         success: true,
         order: {
           id: updatedOrder.id,
           status: updatedOrder.status,
           taken_at: updatedOrder.taken_at,
+          prepared_at: updatedOrder.prepared_at,
+          arrived_at_campus_at: updatedOrder.arrived_at_campus_at,
           out_for_delivery_at: updatedOrder.out_for_delivery_at,
           delivered_at: updatedOrder.delivered_at
         }
@@ -715,7 +738,7 @@ router.get('/orders', authenticateToken, requireRole('restaurant_owner'), extrac
     const supabase = getSupabase();
     const { data: orders, error } = await supabase
       .from('orders')
-      .select('id, customer_name, customer_phone, customer_email, customer_college, room_number, hostel_name, hostel_type, items, status, delivery_type, delivery_slot, delivery_date, delivery_mode, payment_method, food_amount, room_delivery_charge, total_amount, maintenance_amount, partner_name, partner_phone, number_of_packets, vendor_platform, order_date, created_at, placed_at, taken_at, out_for_delivery_at, delivered_at')
+      .select('id, order_number, customer_name, customer_phone, customer_email, customer_college, room_number, hostel_name, hostel_type, items, status, delivery_type, delivery_slot, delivery_date, delivery_mode, payment_method, food_amount, room_delivery_charge, total_amount, maintenance_amount, partner_name, partner_phone, number_of_packets, vendor_platform, order_date, created_at, placed_at, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at, delivered_at')
       .eq('restaurant_id', req.restaurantId)
       .order('created_at', { ascending: false });
 

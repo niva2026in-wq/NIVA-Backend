@@ -654,9 +654,10 @@ try {
   validateEmailCredentials();
   console.log('✓ Email credentials validated');
 } catch (error) {
-  console.error('CRITICAL: Email configuration failed:', error.message);
+  console.error('WARNING: Email configuration issue:', error.message);
   console.error('  → Check EMAIL_USER and EMAIL_PASS in .env');
-  process.exit(1);
+  console.error('  → Email notifications will not work until configured.');
+  // Do NOT exit — allow the server to run without email
 }
 
 // Razorpay Instance
@@ -671,7 +672,7 @@ console.log('Environment:', isLocalhost ? 'LOCALHOST' : 'PRODUCTION');
 
 if (!razorpayKeyId || !razorpayKeySecret) {
   console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env');
-  process.exit(1);
+  console.error('  → Payment features will not work until configured.');
 }
 
 const razorpay = new Razorpay({

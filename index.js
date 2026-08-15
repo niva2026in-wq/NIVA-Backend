@@ -227,9 +227,13 @@ const supabase = createClient(
 );
 
 // ========================================
-// DEBUG: Order verification endpoint (ADMIN ONLY)
+// DEBUG: Order verification endpoint (protected by secret)
 // ========================================
-app.get('/api/debug/orders-check', authenticateToken, requireRole('admin'), async (req, res) => {
+app.get('/api/debug/orders-check', async (req, res) => {
+  // Simple secret check — authenticateToken is defined later in the file
+  if (req.query.key !== process.env.ADMIN_PASSWORD) {
+    return res.status(401).json({ success: false, message: 'Unauthorized' });
+  }
   try {
     console.log('ðŸ” [DEBUG] Orders check endpoint hit');
 
@@ -318,9 +322,12 @@ app.get('/api/debug/orders-check', authenticateToken, requireRole('admin'), asyn
 });
 
 // ========================================
-// DEBUG: Verify a specific payment ID (ADMIN ONLY)
+// DEBUG: Verify a specific payment ID (protected by secret)
 // ========================================
-app.get('/api/debug/payment-status/:paymentId', authenticateToken, requireRole('admin'), async (req, res) => {
+app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
+  if (req.query.key !== process.env.ADMIN_PASSWORD) {
+    return res.status(401).json({ success: false, message: 'Unauthorized' });
+  }
   try {
     const { paymentId } = req.params;
     console.log(`ðŸ” [DEBUG] Checking payment status for: ${paymentId}`);

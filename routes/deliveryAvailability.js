@@ -14,12 +14,16 @@ const router = express.Router();
 
 // ─── GET /instant-availability ──────────────────────────────────────────────
 /**
- * Public endpoint — checks if instant delivery is available for a given hostel type.
- * Business rules:
+ * Public endpoint — checks if a room delivery partner is available for a given hostel type.
+ *
+ * This endpoint is used by the checkout page to check Room Delivery availability.
+ * Instant Delivery (non-room) does NOT require partner availability — it is controlled
+ * by restaurant online status only.
+ *
+ * Business rules for Room Delivery partner eligibility:
  *   1. Partner is active
  *   2. Partner is online
- *   3. Partner gender matches the hostel type
- *   4. Partner is available (not maxed out on active orders)
+ *   3. Partner gender matches the hostel type (boys → male, girls → female)
  *
  * Query params:
  *   hostelType: 'boys' | 'girls' (required)
@@ -34,20 +38,22 @@ router.get('/instant-availability', async (req, res) => {
       return res.json({
         success: true,
         available: false,
-        message: 'Instant Delivery is currently unavailable. Please choose Slot Delivery instead.'
+        message: 'Room Delivery is currently unavailable. Please choose Normal Delivery.'
       });
     }
 
     const supabase = getSupabase();
     const requiredGender = hostelType === 'boys' ? 'male' : 'female';
+    const genderLabel = hostelType === 'boys' ? 'boy' : 'girl';
 
     // Check for eligible online partners matching the gender
     const { data: eligiblePartners, error } = await supabase
       .from('partners')
-      .select('id, name')
+      .select('id')
       .eq('active', true)
       .eq('is_online', true)
-      .eq('gender', requiredGender);
+      .eq('gender', requiredGender)
+      .limit(1);
 
     if (error) throw error;
 
@@ -55,35 +61,7 @@ router.get('/instant-availability', async (req, res) => {
       return res.json({
         success: true,
         available: false,
-        message: 'Instant Delivery is currently unavailable. Please choose Slot Delivery instead.'
-      });
-    }
-
-    // Check if at least one partner doesn't have too many active orders
-    const partnerIds = eligiblePartners.map(p => p.id);
-    const { data: activeOrders, error: ordErr } = await supabase
-      .from('orders')
-      .select('assigned_partner_id')
-      .in('assigned_partner_id', partnerIds)
-      .in('status', ['taken', 'out_for_delivery']);
-
-    if (ordErr) throw ordErr;
-
-    // Count active orders per partner
-    const orderCounts = {};
-    (activeOrders || []).forEach(o => {
-      orderCounts[o.assigned_partner_id] = (orderCounts[o.assigned_partner_id] || 0) + 1;
-    });
-
-    // A partner is available if they have fewer than 5 active orders
-    const MAX_ACTIVE_ORDERS = 5;
-    const availablePartner = eligiblePartners.some(p => (orderCounts[p.id] || 0) < MAX_ACTIVE_ORDERS);
-
-    if (!availablePartner) {
-      return res.json({
-        success: true,
-        available: false,
-        message: 'Instant Delivery is currently unavailable. Please choose Slot Delivery instead.'
+        message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`
       });
     }
 
@@ -94,7 +72,7 @@ router.get('/instant-availability', async (req, res) => {
     return res.json({
       success: true,
       available: false,
-      message: 'Instant Delivery is currently unavailable. Please choose Slot Delivery instead.'
+      message: 'Room Delivery is currently unavailable. Please choose Normal Delivery.'
     });
   }
 });

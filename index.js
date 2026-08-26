@@ -387,17 +387,42 @@ const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_
 
 /**
  * Validate delivery slot.
- * Both slots are always available for fast-food orders.
+ * For today's date: a slot is invalid if the current time has passed the slot's end time.
+ * For future dates: both slots are always valid.
  *
  * Returns { valid: true } or { valid: false, message: '...' }
  */
-const validateDeliverySlot = (deliverySlot, cartItems) => {
+const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
   if (!deliverySlot || !VALID_DELIVERY_SLOTS.includes(deliverySlot)) {
     return { valid: false, message: 'Invalid delivery slot. Please select a valid slot.' };
   }
 
   if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
     return { valid: false, message: 'Cart is empty.' };
+  }
+
+  // Instant Delivery has no time-window restriction — always valid if restaurant is online
+  if (deliverySlot === DELIVERY_SLOTS.INSTANT) {
+    return { valid: true };
+  }
+
+  // For slot orders, check if the slot has expired for today's date
+  const todayStr = new Date().toISOString().split('T')[0];
+  const orderDate = deliveryDate ? String(deliveryDate).split('T')[0] : null;
+
+  // Only apply time check for today's date
+  if (!orderDate || orderDate === todayStr) {
+    const now = new Date();
+    const currentHour = now.getHours() + now.getMinutes() / 60;
+
+    // 12:00 PM – 2:00 PM → expires at 14:00 (2 PM)
+    if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && currentHour >= 14) {
+      return { valid: false, message: 'The 12:00 PM – 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
+    }
+    // 6:30 PM – 9:00 PM → expires at 21:00 (9 PM)
+    if (deliverySlot === DELIVERY_SLOTS.SLOT_630_9 && currentHour >= 21) {
+      return { valid: false, message: 'The 6:30 PM – 9:00 PM slot has already passed for today. Please pick a future date.' };
+    }
   }
 
   return { valid: true };
@@ -2138,10 +2163,12 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       .limit(1);
 
     if (!eligiblePartners || eligiblePartners.length === 0) {
+      const genderLabel = hostelTypeNormalized === 'boys' ? 'boy' : 'girl';
       return res.status(503).json({
         success: false,
-        message: 'Room delivery is currently unavailable because no delivery partners are online.',
-        error_code: 'NO_ELIGIBLE_PARTNER',
+        message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
+        error_code: 'NO_ROOM_DELIVERY_PARTNER',
+        hostelType: hostelTypeNormalized,
       });
     }
     const orderItems = [{
@@ -2428,12 +2455,13 @@ app.post('/api/payment/create-order', async (req, res) => {
     // ========================================================================
     // VALIDATION: Delivery slot is required and must be valid for cart items
     // ========================================================================
-    const slotValidation = validateDeliverySlot(deliverySlot, cartItems);
+    const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
     if (!slotValidation.valid) {
-      console.error('SECURITY: Invalid delivery slot:', deliverySlot);
+      console.error('[CREATE-ORDER] Slot validation failed:', deliverySlot, '|', slotValidation.message);
       return res.status(400).json({
         success: false,
-        message: slotValidation.message
+        message: slotValidation.message,
+        error_code: 'SLOT_EXPIRED'
       });
     }
 
@@ -2450,7 +2478,11 @@ app.post('/api/payment/create-order', async (req, res) => {
     // VALIDATION: Room delivery fields
     // ========================================================================
     const VALID_HOSTEL_TYPES = ['girls', 'boys'];
-    const VALID_HOSTELS = { girls: ['Narmada', 'Krishna', 'Yamuna', 'Godavari', 'Ganga'], boys: ['Ganga-A', 'Ganga A', 'Vedhavathi', 'Vedavathi', 'Ganga-B', 'Ganga B', 'New Hostel'] };
+    // Authoritative hostel lists — single source of truth for backend validation
+    const VALID_HOSTELS = {
+      girls: ['Krishna', 'Yamuna', 'Godavari', 'Narmada', 'Saraswathi'],
+      boys:  ['Ganga', 'Brahmaputra', 'Vedhavathi', 'Teesta'],
+    };
     let serverRoomDeliveryCharge = 0;
 
     if (deliveryType === 'room') {
@@ -2461,20 +2493,16 @@ app.post('/api/payment/create-order', async (req, res) => {
         console.error(`[CREATE-ORDER] Invalid hostel name: "${hostelName}" for type "${hostelType}". Valid: ${VALID_HOSTELS[hostelType].join(', ')}`);
         return res.status(400).json({ success: false, message: 'Invalid hostel name for room delivery.' });
       }
-      if (hostelType === 'boys' && (!roomNumber || !roomNumber.trim())) {
-        return res.status(400).json({ success: false, message: 'Room number is required for boys hostel delivery.' });
-      }
 
-      // Server-side room delivery charge calculation (never trust client)
-      const totalQty = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
-      if (totalQty <= 2) serverRoomDeliveryCharge = 15;
-      else if (totalQty <= 4) serverRoomDeliveryCharge = 49;
-      else if (totalQty <= 6) serverRoomDeliveryCharge = 55;
-      else if (totalQty <= 8) serverRoomDeliveryCharge = 59;
-      else serverRoomDeliveryCharge = 69;
+      // Gender-based Room Delivery fee (NIVA Foods):
+      //   Boys hostel  → ₹15
+      //   Girls hostel → ₹20
+      serverRoomDeliveryCharge = hostelType === 'girls' ? 20 : 15;
     }
 
-    // ELIGIBILITY CHECK for room delivery: reject order if no eligible partner is online
+    // ELIGIBILITY CHECK for room delivery: reject order if no eligible online partner matches gender
+    // This is a HARD REQUIREMENT — room delivery MUST have an eligible online partner.
+    // This check also covers Instant + Room Delivery (delivery_mode=instant, delivery_type=room).
     if (deliveryType === 'room') {
       const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
       const { data: eligiblePartners } = await supabase
@@ -2486,10 +2514,12 @@ app.post('/api/payment/create-order', async (req, res) => {
         .limit(1);
 
       if (!eligiblePartners || eligiblePartners.length === 0) {
+        const genderLabel = hostelType === 'girls' ? 'girl' : 'boy';
         return res.status(503).json({
           success: false,
-          message: 'Room delivery is currently unavailable because no delivery partners are online.',
-          error_code: 'NO_ELIGIBLE_PARTNER',
+          message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
+          error_code: 'NO_ROOM_DELIVERY_PARTNER',
+          hostelType,
         });
       }
     }
@@ -2699,52 +2729,57 @@ app.post('/api/payment/create-order', async (req, res) => {
     // Validates: Requirements 10.3, 10.4, 10.5, 6.5
     // ========================================================================
     {
-      // Look up menu items from the database by name to determine restaurant_id and in_stock
-      const itemNames = verifiedItems.map(item => item.name);
-      const { data: dbMenuItems, error: menuLookupError } = await supabase
-        .from('menu_items')
-        .select('id, name, restaurant_id, in_stock')
-        .in('name', itemNames);
+      // Use the item UUIDs already resolved from the catalog — never match by name
+      // (matching by name across all restaurants could falsely block an item
+      //  that is in-stock at the target restaurant but out-of-stock elsewhere)
+      const verifiedItemIds = verifiedItems.map(item => item.id).filter(Boolean);
 
-      // Only enforce gating if menu_items exist in the new restaurants system
-      if (!menuLookupError && dbMenuItems && dbMenuItems.length > 0) {
-        // Determine the restaurant_id from items
-        const restaurantIds = [...new Set(dbMenuItems.map(mi => mi.restaurant_id).filter(Boolean))];
+      if (verifiedItemIds.length > 0) {
+        const { data: dbMenuItems, error: menuLookupError } = await supabase
+          .from('menu_items')
+          .select('id, name, restaurant_id, in_stock')
+          .in('id', verifiedItemIds);
 
-        if (restaurantIds.length === 1) {
-          const restaurantId = restaurantIds[0];
+        // Only enforce gating if menu_items exist in the new restaurants system
+        if (!menuLookupError && dbMenuItems && dbMenuItems.length > 0) {
+          // Determine the restaurant_id from items
+          const restaurantIds = [...new Set(dbMenuItems.map(mi => mi.restaurant_id).filter(Boolean))];
 
-          // Check restaurant availability
-          const { data: restaurant, error: restError } = await supabase
-            .from('restaurants')
-            .select('id, restaurant_available')
-            .eq('id', restaurantId)
-            .single();
+          if (restaurantIds.length === 1) {
+            const restaurantId = restaurantIds[0];
 
-          if (!restError && restaurant && restaurant.restaurant_available === false) {
+            // Check restaurant availability
+            const { data: restaurant, error: restError } = await supabase
+              .from('restaurants')
+              .select('id, restaurant_available')
+              .eq('id', restaurantId)
+              .single();
+
+            if (!restError && restaurant && restaurant.restaurant_available === false) {
+              return res.status(409).json({
+                success: false,
+                error: 'Conflict',
+                message: 'Restaurant is currently closed'
+              });
+            }
+          }
+
+          // Check in_stock for each line item
+          const outOfStockItems = [];
+          for (const verifiedItem of verifiedItems) {
+            const dbItem = dbMenuItems.find(mi => mi.id === verifiedItem.id);
+            if (dbItem && dbItem.in_stock === false) {
+              outOfStockItems.push(dbItem.name);
+            }
+          }
+
+          if (outOfStockItems.length > 0) {
             return res.status(409).json({
               success: false,
               error: 'Conflict',
-              message: 'Restaurant is currently closed'
+              message: `Items unavailable: ${outOfStockItems.join(', ')}`
             });
           }
-        }
-
-        // Check in_stock for each line item
-        const outOfStockItems = [];
-        for (const verifiedItem of verifiedItems) {
-          const dbItem = dbMenuItems.find(mi => mi.name === verifiedItem.name);
-          if (dbItem && dbItem.in_stock === false) {
-            outOfStockItems.push(dbItem.name);
-          }
-        }
-
-        if (outOfStockItems.length > 0) {
-          return res.status(409).json({
-            success: false,
-            error: 'Conflict',
-            message: `Items unavailable: ${outOfStockItems.join(', ')}`
-          });
         }
       }
     }

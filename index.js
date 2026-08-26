@@ -2478,20 +2478,14 @@ app.post('/api/payment/create-order', async (req, res) => {
     // VALIDATION: Room delivery fields
     // ========================================================================
     const VALID_HOSTEL_TYPES = ['girls', 'boys'];
-    // Authoritative hostel lists — single source of truth for backend validation
-    const VALID_HOSTELS = {
-      girls: ['Krishna', 'Yamuna', 'Godavari', 'Narmada', 'Saraswathi'],
-      boys:  ['Ganga', 'Brahmaputra', 'Vedhavathi', 'Teesta'],
-    };
     let serverRoomDeliveryCharge = 0;
 
     if (deliveryType === 'room') {
       if (!hostelType || !VALID_HOSTEL_TYPES.includes(hostelType)) {
         return res.status(400).json({ success: false, message: 'Invalid hostel type for room delivery.' });
       }
-      if (!hostelName || !VALID_HOSTELS[hostelType].includes(hostelName)) {
-        console.error(`[CREATE-ORDER] Invalid hostel name: "${hostelName}" for type "${hostelType}". Valid: ${VALID_HOSTELS[hostelType].join(', ')}`);
-        return res.status(400).json({ success: false, message: 'Invalid hostel name for room delivery.' });
+      if (!hostelName || !hostelName.trim()) {
+        return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
 
       // Gender-based Room Delivery fee (NIVA Foods):

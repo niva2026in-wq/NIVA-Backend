@@ -534,35 +534,35 @@ router.put(
       // Allowed partner transitions differ by order source:
       //   NIVA Deliveries (no restaurant): taken → out_for_delivery → delivered
       //   NIVA Foods Room (has restaurant):
-      //     - Partner can only move to 'out_for_delivery' AFTER the restaurant
-      //       has reached 'arrived_at_campus'. The order status at that point IS
-      //       'arrived_at_campus' (restaurant controls it up to that point).
-      //     - Then: out_for_delivery → delivered
-      //     - The backend REJECTS any attempt to go to 'out_for_delivery' if the
-      //       current status is not 'arrived_at_campus'.
+      //     - Preferred path: partner waits for restaurant to reach 'arrived_at_campus',
+      //       then goes out_for_delivery → delivered.
+      //     - Fallback: if partner already has the food (status is 'taken' or 'prepared'),
+      //       partner can still proceed to out_for_delivery → delivered without being blocked.
+      //       This prevents the partner from being stuck because the restaurant forgot a
+      //       status click after handing over the food.
       const isNivaFoodsRoom = !!order.restaurant_id;
 
-      const allowedTransitions = isNivaFoodsRoom
-        ? {
-            arrived_at_campus: ['out_for_delivery'],
-            out_for_delivery:  ['delivered'],
-          }
-        : {
-            taken:             ['out_for_delivery'],
-            out_for_delivery:  ['delivered'],
-          };
-
-      const allowed = allowedTransitions[order.status];
+      let allowed;
+      if (isNivaFoodsRoom) {
+        // Normal path: arrived_at_campus → out_for_delivery → delivered
+        // Fallback path (restaurant forgot to click 'arrived_at_campus'):
+        //   taken / prepared → out_for_delivery → delivered
+        const foodsRoomTransitions = {
+          arrived_at_campus: ['out_for_delivery'],
+          taken:             ['out_for_delivery'],   // fallback: restaurant has handed over food
+          prepared:          ['out_for_delivery'],   // fallback: restaurant has handed over food
+          out_for_delivery:  ['delivered'],
+        };
+        allowed = foodsRoomTransitions[order.status];
+      } else {
+        // NIVA Deliveries
+        const nivaDeliveriesTransitions = {
+          taken:            ['out_for_delivery'],
+          out_for_delivery: ['delivered'],
+        };
+        allowed = nivaDeliveriesTransitions[order.status];
+      }
       if (!allowed || !allowed.includes(targetStatus)) {
-        // Provide a clear message for the common case where partner tries to
-        // go out_for_delivery before restaurant has arrived.
-        if (isNivaFoodsRoom && targetStatus === 'out_for_delivery' && order.status !== 'arrived_at_campus') {
-          return res.status(409).json({
-            success: false,
-            message: 'Cannot start delivery until the restaurant has arrived at campus.',
-            error_code: 'RESTAURANT_NOT_ARRIVED',
-          });
-        }
         return res.status(409).json({
           success: false,
           message: `Cannot transition from '${order.status}' to '${targetStatus}'`,

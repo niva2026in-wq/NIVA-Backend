@@ -399,6 +399,14 @@ router.get('/settlements', async (req, res) => {
     const supabase = getSupabase();
     const { type } = req.query; // 'restaurant' or 'partner'
 
+    // Valid order statuses for settlement calculation.
+    // An order is counted once it has been successfully placed (payment confirmed)
+    // regardless of whether it has been delivered yet.
+    const VALID_SETTLEMENT_STATUSES = [
+      'placed', 'taken', 'preparing', 'prepared', 'arrived_at_campus',
+      'ready_for_pickup', 'picked_up', 'out_for_delivery', 'delivered'
+    ];
+
     if (type === 'partner') {
       const { data: partners, error: pErr } = await supabase
         .from('partners')
@@ -407,22 +415,31 @@ router.get('/settlements', async (req, res) => {
 
       const { data: orders, error: oErr } = await supabase
         .from('orders')
-        .select('id, total_amount, partner_amount, status, assigned_partner_id, delivered_at, number_of_packets')
-        .eq('status', 'delivered')
+        .select('id, total_amount, partner_amount, room_delivery_charge, status, assigned_partner_id, delivered_at, number_of_packets')
+        .in('status', VALID_SETTLEMENT_STATUSES)
         .not('assigned_partner_id', 'is', null);
       if (oErr) throw oErr;
 
       const settlements = {};
       (partners || []).filter(p => p.active).forEach(p => {
-        settlements[p.id] = { id: p.id, name: p.name, phone: p.phone, gender: p.gender, totalEarnings: 0, pendingSettlement: 0, settledAmount: 0, orderCount: 0 };
+        settlements[p.id] = {
+          id: p.id, name: p.name, phone: p.phone, gender: p.gender,
+          totalEarnings: 0, pendingSettlement: 0, settledAmount: 0,
+          orderCount: 0, deliveredCount: 0, activeCount: 0,
+        };
       });
 
       (orders || []).forEach(o => {
         if (!settlements[o.assigned_partner_id]) return;
-        const earning = parseFloat(o.partner_amount) || 20;
+        // Use room_delivery_charge as the partner earning for Room Delivery orders
+        const earning = parseFloat(o.partner_amount) > 0
+          ? parseFloat(o.partner_amount)
+          : (parseFloat(o.room_delivery_charge) || 20);
         settlements[o.assigned_partner_id].totalEarnings += earning;
         settlements[o.assigned_partner_id].pendingSettlement += earning;
         settlements[o.assigned_partner_id].orderCount++;
+        if (o.status === 'delivered') settlements[o.assigned_partner_id].deliveredCount++;
+        else settlements[o.assigned_partner_id].activeCount++;
       });
 
       Object.values(settlements).forEach(s => {
@@ -433,7 +450,7 @@ router.get('/settlements', async (req, res) => {
       return res.json({ success: true, data: Object.values(settlements).sort((a, b) => b.totalEarnings - a.totalEarnings) });
     }
 
-    // Restaurant settlements
+    // Restaurant settlements — include all valid placed orders, not just delivered
     const { data: restaurants, error: rErr } = await supabase
       .from('restaurants')
       .select('id, name, cuisine, location, is_active');
@@ -441,14 +458,18 @@ router.get('/settlements', async (req, res) => {
 
     const { data: orders, error: oErr } = await supabase
       .from('orders')
-      .select('id, total_amount, food_amount, status, restaurant_id, delivered_at')
-      .eq('status', 'delivered')
+      .select('id, total_amount, food_amount, room_delivery_charge, status, restaurant_id, delivered_at')
+      .in('status', VALID_SETTLEMENT_STATUSES)
       .not('restaurant_id', 'is', null);
     if (oErr) throw oErr;
 
     const settlements = {};
     (restaurants || []).forEach(r => {
-      settlements[r.id] = { id: r.id, name: r.name, cuisine: r.cuisine, isActive: r.is_active, totalEarnings: 0, pendingSettlement: 0, settledAmount: 0, orderCount: 0 };
+      settlements[r.id] = {
+        id: r.id, name: r.name, cuisine: r.cuisine, isActive: r.is_active,
+        totalEarnings: 0, pendingSettlement: 0, settledAmount: 0,
+        orderCount: 0, deliveredCount: 0, activeCount: 0,
+      };
     });
 
     (orders || []).forEach(o => {
@@ -457,6 +478,8 @@ router.get('/settlements', async (req, res) => {
       settlements[o.restaurant_id].totalEarnings += earning;
       settlements[o.restaurant_id].pendingSettlement += earning;
       settlements[o.restaurant_id].orderCount++;
+      if (o.status === 'delivered') settlements[o.restaurant_id].deliveredCount++;
+      else settlements[o.restaurant_id].activeCount++;
     });
 
     Object.values(settlements).forEach(s => {
@@ -475,7 +498,7 @@ router.get('/settlements', async (req, res) => {
 router.get('/orders-search', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { q, status, deliveryType, limit = 50, offset = 0 } = req.query;
+    const { q, status, deliveryType, restaurantId, partnerId, dateFilter, limit = 100, offset = 0 } = req.query;
 
     let query = supabase
       .from('orders')
@@ -485,6 +508,42 @@ router.get('/orders-search', async (req, res) => {
 
     if (status && status !== 'all') query = query.eq('status', status);
     if (deliveryType && deliveryType !== 'all') query = query.eq('delivery_type', deliveryType);
+
+    // Restaurant filter
+    if (restaurantId && restaurantId !== 'all') {
+      if (restaurantId === 'none_niva_deliveries') {
+        query = query.is('restaurant_id', null);
+      } else {
+        query = query.eq('restaurant_id', restaurantId);
+      }
+    }
+
+    // Partner filter — filter by assigned_partner_id
+    if (partnerId && partnerId !== 'all') {
+      query = query.eq('assigned_partner_id', partnerId);
+    }
+
+    // Date filter — uses IST (UTC+5:30) timezone for day boundaries
+    // This ensures "today" and date picker match what the admin sees locally in India.
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // +5:30 in ms
+
+    if (dateFilter === 'today') {
+      // Get current IST date
+      const nowUtc = Date.now();
+      const nowIst = new Date(nowUtc + IST_OFFSET_MS);
+      const yyyy  = nowIst.getUTCFullYear();
+      const mm    = String(nowIst.getUTCMonth() + 1).padStart(2, '0');
+      const dd    = String(nowIst.getUTCDate()).padStart(2, '0');
+      // Midnight IST = UTC - 5:30
+      const dayStartUtc = new Date(`${yyyy}-${mm}-${dd}T00:00:00+05:30`);
+      const dayEndUtc   = new Date(`${yyyy}-${mm}-${dd}T23:59:59.999+05:30`);
+      query = query.gte('created_at', dayStartUtc.toISOString()).lte('created_at', dayEndUtc.toISOString());
+    } else if (dateFilter && dateFilter !== 'all' && /^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      // Specific date from date picker (YYYY-MM-DD in IST)
+      const dayStartUtc = new Date(`${dateFilter}T00:00:00+05:30`);
+      const dayEndUtc   = new Date(`${dateFilter}T23:59:59.999+05:30`);
+      query = query.gte('created_at', dayStartUtc.toISOString()).lte('created_at', dayEndUtc.toISOString());
+    }
 
     if (q) {
       // Sanitize the search term to avoid breaking the .or() filter's comma-delimited
@@ -526,7 +585,42 @@ router.get('/orders-search', async (req, res) => {
       });
     }
 
-    return res.json({ success: true, data: enrichedOrders });
+    // ─── Settlement Summary ───────────────────────────────────────────────
+    // Compute summary from the filtered orders set.
+    // Valid orders = all non-cancelled, non-failed statuses once a payment is confirmed.
+    const VALID_STATUSES = new Set([
+      'placed', 'taken', 'preparing', 'prepared', 'arrived_at_campus',
+      'ready_for_pickup', 'picked_up', 'out_for_delivery', 'delivered'
+    ]);
+
+    const validOrders = enrichedOrders.filter(o => VALID_STATUSES.has(o.status));
+    const totalOrders    = validOrders.length;
+    // Product/food value only — excludes delivery fee and tax
+    const productTotal   = validOrders.reduce((s, o) => {
+      // food_amount is the product-only value. For orders that don't have it set,
+      // fall back to total_amount minus delivery charges.
+      const food = parseFloat(o.food_amount);
+      if (food > 0) return s + food;
+      const tot = parseFloat(o.total_amount) || 0;
+      const del = parseFloat(o.room_delivery_charge) || 0;
+      const tax = parseFloat(o.cod_tax) || 0;
+      return s + Math.max(0, tot - del - tax);
+    }, 0);
+    const orderTotal     = validOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0);
+    const deliveryTotal  = validOrders.reduce((s, o) => s + (parseFloat(o.room_delivery_charge) || 0), 0);
+    const codTaxTotal    = validOrders.reduce((s, o) => s + (parseFloat(o.cod_tax) || 0), 0);
+
+    const summary = {
+      totalOrders,
+      productTotal:     Number(productTotal.toFixed(2)),   // food/product value only
+      orderTotal:       Number(orderTotal.toFixed(2)),      // total paid by customer (food + delivery + tax)
+      deliveryFeeTotal: Number(deliveryTotal.toFixed(2)),
+      taxTotal:         Number(codTaxTotal.toFixed(2)),
+      deliveredCount:   validOrders.filter(o => o.status === 'delivered').length,
+      activeCount:      validOrders.filter(o => o.status !== 'delivered').length,
+    };
+
+    return res.json({ success: true, data: enrichedOrders, summary });
   } catch (err) {
     console.error('[Analytics] GET /orders-search error:', err.message);
     return res.status(500).json({ success: false, message: 'Failed to search orders' });

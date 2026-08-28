@@ -7,12 +7,23 @@
  */
 const express = require('express');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole, extractRestaurantId } = require('../middleware/auth');
 const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = require('../lib/orderSerializer');
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
 const { notifyRestaurantOrderAccepted, notifyRestaurantOrderPrepared, notifyArrivedAtCampus } = require('../lib/notificationService');
+
+/**
+ * generateQrToken()
+ * Produces a cryptographically random 32-byte hex string (64 chars) to use as
+ * the per-order QR token. This is the ONLY data encoded in the QR code.
+ * Never encodes PII, auth tokens, or phone numbers.
+ */
+function generateQrToken() {
+  return crypto.randomBytes(32).toString('hex');
+}
 
 
 
@@ -652,6 +663,14 @@ router.put(
       const now = new Date().toISOString();
       if (targetStatus === 'taken') {
         updateObj.taken_at = now;
+        // For Room Delivery: generate a unique QR token when the restaurant accepts.
+        // This QR will be displayed to the restaurant for the partner to scan.
+        if (isRoomDelivery) {
+          updateObj.qr_token = generateQrToken();
+          updateObj.qr_generated_at = now;
+          updateObj.qr_used = false;
+          updateObj.qr_handover_verified = false;
+        }
       } else if (targetStatus === 'prepared') {
         updateObj.prepared_at = now;
       } else if (targetStatus === 'arrived_at_campus') {
@@ -835,4 +854,85 @@ router.get('/orders/:orderId', authenticateToken, requireRole('restaurant_owner'
   }
 });
 
+/**
+ * GET /orders/:orderId/qr
+ * Requires restaurant_owner role.
+ * Returns the QR token for a Room Delivery order that the restaurant has accepted.
+ * The restaurant uses this to display a QR code for the delivery partner to scan.
+ *
+ * Returns:
+ *   { qr_token, order_number, order_id, qr_generated_at, qr_used, qr_handover_verified }
+ *
+ * Security:
+ *   - Only accessible to the restaurant that owns the order
+ *   - Only available for Room Delivery orders where restaurant has accepted (taken/prepared/arrived_at_campus)
+ *   - qr_token is a secure random hex string with no PII embedded
+ */
+router.get(
+  '/orders/:orderId/qr',
+  authenticateToken,
+  requireRole('restaurant_owner'),
+  extractRestaurantId,
+  async (req, res) => {
+    try {
+      const { orderId } = req.params;
+      const supabase = getSupabase();
+
+      const { data: order, error } = await supabase
+        .from('orders')
+        .select('id, order_number, status, delivery_type, restaurant_id, qr_token, qr_generated_at, qr_used, qr_handover_verified, qr_scanned_at')
+        .eq('id', orderId)
+        .single();
+
+      if (error || !order) {
+        return res.status(404).json({ success: false, error: 'Not Found', message: 'Order not found' });
+      }
+
+      // Verify this order belongs to the authenticated restaurant
+      if (order.restaurant_id !== req.restaurantId) {
+        return res.status(403).json({ success: false, error: 'Forbidden', message: 'Access denied' });
+      }
+
+      // Only Room Delivery orders have QR codes
+      if (order.delivery_type !== 'room') {
+        return res.status(400).json({ success: false, error: 'Bad Request', message: 'QR handover is only for Room Delivery orders' });
+      }
+
+      // QR is only available after restaurant accepts the order (status: taken or later)
+      const qrAvailableStatuses = ['taken', 'prepared', 'arrived_at_campus', 'out_for_delivery', 'delivered'];
+      if (!qrAvailableStatuses.includes(order.status)) {
+        return res.status(400).json({ success: false, error: 'Not Ready', message: 'Order has not been accepted yet' });
+      }
+
+      // If QR token doesn't exist yet (e.g. order was accepted before this migration),
+      // generate one now on-demand.
+      let qrToken = order.qr_token;
+      let qrGeneratedAt = order.qr_generated_at;
+      if (!qrToken) {
+        qrToken = generateQrToken();
+        qrGeneratedAt = new Date().toISOString();
+        await supabase
+          .from('orders')
+          .update({ qr_token: qrToken, qr_generated_at: qrGeneratedAt, qr_used: false, qr_handover_verified: false })
+          .eq('id', orderId);
+      }
+
+      return res.status(200).json({
+        success: true,
+        qr_token: qrToken,
+        order_id: order.id,
+        order_number: order.order_number,
+        qr_generated_at: qrGeneratedAt,
+        qr_used: order.qr_used,
+        qr_handover_verified: order.qr_handover_verified,
+        qr_scanned_at: order.qr_scanned_at,
+      });
+    } catch (err) {
+      console.error('[RestaurantPortal] GET /orders/:orderId/qr unexpected error:', err.message);
+      return res.status(500).json({ success: false, error: 'Internal Server Error', message: 'Failed to fetch QR' });
+    }
+  }
+);
+
 module.exports = router;
+

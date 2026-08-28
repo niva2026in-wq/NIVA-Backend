@@ -17,6 +17,7 @@
  * Mounted at: /api/partner (index.js)
  */
 const express = require('express');
+const crypto = require('crypto');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 
@@ -508,7 +509,7 @@ router.put(
       // Fetch order and verify ownership
       const { data: order, error: fetchErr } = await supabase
         .from('orders')
-        .select('id, status, delivery_type, assigned_partner_id, restaurant_id')
+        .select('id, status, delivery_type, assigned_partner_id, restaurant_id, qr_handover_verified')
         .eq('id', orderId)
         .single();
 
@@ -534,28 +535,44 @@ router.put(
       // Allowed partner transitions differ by order source:
       //   NIVA Deliveries (no restaurant): taken → out_for_delivery → delivered
       //   NIVA Foods Room (has restaurant):
-      //     - Preferred path: partner waits for restaurant to reach 'arrived_at_campus',
-      //       then goes out_for_delivery → delivered.
-      //     - Fallback: if partner already has the food (status is 'taken' or 'prepared'),
-      //       partner can still proceed to out_for_delivery → delivered without being blocked.
-      //       This prevents the partner from being stuck because the restaurant forgot a
-      //       status click after handing over the food.
+      //     - REQUIRED: QR scan must be verified before out_for_delivery.
+      //     - After QR scan: out_for_delivery → delivered.
+      //     - The /scan-qr endpoint handles the taken → out_for_delivery transition.
+      //     - Partners CANNOT manually set out_for_delivery for NIVA Foods Room orders.
       const isNivaFoodsRoom = !!order.restaurant_id;
 
       let allowed;
       if (isNivaFoodsRoom) {
-        // Normal path: arrived_at_campus → out_for_delivery → delivered
-        // Fallback path (restaurant forgot to click 'arrived_at_campus'):
-        //   taken / prepared → out_for_delivery → delivered
-        const foodsRoomTransitions = {
-          arrived_at_campus: ['out_for_delivery'],
-          taken:             ['out_for_delivery'],   // fallback: restaurant has handed over food
-          prepared:          ['out_for_delivery'],   // fallback: restaurant has handed over food
-          out_for_delivery:  ['delivered'],
-        };
-        allowed = foodsRoomTransitions[order.status];
+        // QR ENFORCEMENT: For NIVA Foods Room Delivery, the only allowed manual
+        // transition is out_for_delivery → delivered.
+        // The taken → out_for_delivery transition MUST go through /scan-qr.
+        if (targetStatus === 'out_for_delivery') {
+          // Block manual out_for_delivery if QR not yet verified
+          if (!order.qr_handover_verified) {
+            return res.status(403).json({
+              success: false,
+              error: 'QR_REQUIRED',
+              message: 'You must scan the restaurant QR code to begin delivery for Room Delivery orders.'
+            });
+          }
+          // QR is verified: allow this transition from current statuses
+          const allowedFromStatuses = ['taken', 'prepared', 'arrived_at_campus'];
+          if (!allowedFromStatuses.includes(order.status)) {
+            return res.status(409).json({
+              success: false,
+              message: `Cannot transition from '${order.status}' to '${targetStatus}'`
+            });
+          }
+          allowed = ['out_for_delivery'];
+        } else {
+          // Only remaining valid transition is delivered
+          const foodsRoomTransitions = {
+            out_for_delivery: ['delivered'],
+          };
+          allowed = foodsRoomTransitions[order.status];
+        }
       } else {
-        // NIVA Deliveries
+        // NIVA Deliveries — no QR requirement
         const nivaDeliveriesTransitions = {
           taken:            ['out_for_delivery'],
           out_for_delivery: ['delivered'],
@@ -758,4 +775,379 @@ router.put(
   }
 );
 
+// ─── POST /api/partner/orders/:orderId/scan-qr ──────────────────────────────
+/**
+ * QR Handover Scan Endpoint — NIVA Foods Room Delivery only
+ *
+ * Called by the delivery partner after scanning the QR code displayed
+ * by the restaurant at handover time.
+ *
+ * Body: { qr_token: "hex-string-from-qr" }
+ *
+ * Verifications (all must pass):
+ *   1. Authenticated partner (JWT)
+ *   2. Partner is assigned to this order
+ *   3. Order is a Room Delivery order
+ *   4. Order has a restaurant (NIVA Foods Room, not NIVA Deliveries)
+ *   5. Restaurant has accepted the order (status is taken/prepared/arrived_at_campus)
+ *   6. QR token matches the order's stored token
+ *   7. QR has not already been used (one-time use enforcement)
+ *
+ * On success (atomic update):
+ *   - Marks qr_used = TRUE (prevents replay)
+ *   - Marks qr_handover_verified = TRUE
+ *   - Records qr_scanned_at timestamp
+ *   - Records qr_handover_partner_id (which partner scanned)
+ *   - Transitions order status → 'out_for_delivery'
+ *   - Records out_for_delivery_at timestamp
+ *
+ * On failure:
+ *   - Returns appropriate error (QR invalid, expired, wrong order, etc.)
+ *   - Does NOT change order status
+ */
+router.post(
+  '/orders/:orderId/scan-qr',
+  authenticateToken,
+  requireRole('partner'),
+  async (req, res) => {
+    try {
+      const { orderId } = req.params;
+      const { qr_token: submittedToken } = req.body;
+
+      if (!orderId) {
+        return res.status(400).json({ success: false, message: 'orderId is required' });
+      }
+      if (!submittedToken || typeof submittedToken !== 'string' || submittedToken.trim() === '') {
+        return res.status(400).json({ success: false, message: 'qr_token is required' });
+      }
+
+      const partner = await resolvePartner(req.user);
+      if (!partner) {
+        return res.status(403).json({ success: false, message: 'Partner not found or not active' });
+      }
+
+      const supabase = getSupabase();
+
+      // Fetch full order details needed for all verification checks
+      const { data: order, error: fetchErr } = await supabase
+        .from('orders')
+        .select(
+          'id, status, delivery_type, restaurant_id, assigned_partner_id, ' +
+          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number'
+        )
+        .eq('id', orderId)
+        .single();
+
+      if (fetchErr || !order) {
+        return res.status(404).json({ success: false, message: 'Order not found' });
+      }
+
+      // ── Authorization checks ────────────────────────────────────────────
+
+      // 1. Confirm this partner is assigned to the order
+      if (order.assigned_partner_id !== partner.id) {
+        return res.status(403).json({
+          success: false,
+          error: 'WRONG_PARTNER',
+          message: 'This order is not assigned to you.'
+        });
+      }
+
+      // 2. Only Room Delivery orders use QR
+      if (order.delivery_type !== 'room') {
+        return res.status(400).json({
+          success: false,
+          error: 'NOT_ROOM_DELIVERY',
+          message: 'QR handover is only for Room Delivery orders.'
+        });
+      }
+
+      // 3. Must be NIVA Foods Room (has restaurant), not NIVA Deliveries
+      if (!order.restaurant_id) {
+        return res.status(400).json({
+          success: false,
+          error: 'NOT_NIVA_FOODS',
+          message: 'QR handover is only for NIVA Foods Room Delivery orders.'
+        });
+      }
+
+      // 4. Restaurant must have accepted the order first
+      const acceptedStatuses = ['taken', 'prepared', 'arrived_at_campus'];
+      if (!acceptedStatuses.includes(order.status)) {
+        return res.status(409).json({
+          success: false,
+          error: 'RESTAURANT_NOT_ACCEPTED',
+          message: 'The restaurant has not accepted the order yet. Please wait.'
+        });
+      }
+
+      // 5. Check if QR was already used (one-time enforcement)
+      if (order.qr_used) {
+        return res.status(409).json({
+          success: false,
+          error: 'QR_ALREADY_USED',
+          message: 'QR already used. This order has already been handed over.'
+        });
+      }
+
+      // 6. Validate the QR token exists on this order
+      if (!order.qr_token) {
+        return res.status(400).json({
+          success: false,
+          error: 'QR_NOT_GENERATED',
+          message: 'QR code not yet generated for this order.'
+        });
+      }
+
+      // 7. Constant-time comparison to prevent timing attacks
+      const storedBuffer = Buffer.from(order.qr_token, 'utf8');
+      const submittedBuffer = Buffer.from(submittedToken.trim(), 'utf8');
+      const tokensMatch =
+        storedBuffer.length === submittedBuffer.length &&
+        crypto.timingSafeEqual(storedBuffer, submittedBuffer);
+
+      if (!tokensMatch) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_QR',
+          message: 'Invalid or expired QR code.'
+        });
+      }
+
+      // ── All checks passed — perform atomic handover update ──────────────
+      const now = new Date().toISOString();
+      const { data: updated, error: updateErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'out_for_delivery',
+          out_for_delivery_at: now,
+          qr_used: true,
+          qr_handover_verified: true,
+          qr_scanned_at: now,
+          qr_handover_partner_id: partner.id,
+          updated_at: now,
+        })
+        .eq('id', orderId)
+        .eq('qr_used', false)           // idempotency guard: only update if not already used
+        .eq('assigned_partner_id', partner.id)  // double-check ownership in the UPDATE itself
+        .select('id, status, order_number, qr_handover_verified, qr_used, out_for_delivery_at')
+        .single();
+
+      if (updateErr) {
+        // PGRST116 means no rows were updated (race condition — someone else scanned first)
+        if (updateErr.code === 'PGRST116') {
+          return res.status(409).json({
+            success: false,
+            error: 'QR_ALREADY_USED',
+            message: 'QR already used. This order has already been handed over.'
+          });
+        }
+        console.error('[PARTNER] POST /orders/:orderId/scan-qr update error:', updateErr.message);
+        return res.status(500).json({ success: false, message: 'Failed to verify QR handover' });
+      }
+
+      if (!updated) {
+        return res.status(409).json({
+          success: false,
+          error: 'QR_ALREADY_USED',
+          message: 'QR already used. This order has already been handed over.'
+        });
+      }
+
+      console.log(`[PARTNER] QR handover verified for order ${orderId} by partner ${partner.id} (${partner.name})`);
+
+      return res.status(200).json({
+        success: true,
+        message: 'QR verified. Order is now out for delivery.',
+        order: {
+          id: updated.id,
+          status: updated.status,
+          order_number: updated.order_number,
+          qr_handover_verified: updated.qr_handover_verified,
+          out_for_delivery_at: updated.out_for_delivery_at,
+        },
+      });
+    } catch (err) {
+      console.error('[PARTNER] POST /orders/:orderId/scan-qr unexpected error:', err.message);
+      return res.status(500).json({ success: false, message: 'Failed to process QR scan' });
+    }
+  }
+);
+
+// ─── POST /api/partner/scan-qr ──────────────────────────────────────────────
+/**
+ * Global QR Scan Endpoint — token-only, no orderId in URL.
+ *
+ * Used by the camera button in the Partner Dashboard footer.
+ * The partner opens the camera, scans any QR, and the backend
+ * looks up the order by qr_token — the partner doesn't need to
+ * pre-select or know which order they're scanning.
+ *
+ * Body: { qr_token: "hex-string-from-qr" }
+ *
+ * Flow:
+ *   1. Look up the order by qr_token (must exist, must be unused)
+ *   2. Verify the authenticated partner is assigned to that order
+ *   3. Verify it's a NIVA Foods Room Delivery order
+ *   4. Verify restaurant has accepted
+ *   5. Perform the same atomic handover update as the order-scoped endpoint
+ *
+ * Returns the same success/error shape as /orders/:orderId/scan-qr
+ * so the frontend can reuse the same result-handling code.
+ */
+router.post(
+  '/scan-qr',
+  authenticateToken,
+  requireRole('partner'),
+  async (req, res) => {
+    try {
+      const { qr_token: submittedToken } = req.body;
+
+      if (!submittedToken || typeof submittedToken !== 'string' || submittedToken.trim() === '') {
+        return res.status(400).json({ success: false, message: 'qr_token is required' });
+      }
+
+      const partner = await resolvePartner(req.user);
+      if (!partner) {
+        return res.status(403).json({ success: false, message: 'Partner not found or not active' });
+      }
+
+      const supabase = getSupabase();
+      const tokenToFind = submittedToken.trim();
+
+      // Look up the order by its QR token
+      // We intentionally do NOT filter by assigned_partner_id here yet — we check it below.
+      // This allows returning a clear "not authorized" vs "invalid QR" error.
+      const { data: order, error: fetchErr } = await supabase
+        .from('orders')
+        .select(
+          'id, status, delivery_type, restaurant_id, assigned_partner_id, ' +
+          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number'
+        )
+        .eq('qr_token', tokenToFind)
+        .maybeSingle();
+
+      if (fetchErr) {
+        console.error('[PARTNER] POST /scan-qr fetch error:', fetchErr.message);
+        return res.status(500).json({ success: false, message: 'Failed to look up QR code' });
+      }
+
+      // No order found with this token → invalid QR
+      if (!order) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_QR',
+          message: 'Invalid QR code.'
+        });
+      }
+
+      // ── Authorization checks ────────────────────────────────────────────
+
+      // Confirm this partner is assigned to the order
+      if (order.assigned_partner_id !== partner.id) {
+        return res.status(403).json({
+          success: false,
+          error: 'WRONG_PARTNER',
+          message: 'You are not authorized for this order.'
+        });
+      }
+
+      // Only Room Delivery orders use QR
+      if (order.delivery_type !== 'room') {
+        return res.status(400).json({
+          success: false,
+          error: 'NOT_ROOM_DELIVERY',
+          message: 'QR handover is only for Room Delivery orders.'
+        });
+      }
+
+      // Must be NIVA Foods Room (has restaurant)
+      if (!order.restaurant_id) {
+        return res.status(400).json({
+          success: false,
+          error: 'NOT_NIVA_FOODS',
+          message: 'QR handover is only for NIVA Foods Room Delivery orders.'
+        });
+      }
+
+      // Restaurant must have accepted the order
+      const acceptedStatuses = ['taken', 'prepared', 'arrived_at_campus'];
+      if (!acceptedStatuses.includes(order.status)) {
+        return res.status(409).json({
+          success: false,
+          error: 'RESTAURANT_NOT_ACCEPTED',
+          message: 'The restaurant has not accepted this order yet. Please wait.'
+        });
+      }
+
+      // One-time use check
+      if (order.qr_used) {
+        return res.status(409).json({
+          success: false,
+          error: 'QR_ALREADY_USED',
+          message: 'QR already scanned or order already handed over.'
+        });
+      }
+
+      // ── Atomic handover update ──────────────────────────────────────────
+      const now = new Date().toISOString();
+      const { data: updated, error: updateErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'out_for_delivery',
+          out_for_delivery_at: now,
+          qr_used: true,
+          qr_handover_verified: true,
+          qr_scanned_at: now,
+          qr_handover_partner_id: partner.id,
+          updated_at: now,
+        })
+        .eq('id', order.id)
+        .eq('qr_used', false)
+        .eq('assigned_partner_id', partner.id)
+        .select('id, status, order_number, qr_handover_verified, qr_used, out_for_delivery_at')
+        .single();
+
+      if (updateErr) {
+        if (updateErr.code === 'PGRST116') {
+          return res.status(409).json({
+            success: false,
+            error: 'QR_ALREADY_USED',
+            message: 'QR already scanned or order already handed over.'
+          });
+        }
+        console.error('[PARTNER] POST /scan-qr update error:', updateErr.message);
+        return res.status(500).json({ success: false, message: 'Failed to verify QR handover' });
+      }
+
+      if (!updated) {
+        return res.status(409).json({
+          success: false,
+          error: 'QR_ALREADY_USED',
+          message: 'QR already scanned or order already handed over.'
+        });
+      }
+
+      console.log(`[PARTNER] Global QR scan: order ${order.id} (${updated.order_number}) verified by partner ${partner.id} (${partner.name})`);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Order handed over successfully.',
+        order: {
+          id: updated.id,
+          status: updated.status,
+          order_number: updated.order_number,
+          qr_handover_verified: updated.qr_handover_verified,
+          out_for_delivery_at: updated.out_for_delivery_at,
+        },
+      });
+    } catch (err) {
+      console.error('[PARTNER] POST /scan-qr unexpected error:', err.message);
+      return res.status(500).json({ success: false, message: 'Failed to process QR scan' });
+    }
+  }
+);
+
 module.exports = router;
+
+

@@ -54,7 +54,7 @@ router.put(
       // Fetch the order by id
       const { data: order, error: fetchError } = await supabase
         .from('orders')
-        .select('id, status, restaurant_id, delivery_type, picked_up_at, delivered_at')
+        .select('id, status, restaurant_id, delivery_type, picked_up_at, delivered_at, qr_handover_verified')
         .eq('id', orderId)
         .single();
 
@@ -79,15 +79,30 @@ router.put(
       // ─── Partner transition rules by delivery type ────────────────────────
       //
       // Room delivery:   partner handles taken → out_for_delivery → delivered
-      // Normal delivery: partner has no role — restaurant owner handles the full chain
+      //   IMPORTANT: For NIVA Foods Room Delivery (has restaurant_id), the
+      //   taken → out_for_delivery transition REQUIRES QR handover verification.
+      //   Partners must use /scan-qr endpoint to do this transition.
+      //   This legacy endpoint only handles out_for_delivery → delivered.
+      //
+      // Normal delivery: restaurant owner handles the full chain
       //
       const isRoomDelivery = order.delivery_type === 'room';
+      const isNivaFoodsRoom = isRoomDelivery && !!order.restaurant_id;
 
       if (!isRoomDelivery) {
         return res.status(403).json({
           success: false,
           error: 'Forbidden',
           message: 'Delivery partners can only update room delivery orders'
+        });
+      }
+
+      // For NIVA Foods Room: block manual out_for_delivery if QR not verified
+      if (isNivaFoodsRoom && targetStatus === 'out_for_delivery' && !order.qr_handover_verified) {
+        return res.status(403).json({
+          success: false,
+          error: 'QR_REQUIRED',
+          message: 'You must scan the restaurant QR code to begin delivery for Room Delivery orders.'
         });
       }
 

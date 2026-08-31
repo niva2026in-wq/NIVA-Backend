@@ -1273,6 +1273,14 @@ async function sendEmailsToAll(templateType, orderData) {
 
 registerOrderPlacedNotifier(async (order, meta = {}) => {
   try {
+    // Skip sending notifications for duplicate order events.
+    // Both the webhook handler and the verify handler call notifyOrderPlaced.
+    // The duplicate flag is set when the order was already in the DB.
+    if (meta.duplicate) {
+      console.log('[NOTIFY] Skipping duplicate notification for order:', order.id);
+      return;
+    }
+
     const items =
       typeof order.items === 'string' ? JSON.parse(order.items) : order.items || [];
     await sendEmailsToAll('orderPlaced', {
@@ -1290,7 +1298,7 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
 
     // Trigger targeted notification system (restaurant + partner based on routing)
     if (order.restaurant_id) {
-      // NIVA Foods order
+      // NIVA Foods order (Normal or Room Delivery)
       notifyNivaFoodsOrderPlaced(order).catch(err => {
         console.error('[NOTIFY] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
       });
@@ -2346,6 +2354,24 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       console.log('COD room delivery order created:', savedOrder.id, '| amount:', finalTotalAmount);
 
       // Trigger notifications for COD order (non-blocking)
+      // 1. Customer confirmation email
+      const codItems = typeof savedOrder.items === 'string'
+        ? (() => { try { return JSON.parse(savedOrder.items); } catch { return []; } })()
+        : (savedOrder.items || []);
+      sendEmailsToAll('orderPlaced', {
+        orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
+        customer_name: savedOrder.customer_name || 'Customer',
+        customer_email: savedOrder.customer_email || '',
+        customer_phone: savedOrder.customer_phone || '',
+        customer_college: savedOrder.customer_college || '',
+        total_amount: savedOrder.total_amount,
+        items: codItems,
+        payment_method: 'cod',
+      }).catch(err => {
+        console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
+      });
+
+      // 2. Eligible partner notifications
       notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
         console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
@@ -3172,6 +3198,19 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     sendEmailsToAll('orderPlaced', orderData).catch(emailError => {
       console.error('Email sending failed:', emailError.message);
     });
+
+    // Also trigger targeted restaurant + partner notifications based on order type
+    if (data.restaurant_id) {
+      // NIVA Foods order (Normal or Room Delivery) — notify restaurant owner + eligible partners
+      notifyNivaFoodsOrderPlaced(data).catch(err => {
+        console.error('[NOTIFY] legacy /api/orders notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
+      });
+    } else if (data.delivery_type === 'room') {
+      // NIVA Deliveries (external room delivery, no restaurant) — notify eligible partners
+      notifyNivaDeliveriesOrderPlaced(data).catch(err => {
+        console.error('[NOTIFY] legacy /api/orders notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
+      });
+    }
 
     res.json({ success: true, order: data });
   } catch (error) {

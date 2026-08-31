@@ -20,6 +20,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole } = require('../middleware/auth');
+const { sendStatusUpdateEmail } = require('../lib/emailService');
 
 const router = express.Router();
 
@@ -595,10 +596,19 @@ router.put(
         .from('orders')
         .update(updateObj)
         .eq('id', orderId)
-        .select('id, status, out_for_delivery_at, delivered_at')
+        .select('id, status, out_for_delivery_at, delivered_at, customer_email, customer_name')
         .single();
 
       if (updateErr) throw updateErr;
+
+      // Send customer status notification (non-blocking — must not break order flow)
+      // Per NIVA rules: customer ONLY gets status emails; no admin/restaurant/partner emails here.
+      sendStatusUpdateEmail(
+        { id: orderId, customer_name: updated.customer_name, customer_email: updated.customer_email },
+        targetStatus
+      ).catch(e => {
+        console.error('[PARTNER] Status email failed for order', orderId + ':', e.message);
+      });
 
       return res.json({ success: true, order: updated });
     } catch (err) {
@@ -833,7 +843,8 @@ router.post(
         .from('orders')
         .select(
           'id, status, delivery_type, restaurant_id, assigned_partner_id, ' +
-          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number'
+          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number, ' +
+          'customer_email, customer_name'
         )
         .eq('id', orderId)
         .single();
@@ -956,6 +967,15 @@ router.post(
 
       console.log(`[PARTNER] QR handover verified for order ${orderId} by partner ${partner.id} (${partner.name})`);
 
+      // Send customer notification for out_for_delivery status (non-blocking)
+      // Per NIVA rules: only customer gets status emails.
+      sendStatusUpdateEmail(
+        { id: orderId, customer_name: order.customer_name, customer_email: order.customer_email },
+        'out_for_delivery'
+      ).catch(e => {
+        console.error('[PARTNER] QR scan status email failed for order', orderId + ':', e.message);
+      });
+
       return res.status(200).json({
         success: true,
         message: 'QR verified. Order is now out for delivery.',
@@ -1022,7 +1042,8 @@ router.post(
         .from('orders')
         .select(
           'id, status, delivery_type, restaurant_id, assigned_partner_id, ' +
-          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number'
+          'qr_token, qr_used, qr_handover_verified, qr_generated_at, order_number, ' +
+          'customer_email, customer_name'
         )
         .eq('qr_token', tokenToFind)
         .maybeSingle();
@@ -1129,6 +1150,15 @@ router.post(
       }
 
       console.log(`[PARTNER] Global QR scan: order ${order.id} (${updated.order_number}) verified by partner ${partner.id} (${partner.name})`);
+
+      // Send customer notification for out_for_delivery status (non-blocking)
+      // Per NIVA rules: customer ONLY gets status emails; no admin/restaurant/partner emails.
+      sendStatusUpdateEmail(
+        { id: order.id, customer_name: order.customer_name, customer_email: order.customer_email },
+        'out_for_delivery'
+      ).catch(e => {
+        console.error('[PARTNER] QR scan status email failed for order', order.id + ':', e.message);
+      });
 
       return res.status(200).json({
         success: true,

@@ -22,6 +22,10 @@ const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
 
+// FCM — used to send stop-siren messages to other partners when an order is claimed
+let fcmService;
+try { fcmService = require('../lib/fcmService'); } catch { /* non-fatal */ }
+
 const router = express.Router();
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -115,14 +119,31 @@ async function resolvePartner(user) {
 
 /**
  * Partner earning tiers — must match frontend roomDeliveryUtils.js
+ * 1-2 packets → ₹15, 3-4 → ₹30, 5-6 → ₹35, 7-8 → ₹40, 9+ → ₹45
  */
 function calculatePartnerEarning(packets) {
   const count = parseInt(packets) || 0;
-  if (count <= 2) return 20;
+  if (count <= 2) return 15;
   if (count <= 4) return 30;
   if (count <= 6) return 35;
   if (count <= 8) return 40;
   return 45;
+}
+
+/**
+ * Resolve the actual partner earning for a delivered order.
+ * Uses the stored partner_amount when it is a valid positive value that is
+ * NOT the old legacy default of ₹20 (which was hardcoded before the tier
+ * system was introduced). For any order carrying that legacy ₹20 value, or
+ * for orders where partner_amount was never set (0 / null), we re-derive the
+ * earning from the packet-count tiers so the partner always sees the correct
+ * current rate.
+ */
+function resolvePartnerEarning(partnerAmountRaw, packets) {
+  const stored = parseFloat(partnerAmountRaw);
+  // Treat 0, NaN, and the legacy default of 20 as "not set"
+  if (stored > 0 && stored !== 20) return stored;
+  return calculatePartnerEarning(packets);
 }
 
 // ─── GET /api/partner/profile ───────────────────────────────────────────────
@@ -154,6 +175,10 @@ router.get(
  * Toggle partner online/offline status.
  * Body: { is_online: boolean }
  * Only eligible (active, correct gender) orders will reach this partner when online.
+ *
+ * Uses resolvePartner() (same as every other route) so that partners whose
+ * supabase_id hasn't been backfilled yet are still resolved via their phone.
+ * The update is then done by partner.id (PK) which is always present.
  */
 router.put(
   '/online-status',
@@ -166,11 +191,18 @@ router.put(
         return res.status(400).json({ success: false, message: 'is_online must be a boolean' });
       }
 
+      // Resolve partner the same way every other route does — handles both
+      // supabase_id lookup and the phone-based fallback for older accounts.
+      const partner = await resolvePartner(req.user);
+      if (!partner) {
+        return res.status(404).json({ success: false, message: 'Partner not found' });
+      }
+
       const supabase = getSupabase();
       const { data, error } = await supabase
         .from('partners')
         .update({ is_online, updated_at: new Date().toISOString() })
-        .eq('supabase_id', req.user.id)
+        .eq('id', partner.id)           // always present — no supabase_id dependency
         .eq('active', true)
         .select('id, name, phone, gender, is_online, active')
         .single();
@@ -230,7 +262,7 @@ router.get(
         'id, order_number, customer_name, customer_phone, items, total_amount, status, ' +
         'delivery_type, hostel_type, hostel_name, room_number, ' +
         'number_of_packets, vendor_platform, room_delivery_charge, ' +
-        'payment_method, food_amount, created_at, placed_at, ' +
+        'payment_method, food_amount, cod_tax, created_at, placed_at, ' +
         'taken_at, prepared_at, arrived_at_campus_at, ' +
         'delivery_slot, delivery_date, delivery_mode, order_date, ' +
         'vendor_name, restaurant_id';
@@ -403,6 +435,16 @@ router.post(
       }
 
       console.log(`[PARTNER] Order ${orderId} claimed by partner ${partner.id} (${partner.name})`);
+
+      // Send a silent stop-siren FCM to ALL partners of this hostel type so
+      // their native siren stops immediately — even if their app is killed.
+      // Non-blocking: push failure must never affect the accept response.
+      if (fcmService && updated.hostel_type) {
+        fcmService.pushPartnerStopSiren(orderId, updated.hostel_type).catch(err => {
+          console.error('[PARTNER] pushPartnerStopSiren failed (non-fatal):', err.message);
+        });
+        console.log(`[PARTNER_ALERT] order_id=${orderId} action=STOP_ALL reason=ORDER_TAKEN assigned_partner=${partner.id}`);
+      }
 
       return res.json({
         success: true,
@@ -639,11 +681,12 @@ router.get(
       const { data: orders, error } = await supabase
         .from('orders')
         .select(
-          'id, items, total_amount, status, payment_method, delivery_date, ' +
+          'id, order_number, items, total_amount, status, payment_method, delivery_date, ' +
           'order_date, delivery_type, room_delivery_charge, partner_amount, ' +
           'food_amount, cod_tax, maintenance_amount, number_of_packets, ' +
           'customer_name, customer_phone, hostel_name, room_number, hostel_type, ' +
-          'vendor_platform, delivery_slot, delivery_mode, ' +
+          'vendor_platform, vendor_name, restaurant_id, restaurant_phone, ' +
+          'delivery_slot, delivery_mode, ' +
           'updated_at, created_at, placed_at, taken_at, out_for_delivery_at, delivered_at, ' +
           'settlement_breakdown'
         )
@@ -675,15 +718,14 @@ router.get(
 
         const totalQty = items.reduce((s, it) => s + (parseInt(it.quantity) || 1), 0);
         const packets = order.number_of_packets || totalQty;
-        const partnerEarning = parseFloat(order.partner_amount) > 0
-          ? parseFloat(order.partner_amount)
-          : calculatePartnerEarning(packets);
+        const partnerEarning = resolvePartnerEarning(order.partner_amount, packets);
 
         settlementByDate[orderDate].deliveryTotal =
           Number((settlementByDate[orderDate].deliveryTotal + partnerEarning).toFixed(2));
         settlementByDate[orderDate].totalOrders += 1;
         settlementByDate[orderDate].orders.push({
           id: order.id,
+          orderNumber: order.order_number,
           customerName: order.customer_name,
           customerPhone: order.customer_phone,
           hostelName: order.hostel_name,
@@ -697,7 +739,10 @@ router.get(
           paymentMethod: order.payment_method,
           deliveryType: order.delivery_type || 'normal',
           deliverySlot: order.delivery_slot,
+          vendorName: order.vendor_name,
           vendorPlatform: order.vendor_platform,
+          restaurantId: order.restaurant_id,
+          restaurantPhone: order.restaurant_phone,
           orderDate: order.order_date,
           createdAt: order.created_at,
           placedAt: order.placed_at,

@@ -18,6 +18,7 @@ const partnerOrdersRouter = require('./routes/partnerOrders');
 const partnerManagementRouter = require('./routes/partnerManagement');
 const adminPartnersRouter = require('./routes/adminPartners');
 const restaurantPortalRouter = require('./routes/restaurantPortal');
+const mobileRouter = require('./routes/mobile');
 const adminRestaurantsRouter = require('./routes/adminRestaurants');
 const adminAnalyticsRouter = require('./routes/adminAnalytics');
 const deliveryAvailabilityRouter = require('./routes/deliveryAvailability');
@@ -2103,11 +2104,16 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing required fields' });
     }
 
-    // Delivery charge tiers (matches frontend roomDeliveryUtils.js)
+    // ── NIVA Deliveries charge tiers (server-authoritative, matches roomDeliveryUtils.js) ──
+    // Boys hostel: 1-2 packets → ₹15. Girls hostel: 1-2 packets → ₹20.
+    // 3-4 → ₹30 (gender-neutral). 5-6 → ₹55. 7-8 → ₹59. 9+ → ₹69.
+    // DO NOT trust client-provided delivery charge — always recalculate here.
+    const hostelTypeNormalizedEarly = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
     const calculateCharge = (packets) => {
       const count = parseInt(packets) || 0;
-      if (count <= 2) return 15;
-      if (count <= 4) return 49;
+      if (count <= 0) return 0;
+      if (count <= 2) return hostelTypeNormalizedEarly === 'girls' ? 20 : 15;
+      if (count <= 4) return 30;
       if (count <= 6) return 55;
       if (count <= 8) return 59;
       return 69;
@@ -2115,26 +2121,33 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
     const calculatePartnerEarning = (packets) => {
       const count = parseInt(packets) || 0;
-      if (count <= 2) return 15;
-      if (count <= 4) return 30;
-      if (count <= 6) return 38;
-      if (count <= 8) return 42;
-      return 50;
+      if (count <= 0) return 0;
+      if (count <= 2) return hostelTypeNormalizedEarly === 'girls' ? 18 : 13;
+      if (count <= 4) return 25;
+      if (count <= 6) return 35;
+      if (count <= 8) return 40;
+      return 45;
     };
 
     const serverCharge = calculateCharge(parseInt(numberOfPackets));
     const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
-    
-    // Server-side validation of penalty and COD tax
+
+    // ── COD calculation (NIVA Deliveries) ──
+    // The customer does NOT pay the food/order amount to NIVA.
+    // NIVA only charges: delivery fee + 2% of the user-entered order amount.
+    // The food amount is what the customer pays directly to the partner on collection.
     const penaltyFee = 0;
     const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
-    const codTax = (vendorOrderType === 'cod') ? Number((finalFoodAmount * 0.02).toFixed(2)) : 0;
-    
-    const finalTotalAmount = serverCharge + finalFoodAmount + penaltyFee + codTax;
+    // codTax = 2% of user-entered order amount only (not delivery charge)
+    const codTax = (vendorOrderType === 'cod') ? Math.round(finalFoodAmount * 0.02) : 0;
+
+    // NIVA-payable amount: delivery charge + 2% service fee only.
+    // For COD: food amount is paid by customer to partner separately — NOT included in NIVA charge.
+    const finalTotalAmount = serverCharge + codTax + penaltyFee;
     const maintenanceAmount = serverCharge - partnerAmount;
 
-    if (finalTotalAmount <= 0) {
-      return res.status(400).json({ success: false, message: 'Invalid order amount' });
+    if (serverCharge <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid packet count' });
     }
 
     // Get customer details
@@ -2154,7 +2167,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     const orderRecipientPhone = (recipientPhone || '').trim() || customer.phone || '';
     const orderCollege = (college || '').trim() || customer.college || '';
 
-    const hostelTypeNormalized = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
+    const hostelTypeNormalized = hostelTypeNormalizedEarly;
     const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''}${orderCollege ? ' - ' + orderCollege : ''} (${vendorPlatform})`;
 
     // ============================================================
@@ -2436,6 +2449,20 @@ app.post('/api/payment/create-order', async (req, res) => {
           error_code: 'VENDOR_CLOSED',
         });
       }
+
+      // ── Coco and Crave: Instant Delivery is NOT allowed ──
+      // This restaurant only supports scheduled/slot delivery (arrives after 7 PM).
+      // Reject any attempt to place an Instant Delivery order for this restaurant,
+      // even if triggered via client-side manipulation.
+      if (restaurantRow.name && restaurantRow.name.toLowerCase().includes('coco') && restaurantRow.name.toLowerCase().includes('crave')) {
+        if (deliveryMode === 'instant' || deliverySlot === 'Instant Delivery') {
+          return res.status(400).json({
+            success: false,
+            message: 'Coco and Crave does not support Instant Delivery. Orders arrive after 7 PM. Please select a delivery slot.',
+            error_code: 'INSTANT_DELIVERY_NOT_SUPPORTED',
+          });
+        }
+      }
     } else {
       // Legacy vendor table check
       const { data: vendorRow } = await supabase
@@ -2514,10 +2541,21 @@ app.post('/api/payment/create-order', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
 
-      // Gender-based Room Delivery fee (NIVA Foods):
-      //   Boys hostel  → ₹15
-      //   Girls hostel → ₹20
-      serverRoomDeliveryCharge = hostelType === 'girls' ? 20 : 15;
+      // ── NIVA Foods Room Delivery fee: quantity + gender-based tiers (server-authoritative) ──
+      // DO NOT trust the client-supplied roomDeliveryCharge.
+      // 1-2 items → ₹15 boys / ₹20 girls | 3-4 → ₹30 | 5-6 → ₹55 | 7-8 → ₹59 | 9+ → ₹69
+      const totalCartItems = Array.isArray(cartItems)
+        ? cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0)
+        : 1;
+
+      const isGirlsHostel = hostelType === 'girls';
+      if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
+      else if (totalCartItems <= 4) serverRoomDeliveryCharge = 30;
+      else if (totalCartItems <= 6) serverRoomDeliveryCharge = 55;
+      else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
+      else                          serverRoomDeliveryCharge = 69;
+
+      console.log(`[CREATE-ORDER] Room delivery: ${totalCartItems} items, ${hostelType} → ₹${serverRoomDeliveryCharge} (client sent ₹${roomDeliveryCharge})`);
     }
 
     // ELIGIBILITY CHECK for room delivery: reject order if no eligible online partner matches gender
@@ -3841,6 +3879,9 @@ app.use('/api/admin/partners', adminPartnersRouter);
 
 // ─── Restaurant Portal Router ──────────────────────────────────────────────
 app.use('/api/restaurant-portal', restaurantPortalRouter);
+
+// ─── Mobile App Router (FCM token management + version check) ──────────────
+app.use('/api/mobile', mobileRouter);
 
 // ─── Admin Restaurants Router ──────────────────────────────────────────────
 app.use('/api/admin/restaurants', adminRestaurantsRouter);

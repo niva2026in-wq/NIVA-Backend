@@ -20,6 +20,31 @@ const router = express.Router();
 // All routes require admin authentication
 router.use(authenticateToken, requireRole('admin'));
 
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+/**
+ * Tier-based partner earning. Mirrors partnerManagement.js and the mobile app.
+ * 1-2 packets → ₹15, 3-4 → ₹30, 5-6 → ₹35, 7-8 → ₹40, 9+ → ₹45
+ */
+function calcPartnerEarning(packets) {
+  const n = parseInt(packets) || 1;
+  if (n <= 2) return 15;
+  if (n <= 4) return 30;
+  if (n <= 6) return 35;
+  if (n <= 8) return 40;
+  return 45;
+}
+
+/**
+ * Resolve the actual earning for an order, ignoring the legacy ₹20 default
+ * that was hardcoded before the tier system was introduced.
+ */
+function resolveEarning(partnerAmountRaw, packets) {
+  const stored = parseFloat(partnerAmountRaw);
+  if (stored > 0 && stored !== 20) return stored;
+  return calcPartnerEarning(packets);
+}
+
 // ─── GET /overview ──────────────────────────────────────────────────────────
 router.get('/overview', async (req, res) => {
   try {
@@ -263,7 +288,7 @@ router.get('/partner-rankings', async (req, res) => {
       rankings[pid].totalOrders++;
       if (o.status === 'delivered') {
         rankings[pid].deliveredOrders++;
-        const earning = parseFloat(o.partner_amount) || 20;
+        const earning = resolveEarning(o.partner_amount, o.number_of_packets);
         rankings[pid].totalEarnings += earning;
         if (o.delivered_at && o.taken_at) {
           const diff = (new Date(o.delivered_at) - new Date(o.taken_at)) / 60000;
@@ -431,10 +456,8 @@ router.get('/settlements', async (req, res) => {
 
       (orders || []).forEach(o => {
         if (!settlements[o.assigned_partner_id]) return;
-        // Use room_delivery_charge as the partner earning for Room Delivery orders
-        const earning = parseFloat(o.partner_amount) > 0
-          ? parseFloat(o.partner_amount)
-          : (parseFloat(o.room_delivery_charge) || 20);
+        // Use tier-based calculation, treating the legacy ₹20 default as unset
+        const earning = resolveEarning(o.partner_amount, o.number_of_packets);
         settlements[o.assigned_partner_id].totalEarnings += earning;
         settlements[o.assigned_partner_id].pendingSettlement += earning;
         settlements[o.assigned_partner_id].orderCount++;

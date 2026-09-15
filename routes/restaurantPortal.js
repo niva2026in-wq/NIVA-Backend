@@ -14,6 +14,7 @@ const { authenticateToken, requireRole, extractRestaurantId } = require('../midd
 const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = require('../lib/orderSerializer');
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
 const { notifyRestaurantOrderAccepted, notifyRestaurantOrderPrepared, notifyArrivedAtCampus } = require('../lib/notificationService');
+const fcmService = require('../lib/fcmService');
 
 /**
  * generateQrToken()
@@ -713,6 +714,11 @@ router.put(
       const fullOrder = { ...order, id: orderId, order_number: updatedOrder.order_number || order.order_number };
       if (targetStatus === 'taken') {
         notifyRestaurantOrderAccepted(fullOrder).catch(() => {});
+        // Send stop-siren FCM to ALL other devices logged into the same restaurant
+        // so their looping siren stops immediately when any one device accepts.
+        fcmService.pushRestaurantStopSiren(orderId, order.restaurant_id).catch((err) => {
+          console.error('[RestaurantPortal] pushRestaurantStopSiren failed (non-fatal):', err.message);
+        });
       } else if (targetStatus === 'prepared') {
         notifyRestaurantOrderPrepared(fullOrder).catch(() => {});
       } else if (targetStatus === 'arrived_at_campus') {

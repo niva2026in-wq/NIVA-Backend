@@ -20,16 +20,16 @@ const router = express.Router();
 // Current app versions — update these when releasing new APKs
 const APP_VERSIONS = {
   restaurant: {
-    currentVersion: '1.0.0',
-    minVersion: '1.0.0',
-    downloadUrl: 'https://www.niva2026.in/download/NIVA-Restaurant.apk',
+    currentVersion: '1.0.1',
+    minVersion:     '1.0.0',
+    downloadUrl:    'https://www.niva2026.in/download/NIVA-Restaurant.apk',
     updateRequired: false,
-    updateAvailable: false,
+    updateAvailable: true,  // prompt existing 1.0.0 users to update
   },
   partner: {
     currentVersion: '1.0.0',
-    minVersion: '1.0.0',
-    downloadUrl: 'https://www.niva2026.in/download/NIVA-Partner.apk',
+    minVersion:     '1.0.0',
+    downloadUrl:    'https://www.niva2026.in/download/NIVA-Partner.apk',
     updateRequired: false,
     updateAvailable: false,
   },

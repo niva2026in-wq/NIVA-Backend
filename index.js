@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const dotenv = require('dotenv');
@@ -2935,7 +2935,9 @@ app.post('/api/payment/create-order', async (req, res) => {
     // ========================================================================
     // CALCULATE FINAL AMOUNT - Server-side only (includes room delivery charge)
     // ========================================================================
-    const finalAmount = Math.max(serverCalculatedTotal - discountAmount, 0) + serverRoomDeliveryCharge;
+    const foodSubtotal = Math.max(serverCalculatedTotal - discountAmount, 0);
+    const gstAmount = Math.round(foodSubtotal * 0.02); // 2% GST on food subtotal
+    const finalAmount = foodSubtotal + serverRoomDeliveryCharge + gstAmount;
 
     if (finalAmount <= 0) {
       return res.status(400).json({ 

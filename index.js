@@ -1282,20 +1282,25 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
       return;
     }
 
-    const items =
-      typeof order.items === 'string' ? JSON.parse(order.items) : order.items || [];
-    await sendEmailsToAll('orderPlaced', {
-      orderId: String(order.id).slice(0, 8).toUpperCase(),
-      customer_name: order.customer_name || 'Customer',
-      customer_email: order.customer_email || '',
-      customer_phone: order.customer_phone || '',
-      customer_college: order.customer_college || '',
-      total_amount: order.total_amount,
-      items: Array.isArray(items) ? items : [],
-      payment_method: order.payment_method || 'razorpay',
-      partner_phone: 'Contact Soon',
-      source: meta.source || 'payment',
-    });
+    // pushOnly: used by the verify "order already exists" safety-net path to
+    // (re)send the FCM siren push without re-sending the customer email that the
+    // webhook path already sent.
+    if (!meta.pushOnly) {
+      const items =
+        typeof order.items === 'string' ? JSON.parse(order.items) : order.items || [];
+      await sendEmailsToAll('orderPlaced', {
+        orderId: String(order.id).slice(0, 8).toUpperCase(),
+        customer_name: order.customer_name || 'Customer',
+        customer_email: order.customer_email || '',
+        customer_phone: order.customer_phone || '',
+        customer_college: order.customer_college || '',
+        total_amount: order.total_amount,
+        items: Array.isArray(items) ? items : [],
+        payment_method: order.payment_method || 'razorpay',
+        partner_phone: 'Contact Soon',
+        source: meta.source || 'payment',
+      });
+    }
 
     // Trigger targeted notification system (restaurant + partner based on routing).
     // AWAITED so the FCM push completes before the serverless function returns.

@@ -682,15 +682,32 @@ router.put(
         updateObj.delivered_at = now;
       }
 
-      // Update the order
+      // Update the order.
+      //
+      // ATOMIC GUARD (.eq('status', currentStatus)): the transition is only
+      // applied if the row is STILL in the status we validated against. When
+      // two devices are logged into the same restaurant and both try to accept
+      // the same order, exactly one UPDATE matches a row — the other matches
+      // zero rows (PGRST116) and is rejected as a 409. This makes "first accept
+      // wins" authoritative at the database level (Postgres row locking), so
+      // the losing device's siren stops and its action goes stale.
       const { data: updatedOrder, error: updateError } = await supabase
         .from('orders')
         .update(updateObj)
         .eq('id', orderId)
+        .eq('status', currentStatus)
         .select('id, status, order_number, customer_name, customer_email, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at, delivered_at')
         .single();
 
       if (updateError) {
+        // PGRST116 = no rows matched → another device already advanced this order.
+        if (updateError.code === 'PGRST116') {
+          return res.status(409).json({
+            success: false,
+            error: 'Conflict',
+            message: `Order was already updated from ${currentStatus} by another device`
+          });
+        }
         console.error('[RestaurantPortal] PUT /orders/:orderId/status update error:', updateError.message);
         return res.status(500).json({
           success: false,

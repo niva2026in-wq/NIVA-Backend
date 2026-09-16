@@ -27,3 +27,4 @@ yarn-error.log*
 
 # Firebase Service Account keys — NEVER commit these
 *-service-account.json
+.vercel

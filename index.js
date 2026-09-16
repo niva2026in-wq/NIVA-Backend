@@ -1297,15 +1297,16 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
       source: meta.source || 'payment',
     });
 
-    // Trigger targeted notification system (restaurant + partner based on routing)
+    // Trigger targeted notification system (restaurant + partner based on routing).
+    // AWAITED so the FCM push completes before the serverless function returns.
     if (order.restaurant_id) {
       // NIVA Foods order (Normal or Room Delivery)
-      notifyNivaFoodsOrderPlaced(order).catch(err => {
+      await notifyNivaFoodsOrderPlaced(order).catch(err => {
         console.error('[NOTIFY] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
       });
     } else if (order.delivery_type === 'room') {
       // NIVA Deliveries (external room delivery)
-      notifyNivaDeliveriesOrderPlaced(order).catch(err => {
+      await notifyNivaDeliveriesOrderPlaced(order).catch(err => {
         console.error('[NOTIFY] notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
     }
@@ -2384,8 +2385,9 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
       });
 
-      // 2. Eligible partner notifications
-      notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
+      // 2. Eligible partner notifications — awaited so the FCM push completes
+      //    before the serverless function returns (COD room delivery).
+      await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
         console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
 
@@ -3239,15 +3241,16 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
       console.error('Email sending failed:', emailError.message);
     });
 
-    // Also trigger targeted restaurant + partner notifications based on order type
+    // Also trigger targeted restaurant + partner notifications based on order type.
+    // AWAITED so the FCM push completes before the serverless function returns.
     if (data.restaurant_id) {
       // NIVA Foods order (Normal or Room Delivery) — notify restaurant owner + eligible partners
-      notifyNivaFoodsOrderPlaced(data).catch(err => {
+      await notifyNivaFoodsOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
       });
     } else if (data.delivery_type === 'room') {
       // NIVA Deliveries (external room delivery, no restaurant) — notify eligible partners
-      notifyNivaDeliveriesOrderPlaced(data).catch(err => {
+      await notifyNivaDeliveriesOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
     }

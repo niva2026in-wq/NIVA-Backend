@@ -1,0 +1,686 @@
+﻿// ============================================================================
+// NIVA FOODS — COD ADVANCE: INITIATE (Step 1 of 2)
+// ============================================================================
+// Validates the cart server-side, calculates the COD advance, and creates a
+// Razorpay order for ONLY the advance amount.  The full food order is NOT yet
+// created — it is created only after advance payment is verified (Step 2).
+//
+// COD ADVANCE RULE (final):
+//   food_order_value <= 500  →  advance = ₹9
+//   food_order_value >  500  →  advance = 3% of food_order_value
+//   (calculation is based on food value ONLY — delivery fee excluded)
+//
+// Returns: { success, razorpayOrderId, amount (paise), key, codAdvance,
+//            foodOrderValue, roomDeliveryCharge, remainingToCollect }
+// ============================================================================
+app.post('/api/orders/foods-cod-initiate', async (req, res) => {
+  try {
+    const {
+      customerId,
+      cartItems,
+      couponCode,
+      deliverySlot,
+      deliveryDate,
+      deliveryMode,
+      deliveryType,
+      hostelType,
+      hostelName,
+      roomNumber,
+      vendorId: bodyVendorId,
+    } = req.body;
+
+    // ── Basic validation ────────────────────────────────────────────────────
+    if (!customerId) {
+      return res.status(400).json({ success: false, message: 'Customer ID is required.' });
+    }
+    if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+      return res.status(400).json({ success: false, message: 'Cart is empty.' });
+    }
+
+    const vendorId = bodyVendorId || vendorCatalog.DEFAULT_VENDOR_ID;
+    const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
+
+    // ── Restaurant availability check ───────────────────────────────────────
+    if (isRestaurantUUID) {
+      const { data: restaurantRow } = await supabase
+        .from('restaurants')
+        .select('id, name, is_active, restaurant_available')
+        .eq('id', vendorId)
+        .maybeSingle();
+
+      if (!restaurantRow || !restaurantRow.is_active) {
+        return res.status(400).json({
+          success: false, message: 'This restaurant is not available right now.',
+          error_code: 'VENDOR_UNAVAILABLE',
+        });
+      }
+      if (restaurantRow.restaurant_available === false) {
+        return res.status(400).json({
+          success: false, message: 'This restaurant is currently closed.',
+          error_code: 'VENDOR_CLOSED',
+        });
+      }
+    }
+
+    // ── Delivery slot validation ─────────────────────────────────────────────
+    const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
+    if (!slotValidation.valid) {
+      return res.status(400).json({
+        success: false, message: slotValidation.message, error_code: 'SLOT_EXPIRED',
+      });
+    }
+    const dateValidation = validateDeliveryDate(deliveryDate);
+    if (!dateValidation.valid) {
+      return res.status(400).json({ success: false, message: dateValidation.message });
+    }
+
+    // ── Room delivery: server-authoritative charge + partner eligibility ─────
+    const VALID_HOSTEL_TYPES = ['girls', 'boys'];
+    let serverRoomDeliveryCharge = 0;
+
+    if (deliveryType === 'room') {
+      if (!hostelType || !VALID_HOSTEL_TYPES.includes(hostelType)) {
+        return res.status(400).json({ success: false, message: 'Invalid hostel type for room delivery.' });
+      }
+      if (!hostelName || !hostelName.trim()) {
+        return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
+      }
+      const totalCartItems = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
+      const isGirlsHostel = hostelType === 'girls';
+      if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
+      else if (totalCartItems <= 4) serverRoomDeliveryCharge = 30;
+      else if (totalCartItems <= 6) serverRoomDeliveryCharge = 55;
+      else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
+      else                          serverRoomDeliveryCharge = 69;
+
+      const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
+      const { data: eligiblePartners } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .eq('gender', requiredPartnerGender)
+        .limit(1);
+
+      if (!eligiblePartners || eligiblePartners.length === 0) {
+        const genderLabel = hostelType === 'girls' ? 'girl' : 'boy';
+        return res.status(503).json({
+          success: false,
+          message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
+          error_code: 'NO_ROOM_DELIVERY_PARTNER',
+          hostelType,
+        });
+      }
+    }
+
+    // ── Fetch customer ───────────────────────────────────────────────────────
+    const { data: customer, error: custError } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', customerId)
+      .single();
+
+    if (custError || !customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found. Please log in again.' });
+    }
+
+    // ── Validate cart items and resolve server prices ────────────────────────
+    let serverCalculatedTotal = 0;
+    const verifiedItems = [];
+
+    for (const cartItem of cartItems) {
+      if (!cartItem.id || !cartItem.quantity || cartItem.quantity < 1) {
+        return res.status(400).json({ success: false, message: 'Invalid cart item. Please refresh your cart.' });
+      }
+      let productData = await getProductFromCatalog(cartItem.id, cartItem.productType || cartItem.type, vendorId);
+      if (!productData && cartItem.name) {
+        productData = await getProductByName(cartItem.name, vendorId);
+      }
+      if (!productData) {
+        return res.status(400).json({
+          success: false,
+          message: `Product "${cartItem.name || cartItem.id}" not found. Please refresh your cart.`,
+        });
+      }
+      const serverPrice = parseFloat(productData.price);
+      const quantity = parseInt(cartItem.quantity);
+      serverCalculatedTotal += serverPrice * quantity;
+      verifiedItems.push({
+        id: productData.id, name: productData.name, price: serverPrice,
+        quantity, total: serverPrice * quantity,
+        productType: cartItem.productType || productData.type || 'fastfood',
+        type: cartItem.type || productData.type, vendorId,
+      });
+    }
+
+    // ── In-stock check ───────────────────────────────────────────────────────
+    const verifiedItemIds = verifiedItems.map(i => i.id).filter(Boolean);
+    if (verifiedItemIds.length > 0) {
+      const { data: dbMenuItems, error: menuLookupError } = await supabase
+        .from('menu_items').select('id, name, in_stock').in('id', verifiedItemIds);
+      if (!menuLookupError && dbMenuItems) {
+        const outOfStock = dbMenuItems.filter(mi => mi.in_stock === false).map(mi => mi.name);
+        if (outOfStock.length > 0) {
+          return res.status(409).json({
+            success: false, message: `Items unavailable: ${outOfStock.join(', ')}`,
+          });
+        }
+      }
+    }
+
+    // ── Coupon validation (server-side) ──────────────────────────────────────
+    let discountAmount = 0;
+    let appliedCoupon = null;
+
+    if (couponCode && couponCode.trim()) {
+      const { data: coupon } = await supabase
+        .from('coupons').select('*')
+        .eq('coupon_code', couponCode.trim().toUpperCase())
+        .eq('is_active', true)
+        .single();
+
+      if (coupon) {
+        const now = new Date();
+        const startDate = coupon.start_date ? new Date(coupon.start_date) : null;
+        const endDate = coupon.end_date ? new Date(coupon.end_date) : null;
+        const isValidDate = (!startDate || now >= startDate) && (!endDate || now <= endDate);
+        const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
+
+        if (isValidDate && hasUsesLeft) {
+          const couponType = coupon.coupon_type || 'pack';
+          if (couponType === 'combo') {
+            const comboProductIds = (coupon.applicable_products || []).map(String);
+            const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
+            if (comboProductIds.length > 0 && !isNaN(fixedComboPrice)) {
+              const numCombos = Math.min(...comboProductIds.map(pid => {
+                const item = verifiedItems.find(i => String(i.id) === pid);
+                return item ? item.quantity : 0;
+              }));
+              if (numCombos > 0) {
+                const comboOriginalTotal = comboProductIds.reduce((sum, pid) => {
+                  const item = verifiedItems.find(i => String(i.id) === pid);
+                  return sum + (item ? item.price * numCombos : 0);
+                }, 0);
+                discountAmount = comboOriginalTotal - fixedComboPrice * numCombos;
+                appliedCoupon = { code: coupon.coupon_code, discountType: 'combo', discountValue: fixedComboPrice, discountAmount };
+              }
+            }
+          } else {
+            let eligibleTotal = serverCalculatedTotal;
+            if (coupon.applicable_products && coupon.applicable_products.length > 0) {
+              eligibleTotal = verifiedItems
+                .filter(item => coupon.applicable_products.includes(String(item.id)))
+                .reduce((sum, item) => sum + item.total, 0);
+            }
+            if (eligibleTotal > 0) {
+              if (coupon.discount_type === 'percentage') {
+                discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+              } else {
+                discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+              }
+              appliedCoupon = { code: coupon.coupon_code, discountType: coupon.discount_type, discountValue: coupon.discount_value, discountAmount };
+            }
+          }
+        }
+      }
+    }
+
+    // ── COD ADVANCE CALCULATION (server-authoritative) ───────────────────────
+    // Advance is based on food value ONLY — delivery fee is EXCLUDED.
+    //   food_order_value <= 500  →  codAdvance = 9
+    //   food_order_value >  500  →  codAdvance = food_order_value * 0.03
+    //
+    // Integer-paise arithmetic to avoid floating-point errors:
+    //   Store everything in paise internally, convert to rupees for storage.
+    const foodOrderValue = Math.max(serverCalculatedTotal - discountAmount, 0);
+
+    if (foodOrderValue <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid order amount.' });
+    }
+
+    // Calculate advance in paise to avoid floating-point rounding issues
+    let codAdvancePaise;
+    if (foodOrderValue * 100 <= 50000) {
+      // food_order_value <= ₹500  →  advance = ₹9 exactly
+      codAdvancePaise = 900;
+    } else {
+      // food_order_value > ₹500  →  advance = 3% of food_order_value
+      // Round to nearest paisa
+      codAdvancePaise = Math.round(foodOrderValue * 100 * 0.03);
+    }
+    const codAdvance = codAdvancePaise / 100;  // back to rupees (may have decimal like 15.03)
+
+    // The customer pays NIVA: codAdvance (online advance)
+    // The customer pays the PARTNER: foodOrderValue - codAdvance (cash at door)
+    // Room delivery fee is collected by NIVA SEPARATELY (added to codAdvance for Razorpay)
+    // Total Razorpay charge = codAdvance + serverRoomDeliveryCharge
+    const totalRazorpayAmount = codAdvance + serverRoomDeliveryCharge;
+    const totalRazorpayPaise = Math.round(totalRazorpayAmount * 100);
+    const remainingToCollect = Math.max(0, foodOrderValue - codAdvance);
+
+    console.log(`[FOODS-COD-INITIATE] deliveryType=${deliveryType} food=₹${foodOrderValue} advance=₹${codAdvance} roomFee=₹${serverRoomDeliveryCharge} razorpayTotal=₹${totalRazorpayAmount} partnerCollects=₹${remainingToCollect}`);
+
+    // ── Resolve restaurant ───────────────────────────────────────────────────
+    const { restaurantId: resolvedRestaurantId, error: restaurantError } =
+      await resolveRestaurantFromItems(verifiedItems);
+    if (restaurantError) {
+      return res.status(400).json({ success: false, message: restaurantError });
+    }
+    let resolvedVendorName = null;
+    if (resolvedRestaurantId) {
+      const { data: restRow } = await supabase
+        .from('restaurants').select('name').eq('id', resolvedRestaurantId).maybeSingle();
+      resolvedVendorName = restRow?.name || null;
+    }
+
+    // ── Create Razorpay order for advance amount ─────────────────────────────
+    const razorpayOrder = await razorpay.orders.create({
+      amount: totalRazorpayPaise,
+      currency: 'INR',
+      receipt: `cod_adv_${Date.now()}`,
+      notes: {
+        order_type: 'cod_advance',
+        customer_id: customerId,
+        food_order_value: String(foodOrderValue),
+        cod_advance: String(codAdvance),
+        delivery_type: deliveryType || 'normal',
+      },
+    });
+
+    if (!razorpayOrder || !razorpayOrder.id) {
+      return res.status(500).json({
+        success: false, message: 'Failed to create payment order. Please try again.',
+      });
+    }
+
+    // ── Store in pending_orders for verification ─────────────────────────────
+    // payment_type = 'cod_advance' distinguishes this from a regular prepaid order.
+    // The verify endpoint checks this flag to create a COD order instead of prepaid.
+    const { error: pendingError } = await supabase
+      .from('pending_orders')
+      .upsert({
+        razorpay_order_id: razorpayOrder.id,
+        vendor_id: vendorId,
+        customer_id: customerId || null,
+        items: JSON.stringify(verifiedItems),
+        original_amount: serverCalculatedTotal,
+        discount_amount: discountAmount,
+        // final_amount = what Razorpay collects (advance + room delivery fee)
+        final_amount: totalRazorpayAmount,
+        // food_amount = actual food order value (what partner collects partially)
+        food_amount: foodOrderValue,
+        // cod_tax stores the COD advance amount for this order type
+        cod_tax: codAdvance,
+        coupon_code: appliedCoupon?.code || null,
+        delivery_slot: deliverySlot,
+        delivery_date: deliveryDate,
+        delivery_mode: deliveryMode || null,
+        delivery_type: deliveryType || 'normal',
+        hostel_type: deliveryType === 'room' ? hostelType : null,
+        hostel_name: deliveryType === 'room' ? hostelName : null,
+        room_number: deliveryType === 'room' && hostelType === 'boys' ? roomNumber : null,
+        room_delivery_charge: serverRoomDeliveryCharge,
+        restaurant_id: resolvedRestaurantId || null,
+        vendor_name: resolvedVendorName,
+        // payment_type flag — checked by verify-foods-cod-advance
+        payment_type: 'cod_advance',
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      }, { onConflict: 'razorpay_order_id' })
+      .select()
+      .single();
+
+    if (pendingError) {
+      console.error('[FOODS-COD-INITIATE] pending_orders upsert failed:', pendingError.message);
+      return res.status(500).json({
+        success: false, message: 'Could not prepare your order for payment. Please try again.',
+        error_code: 'PENDING_ORDER_FAILED',
+      });
+    }
+
+    return res.json({
+      success: true,
+      key: razorpayKeyId,
+      razorpayOrderId: razorpayOrder.id,
+      amount: razorpayOrder.amount,           // paise — Razorpay uses this
+      amountInRupees: totalRazorpayAmount,    // for display
+      codAdvance,                             // advance component (₹9 or 3%)
+      foodOrderValue,                         // total food order value
+      roomDeliveryCharge: serverRoomDeliveryCharge,
+      remainingToCollect,                     // what partner collects at door
+    });
+
+  } catch (error) {
+    console.error('[FOODS-COD-INITIATE] Unexpected error:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to initiate COD order. Please try again.' });
+  }
+});
+
+// ============================================================================
+// NIVA FOODS — COD ADVANCE: VERIFY PAYMENT & CREATE ORDER (Step 2 of 2)
+// ============================================================================
+// Called after the customer successfully pays the COD advance via Razorpay.
+// Verifies the payment signature and Razorpay capture status, then creates
+// the actual COD order in the orders table.
+//
+// After this:
+//   - orders table has the COD order with payment_method = 'cod'
+//   - cod_advance = amount customer already paid online (₹9 or 3%)
+//   - food_amount = full food order value
+//   - total_amount = cod_advance + room_delivery_charge (what NIVA received)
+//   - remaining_to_collect = food_amount - cod_advance (partner collects at door)
+//   - Restaurant/Partner receive the COD order via existing notifyNivaFoodsOrderPlaced
+// ============================================================================
+app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
+  try {
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      customer_id,
+      customer_name,
+      customer_email,
+      customer_phone,
+      customer_college,
+    } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, message: 'Missing payment details.' });
+    }
+    if (!razorpayKeySecret) {
+      return res.status(500).json({ success: false, message: 'Payment verification not configured.' });
+    }
+
+    // ── Step 1: Verify Razorpay signature ───────────────────────────────────
+    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+    const expectedSignature = crypto
+      .createHmac('sha256', razorpayKeySecret)
+      .update(body)
+      .digest('hex');
+
+    if (!safeCompareHex(expectedSignature, razorpay_signature)) {
+      console.error('[VERIFY-COD-ADVANCE] Invalid signature for', razorpay_payment_id);
+      return res.status(400).json({ success: false, message: 'Invalid payment signature.' });
+    }
+
+    // ── Step 2: Idempotency — check if order already exists ─────────────────
+    const { data: existingOrder } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('payment_id', razorpay_payment_id)
+      .maybeSingle();
+
+    if (existingOrder) {
+      console.log('[VERIFY-COD-ADVANCE] Order already exists (duplicate callback):', existingOrder.id);
+      return res.json({ success: true, message: 'Payment verified', duplicate: true, orderId: existingOrder.id, order: existingOrder });
+    }
+
+    // ── Step 3: Verify payment captured with Razorpay ────────────────────────
+    let payment;
+    try {
+      payment = await razorpay.payments.fetch(razorpay_payment_id);
+    } catch (e) {
+      console.error('[VERIFY-COD-ADVANCE] Razorpay fetch failed:', e.message);
+      return res.status(500).json({ success: false, message: 'Could not verify payment with Razorpay.' });
+    }
+
+    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+      return res.status(400).json({
+        success: false,
+        message: `Payment status: ${payment.status}. Please try again.`,
+        status: payment.status,
+      });
+    }
+
+    // ── Step 4: Load pending_order (contains all COD order data) ─────────────
+    const { data: pending, error: pendingErr } = await supabase
+      .from('pending_orders')
+      .select('*')
+      .eq('razorpay_order_id', razorpay_order_id)
+      .maybeSingle();
+
+    if (pendingErr || !pending) {
+      console.error('[VERIFY-COD-ADVANCE] No pending_order for', razorpay_order_id);
+      return res.status(404).json({
+        success: false,
+        message: 'Order data not found. If money was deducted, please contact support.',
+        payment_id: razorpay_payment_id,
+      });
+    }
+
+    // Safety: this endpoint is only for COD advance payments
+    if (pending.payment_type !== 'cod_advance') {
+      console.error('[VERIFY-COD-ADVANCE] Wrong payment_type:', pending.payment_type, 'for', razorpay_order_id);
+      return res.status(400).json({
+        success: false,
+        message: 'This payment verification endpoint is only for COD advance payments.',
+      });
+    }
+
+    // ── Step 5: Amount integrity check ───────────────────────────────────────
+    const expectedPaise = Math.round(Number(pending.final_amount) * 100);
+    if (payment.amount !== expectedPaise) {
+      console.error(`[VERIFY-COD-ADVANCE] Amount mismatch: expected ${expectedPaise} paise, got ${payment.amount}`);
+      await supabase
+        .from('pending_orders')
+        .update({ status: 'amount_mismatch', actual_paid: payment.amount / 100, updated_at: new Date().toISOString() })
+        .eq('razorpay_order_id', razorpay_order_id);
+      return res.status(400).json({ success: false, message: 'Payment amount mismatch.', error_code: 'AMOUNT_MISMATCH' });
+    }
+
+    // ── Step 6: Re-check idempotency (race condition between webhook and verify)
+    const { data: raceCheck } = await supabase
+      .from('orders')
+      .select('id').eq('payment_id', razorpay_payment_id).maybeSingle();
+    if (raceCheck) {
+      const { data: full } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
+      return res.json({ success: true, message: 'Payment verified', duplicate: true, orderId: full?.id, order: full });
+    }
+
+    // ── Step 7: Resolve customer details ────────────────────────────────────
+    let cust = {
+      customer_name: customer_name || 'Customer',
+      customer_email: customer_email || '',
+      customer_phone: customer_phone || '',
+      customer_college: customer_college || '',
+    };
+    if (pending.customer_id) {
+      const { data: c } = await supabase
+        .from('customers').select('name, email, phone, college')
+        .eq('id', pending.customer_id).maybeSingle();
+      if (c) {
+        cust = {
+          customer_name: c.name || customer_name || 'Customer',
+          customer_email: c.email || customer_email || '',
+          customer_phone: c.phone || customer_phone || '',
+          customer_college: c.college || customer_college || '',
+        };
+      }
+    }
+
+    // For room deliveries, use recipient details from settlement_breakdown if available
+    if (pending.delivery_type === 'room' && pending.settlement_breakdown) {
+      try {
+        const breakdown = typeof pending.settlement_breakdown === 'string'
+          ? JSON.parse(pending.settlement_breakdown) : pending.settlement_breakdown;
+        if (breakdown.recipient_name) cust.customer_name = breakdown.recipient_name;
+        if (breakdown.recipient_phone) cust.customer_phone = breakdown.recipient_phone;
+        if (breakdown.recipient_college) cust.customer_college = breakdown.recipient_college;
+      } catch { /* ignore */ }
+    }
+
+    // ── Step 8: Reconstruct COD amounts from pending_order ───────────────────
+    // food_amount = full food order value (stored in pending_orders)
+    // cod_tax     = cod advance amount (stored in cod_tax field of pending_orders)
+    // final_amount = advance + room delivery charge (what Razorpay collected)
+    const foodOrderValue = parseFloat(pending.food_amount) || 0;
+    const codAdvance = parseFloat(pending.cod_tax) || 0;       // stored in cod_tax during initiate
+    const serverRoomDeliveryCharge = parseFloat(pending.room_delivery_charge) || 0;
+    const remainingToCollect = Math.max(0, foodOrderValue - codAdvance);
+    const resolvedDeliveryType = pending.delivery_type || 'normal';
+
+    console.log(`[VERIFY-COD-ADVANCE] food=₹${foodOrderValue} advance=₹${codAdvance} roomFee=₹${serverRoomDeliveryCharge} remaining=₹${remainingToCollect}`);
+
+    // ── Step 9: Resolve status/delivery type ────────────────────────────────
+    const { status: resolvedStatus, deliveryType: finalDeliveryType } =
+      resolveOrderStatusAndDeliveryType(resolvedDeliveryType);
+
+    // ── Step 10: Build order items ───────────────────────────────────────────
+    const parsedItems = typeof pending.items === 'string' ? JSON.parse(pending.items) : pending.items;
+    const orderItems = parsedItems.map(item => ({
+      id: item.id, name: item.name, price: item.price, quantity: item.quantity,
+      total: item.total, type: item.type || item.productType || 'fastfood',
+    }));
+
+    // ── Step 11: Generate order number ───────────────────────────────────────
+    let orderNumber = null;
+    if (pending.restaurant_id) {
+      const { data: r } = await supabase
+        .from('restaurants').select('id, name, restaurant_code')
+        .eq('id', pending.restaurant_id).maybeSingle();
+      if (r) {
+        try {
+          const { generateOrderNumber } = require('./lib/orderNumberService');
+          orderNumber = await generateOrderNumber(supabase, { restaurant: r, deliveryType: finalDeliveryType });
+        } catch (numErr) {
+          console.error('[VERIFY-COD-ADVANCE] order_number generation failed:', numErr.message);
+        }
+      }
+    }
+
+    // ── Step 12: Insert COD order into orders table ──────────────────────────
+    // Field semantics for COD advance orders:
+    //   total_amount        = advance paid online + room delivery charge (NIVA received)
+    //   food_amount         = full food order value
+    //   cod_advance         = amount already paid online (₹9 or 3%)
+    //   cod_tax             = same as cod_advance (for analytics; reuses existing field)
+    //   remaining_to_collect= food_amount - cod_advance (partner collects at door)
+    //   payment_method      = 'cod'  (this IS still a COD order)
+    //   payment_id          = razorpay_payment_id (advance was paid via Razorpay)
+    //   razorpay_order_id   = the Razorpay order created for the advance
+    const orderRecord = {
+      vendor_id: pending.vendor_id || 'niva-fastfoods',
+      vendor_name: pending.vendor_name || null,
+      customer_id: pending.customer_id || null,
+      ...cust,
+      items: JSON.stringify(orderItems),
+      // total_amount = what NIVA received: advance + room delivery charge
+      total_amount: codAdvance + serverRoomDeliveryCharge,
+      status: resolvedStatus || 'placed',
+      order_date: new Date().toISOString(),
+      placed_at: new Date().toISOString(),
+      // payment_method stays 'cod' — this is still a COD order
+      payment_method: 'cod',
+      // payment_id = Razorpay payment ID of the advance (proof of online payment)
+      payment_id: razorpay_payment_id,
+      razorpay_order_id: razorpay_order_id,
+      webhook_verified: false,
+      delivery_slot: pending.delivery_mode === 'instant' ? 'Instant Delivery' : (pending.delivery_slot || 'Instant Delivery'),
+      delivery_date: pending.delivery_date || new Date().toISOString().split('T')[0],
+      delivery_mode: pending.delivery_mode || 'instant',
+      delivery_type: finalDeliveryType || resolvedDeliveryType,
+      hostel_type: resolvedDeliveryType === 'room' ? pending.hostel_type : null,
+      hostel_name: resolvedDeliveryType === 'room' ? (pending.hostel_name || null) : null,
+      room_number: (resolvedDeliveryType === 'room' && pending.hostel_type === 'boys') ? (pending.room_number || null) : null,
+      room_delivery_charge: serverRoomDeliveryCharge,
+      restaurant_id: pending.restaurant_id || null,
+      order_number: orderNumber,
+      // food_amount = full food order value (the amount the partner is responsible for collecting)
+      food_amount: foodOrderValue,
+      // cod_advance = amount already paid online — do NOT collect again
+      cod_advance: codAdvance,
+      // cod_tax = cod_advance (reusing existing column for analytics; semantics preserved)
+      cod_tax: codAdvance,
+      // remaining_to_collect = food_amount - cod_advance (what partner collects at door)
+      remaining_to_collect: remainingToCollect,
+      coupon_code: pending.coupon_code || null,
+      coupon_discount: parseFloat(pending.discount_amount) || 0,
+      penalty_fee: 0,
+      partner_amount: 0,
+      vendor_amount: 0,
+      maintenance_amount: 0,
+      gate_confirmation: false,
+      is_subscription: false,
+      delivery_dates: '[]',
+    };
+
+    const { data: savedOrder, error: orderError } = await supabase
+      .from('orders')
+      .insert([orderRecord])
+      .select()
+      .single();
+
+    if (orderError) {
+      // Check if this is a unique constraint violation (duplicate payment_id)
+      if (orderError.code === '23505') {
+        const { data: dup } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
+        if (dup) {
+          console.log('[VERIFY-COD-ADVANCE] Duplicate detected via constraint:', dup.id);
+          return res.json({ success: true, message: 'Payment verified', duplicate: true, orderId: dup.id, order: dup });
+        }
+      }
+      console.error('[VERIFY-COD-ADVANCE] Order insert error:', orderError.message, '|', orderError.details);
+      return res.status(500).json({ success: false, message: 'Payment captured but order could not be saved. Please contact support.', payment_id: razorpay_payment_id });
+    }
+
+    console.log(`[VERIFY-COD-ADVANCE] COD order created: ${savedOrder.id} | food=₹${foodOrderValue} advance=₹${codAdvance} remaining=₹${remainingToCollect}`);
+
+    // ── Step 13: Mark pending_order as paid ──────────────────────────────────
+    await supabase
+      .from('pending_orders')
+      .update({ status: 'paid', payment_id: razorpay_payment_id, updated_at: new Date().toISOString() })
+      .eq('razorpay_order_id', razorpay_order_id);
+
+    // ── Step 14: Increment coupon usage (non-blocking) ───────────────────────
+    if (pending.coupon_code) {
+      supabase
+        .from('coupons').select('times_used').eq('coupon_code', pending.coupon_code).single()
+        .then(({ data: couponRow }) => {
+          if (couponRow) {
+            return supabase.from('coupons')
+              .update({ times_used: (couponRow.times_used || 0) + 1 })
+              .eq('coupon_code', pending.coupon_code);
+          }
+        })
+        .catch(err => console.error('[VERIFY-COD-ADVANCE] Coupon increment failed (non-fatal):', err.message));
+    }
+
+    // ── Step 15: Send customer confirmation email (non-blocking) ─────────────
+    // payment_method = 'cod' so email correctly shows COD order (not "paid online")
+    sendEmailsToAll('orderPlaced', {
+      orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
+      customer_name: savedOrder.customer_name || 'Customer',
+      customer_email: savedOrder.customer_email || '',
+      customer_phone: savedOrder.customer_phone || '',
+      customer_college: savedOrder.customer_college || '',
+      total_amount: foodOrderValue,
+      items: orderItems,
+      payment_method: 'cod',
+    }).catch(err => {
+      console.error('[VERIFY-COD-ADVANCE] Customer email failed (non-fatal):', err.message);
+    });
+
+    // ── Step 16: Notify restaurant + eligible partners ───────────────────────
+    // Reuses the EXACT same notifier as prepaid NIVA Foods orders.
+    // Restaurant receives COD order tag. Partner app shows food_amount and cod_advance.
+    // Neither Restaurant app nor Partner app is modified.
+    await notifyNivaFoodsOrderPlaced(savedOrder).catch(err => {
+      console.error('[VERIFY-COD-ADVANCE] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
+    });
+
+    return res.json({
+      success: true,
+      message: 'COD advance payment verified. Order placed.',
+      orderId: savedOrder.id,
+      order: savedOrder,
+      codAdvance,
+      foodOrderValue,
+      remainingToCollect,
+    });
+
+  } catch (error) {
+    console.error('[VERIFY-COD-ADVANCE] Unexpected error:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to verify payment. Please contact support.', payment_id: req.body?.razorpay_payment_id });
+  }
+});

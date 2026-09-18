@@ -1,0 +1,2840 @@
+const express = require('express');
+const cors = require('cors');
+const compression = require('compression');
+const dotenv = require('dotenv');
+const bodyParser = require('body-parser');
+const { createClient } = require('@supabase/supabase-js');
+const Razorpay = require('razorpay');
+const { handleRazorpayWebhook } = require('./lib/paymentWebhookHandler');
+const { handlePaymentVerify } = require('./lib/paymentVerifyHandler');
+const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
+const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
+const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
+const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
+const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
+const vendorCatalog = require('./lib/vendorCatalog');
+const { createVendorRouter } = require('./routes/vendorRoutes');
+const partnerOrdersRouter = require('./routes/partnerOrders');
+const partnerManagementRouter = require('./routes/partnerManagement');
+const adminPartnersRouter = require('./routes/adminPartners');
+const restaurantPortalRouter = require('./routes/restaurantPortal');
+const mobileRouter = require('./routes/mobile');
+const adminRestaurantsRouter = require('./routes/adminRestaurants');
+const adminAnalyticsRouter = require('./routes/adminAnalytics');
+const deliveryAvailabilityRouter = require('./routes/deliveryAvailability');
+const uploadRouter = require('./routes/upload');
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+
+dotenv.config();
+// Local dev: .env.local overrides .env (use test keys without changing production values)
+if (!process.env.VERCEL) {
+  dotenv.config({ path: '.env.local', override: true });
+}
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Security: Rate limiting for API protection
+const rateLimit = {};
+const RATE_LIMIT_WINDOW = 60000; // 1 minute
+const MAX_REQUESTS = 300; // Max requests per minute per IP (increased for development with multiple concurrent components)
+
+const rateLimitMiddleware = (req, res, next) => {
+  const ip = req.ip || req.connection.remoteAddress;
+  const now = Date.now();
+  
+  if (!rateLimit[ip]) {
+    rateLimit[ip] = { count: 1, startTime: now };
+  } else {
+    if (now - rateLimit[ip].startTime > RATE_LIMIT_WINDOW) {
+      rateLimit[ip] = { count: 1, startTime: now };
+    } else {
+      rateLimit[ip].count++;
+      if (rateLimit[ip].count > MAX_REQUESTS) {
+        return res.status(429).json({ 
+          success: false, 
+          error: 'Too many requests. Please try again later.' 
+        });
+      }
+    }
+  }
+  next();
+};
+
+// CORS Configuration for Production - Updated to support multiple ports
+const allowedOrigins = [
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:3002',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:3001',
+  'https://niva-frontend.vercel.app',
+  'https://niva2026.in',
+  'https://www.niva2026.in'
+];
+
+const corsOptions = {
+  origin: function (origin, callback) {
+    // Allow requests with no origin (like mobile apps or curl requests)
+    if (!origin) return callback(null, true);
+    
+    // Check if origin is in allowed list or is a Vercel preview deployment
+    if (allowedOrigins.includes(origin) || /\.vercel\.app$/.test(origin)) {
+      callback(null, true);
+    } else {
+      console.warn('CORS blocked origin:', origin);
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  credentials: true,
+  optionsSuccessStatus: 200
+};
+
+// Security Headers Middleware
+const securityHeaders = (req, res, next) => {
+  // Prevent clickjacking
+  res.setHeader('X-Frame-Options', 'DENY');
+  // Prevent MIME type sniffing
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  // Enable XSS filter
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  // Referrer policy
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  // Content Security Policy
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com;");
+  next();
+};
+
+// Middleware
+app.use(cors(corsOptions));
+app.use(compression()); // Gzip compression - reduces response size by 60-80%
+app.use(securityHeaders);
+app.use(rateLimitMiddleware);
+
+// RAW BODY for Razorpay webhooks — MUST be before express.json()
+const WEBHOOK_PATHS = ['/api/payment/webhook', '/api/webhook/razorpay'];
+function isWebhookPath(url = '') {
+  const path = url.split('?')[0];
+  return WEBHOOK_PATHS.includes(path);
+}
+WEBHOOK_PATHS.forEach((p) => {
+  app.use(p, express.raw({ type: 'application/json' }));
+});
+
+app.use((req, res, next) => {
+  if (isWebhookPath(req.originalUrl)) return next();
+  bodyParser.json({ limit: '10kb' })(req, res, next);
+});
+app.use(bodyParser.urlencoded({ extended: true, limit: '10kb' }));
+
+// Static asset caching - serve with 30-day browser cache
+app.use(express.static('public', {
+  maxAge: '30d',
+  etag: true,
+  lastModified: true,
+  immutable: true
+}));
+
+// API response caching headers for GET product endpoints
+app.use('/api/products', (req, res, next) => {
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=300');
+  }
+  next();
+});
+
+// Input Validation & Sanitization Helpers
+const sanitizeString = (str) => {
+  if (typeof str !== 'string') return '';
+  return str.trim().replace(/<[^>]*>/g, '').substring(0, 500);
+};
+
+const validatePhone = (phone) => {
+  if (!phone) return false;
+  const cleanPhone = phone.replace(/\D/g, '');
+  return cleanPhone.length === 10;
+};
+
+const validateEmail = (email) => {
+  if (!email) return false;
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  return emailRegex.test(email) && email.length <= 254;
+};
+
+const validateAmount = (amount) => {
+  const num = Number(amount);
+  return !isNaN(num) && num > 0 && num <= 10000000; // Max 1 lakh rupees
+};
+
+const validateUUID = (uuid) => {
+  if (!uuid) return false;
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  return uuidRegex.test(uuid);
+};
+
+// Timing-safe hex compare to verify HMAC signatures without leaking timing information
+function safeCompareHex(a, b) {
+  try {
+    if (!a || !b) return false;
+    const bufA = Buffer.from(a, 'hex');
+    const bufB = Buffer.from(b, 'hex');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch (e) {
+    // Fallback: if something goes wrong (non-hex input), use strict equality
+    return a === b;
+  }
+}
+
+// Handle favicon.ico requests
+app.get('/favicon.ico', (req, res) => res.status(204).end());
+
+// Health check endpoint to verify database connection
+app.get('/api/health', async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('customers').select('count').limit(1);
+    if (error) {
+      return res.status(500).json({ 
+        status: 'unhealthy', 
+        database: 'disconnected',
+        error: error.message,
+        supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
+        supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
+      });
+    }
+    res.json({ 
+      status: 'healthy', 
+      database: 'connected',
+      supabaseUrl: 'configured',
+      supabaseKey: 'configured'
+    });
+  } catch (err) {
+    res.status(500).json({ 
+      status: 'error', 
+      message: err.message,
+      supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
+      supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
+    });
+  }
+});
+
+// Supabase Client
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_KEY
+);
+
+// ========================================
+// DEBUG: Order verification endpoint (protected by secret)
+// ========================================
+app.get('/api/debug/orders-check', async (req, res) => {
+  // Simple secret check — authenticateToken is defined later in the file
+  if (req.query.key !== process.env.ADMIN_PASSWORD) {
+    return res.status(401).json({ success: false, message: 'Unauthorized' });
+  }
+  try {
+    console.log('ðŸ” [DEBUG] Orders check endpoint hit');
+
+    // 1. Check recent orders
+    const { data: recentOrders, error: ordersError } = await supabase
+      .from('orders')
+      .select('id, customer_name, total_amount, status, payment_id, razorpay_order_id, delivery_slot, delivery_date, coupon_code, created_at')
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    // 2. Check recent pending orders
+    const { data: pendingOrders, error: pendingError } = await supabase
+      .from('pending_orders')
+      .select('id, razorpay_order_id, customer_id, final_amount, status, delivery_slot, delivery_date, created_at')
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    // 3. Try inserting and deleting a test record to verify schema
+    let schemaTest = { success: false, message: '' };
+    const testRecord = {
+      customer_id: '00000000-0000-0000-0000-000000000000',
+      customer_name: '__SCHEMA_TEST__',
+      customer_email: 'test@test.com',
+      customer_phone: '0000000000',
+      items: '[]',
+      total_amount: 0,
+      status: 'placed',
+      payment_id: '__test_' + Date.now(),
+      payment_method: 'test',
+      delivery_slot: null,
+      delivery_date: null,
+      razorpay_order_id: '__test_' + Date.now(),
+      coupon_code: null,
+      coupon_discount: 0,
+      is_subscription: false,
+      placed_at: new Date().toISOString(),
+      delivery_dates: '[]'
+    };
+
+    const { data: testInsert, error: testInsertError } = await supabase
+      .from('orders')
+      .insert([testRecord])
+      .select()
+      .single();
+
+    if (testInsertError) {
+      schemaTest = { 
+        success: false, 
+        message: testInsertError.message,
+        code: testInsertError.code,
+        details: testInsertError.details,
+        hint: testInsertError.hint,
+        missingColumns: 'Check the error above â€” it likely mentions a missing column. Run fix_orders_table_migration.sql in Supabase SQL Editor.'
+      };
+    } else {
+      // Clean up test record
+      await supabase.from('orders').delete().eq('id', testInsert.id);
+      schemaTest = { success: true, message: 'All required columns exist. Schema is correct.' };
+    }
+
+    res.json({
+      success: true,
+      timestamp: new Date().toISOString(),
+      schemaTest,
+      recentOrders: {
+        count: (recentOrders || []).length,
+        error: ordersError?.message || null,
+        orders: recentOrders || []
+      },
+      pendingOrders: {
+        count: (pendingOrders || []).length,
+        error: pendingError?.message || null,
+        orders: pendingOrders || []
+      },
+      config: {
+        razorpayMode: razorpayKeyId?.startsWith('rzp_live_') ? 'LIVE' : 'TEST',
+        razorpayKeyConfigured: !!razorpayKeyId,
+        razorpaySecretConfigured: !!razorpayKeySecret,
+        supabaseConfigured: !!process.env.SUPABASE_URL && !!process.env.SUPABASE_SERVICE_KEY
+      }
+    });
+  } catch (error) {
+    console.error('âŒ [DEBUG] Orders check failed:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ========================================
+// DEBUG: Verify a specific payment ID (protected by secret)
+// ========================================
+app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
+  if (req.query.key !== process.env.ADMIN_PASSWORD) {
+    return res.status(401).json({ success: false, message: 'Unauthorized' });
+  }
+  try {
+    const { paymentId } = req.params;
+    console.log(`ðŸ” [DEBUG] Checking payment status for: ${paymentId}`);
+
+    // Check orders table
+    const { data: order } = await supabase
+      .from('orders')
+      .select('id, status, payment_id, total_amount, created_at')
+      .eq('payment_id', paymentId)
+      .single();
+
+    // Check pending_orders table
+    const { data: pendingOrder } = await supabase
+      .from('pending_orders')
+      .select('id, razorpay_order_id, status, final_amount, created_at')
+      .eq('payment_id', paymentId)
+      .single();
+
+    // Check Razorpay
+    let razorpayPayment = null;
+    try {
+      razorpayPayment = await razorpay.payments.fetch(paymentId);
+    } catch (e) {
+      razorpayPayment = { error: e.message };
+    }
+
+    res.json({
+      success: true,
+      paymentId,
+      orderInDB: order || null,
+      pendingOrderInDB: pendingOrder || null,
+      razorpayStatus: razorpayPayment ? {
+        status: razorpayPayment.status,
+        amount: razorpayPayment.amount,
+        method: razorpayPayment.method,
+        error: razorpayPayment.error
+      } : null,
+      diagnosis: !order && razorpayPayment?.status === 'captured'
+        ? 'âš ï¸ PAYMENT CAPTURED BUT NO ORDER IN DB â€” Order creation likely failed. Check server logs.'
+        : order ? ' Order exists in database' : 'â„¹ï¸ No order found'
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ========================================
+// DELIVERY SLOT CONFIGURATION & VALIDATION
+// ========================================
+const DELIVERY_SLOTS = {
+  SLOT_12_2: '12:00 PM - 2:00 PM',
+  SLOT_630_9: '6:30 PM - 9:00 PM',
+  INSTANT: 'Instant Delivery'
+};
+
+const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9, DELIVERY_SLOTS.INSTANT];
+
+/**
+ * Validate delivery slot.
+ * For today's date: a slot is invalid if the current time has passed the slot's end time.
+ * For future dates: both slots are always valid.
+ *
+ * Returns { valid: true } or { valid: false, message: '...' }
+ */
+const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
+  if (!deliverySlot || !VALID_DELIVERY_SLOTS.includes(deliverySlot)) {
+    return { valid: false, message: 'Invalid delivery slot. Please select a valid slot.' };
+  }
+
+  if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+    return { valid: false, message: 'Cart is empty.' };
+  }
+
+  // Instant Delivery has no time-window restriction — always valid if restaurant is online
+  if (deliverySlot === DELIVERY_SLOTS.INSTANT) {
+    return { valid: true };
+  }
+
+  // For slot orders, check if the slot has expired for today's date
+  const todayStr = new Date().toISOString().split('T')[0];
+  const orderDate = deliveryDate ? String(deliveryDate).split('T')[0] : null;
+
+  // Only apply time check for today's date
+  if (!orderDate || orderDate === todayStr) {
+    const now = new Date();
+    const currentHour = now.getHours() + now.getMinutes() / 60;
+
+    // 12:00 PM – 2:00 PM → expires at 14:00 (2 PM)
+    if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && currentHour >= 14) {
+      return { valid: false, message: 'The 12:00 PM – 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
+    }
+    // 6:30 PM – 9:00 PM → expires at 21:00 (9 PM)
+    if (deliverySlot === DELIVERY_SLOTS.SLOT_630_9 && currentHour >= 21) {
+      return { valid: false, message: 'The 6:30 PM – 9:00 PM slot has already passed for today. Please pick a future date.' };
+    }
+  }
+
+  return { valid: true };
+};
+
+/**
+ * Validate delivery date is present and reasonable
+ */
+const validateDeliveryDate = (deliveryDate) => {
+  if (!deliveryDate) {
+    return { valid: false, message: 'Delivery date is required.' };
+  }
+  const date = new Date(deliveryDate);
+  if (isNaN(date.getTime())) {
+    return { valid: false, message: 'Invalid delivery date.' };
+  }
+  return { valid: true };
+};
+
+// ========================================
+// PRODUCT CATALOG - SERVER-SIDE PRICE SOURCE
+// ========================================
+// This is the authoritative price list. All prices MUST come from here.
+// If a product is not in this catalog, it cannot be purchased.
+// Prices are in INR (Indian Rupees).
+
+/**
+ * Database-driven product lookup functions
+ * All products now come from the menu_items table
+ * Hardcoded PRODUCT_CATALOG has been removed (see migration script for legacy data)
+ */
+const getProductFromCatalog = async (productId, productType, vendorId) =>
+  vendorCatalog.getProductFromCatalog(productId, vendorId, supabase);
+
+const getProductByName = async (name, vendorId) =>
+  vendorCatalog.getProductByName(name, vendorId, supabase);
+
+// ========================================
+// PRODUCT CATEGORIES
+// ========================================
+
+/**
+ * Standard product categories for categorization and filtering
+ * All menu items MUST use one of these predefined categories
+ * Used for admin validation and customer UI filtering
+ */
+const VALID_CATEGORIES = [
+  'Starters',
+  'Biryani',
+  'Noodles',
+  'Fried Rice',
+  'Manchurian',
+  'Chinese',
+  'South Indian',
+  'North Indian',
+  'Fast Food',
+  'Beverages',
+  'Desserts',
+  'Most Selling'
+];
+
+/**
+ * Validates that a category is in the standard list
+ * @param {string} category - The category name to validate
+ * @returns {boolean} - True if valid, false otherwise
+ */
+const validateCategory = (category) => {
+  if (!category || typeof category !== 'string') {
+    return false;
+  }
+  return VALID_CATEGORIES.includes(category.trim());
+};
+
+// ========================================
+// SECURITY: AUTHENTICATION MIDDLEWARE
+// ========================================
+
+/**
+ * Decode a Supabase JWT locally — no network call, no timeout.
+ * If SUPABASE_JWT_SECRET is set in .env, verifies the HS256 signature.
+ * Otherwise decodes without signature check but still enforces expiry.
+ */
+function decodeSupabaseJwt(token) {
+  try {
+    const jwtLib = require('jsonwebtoken');
+    const secret = process.env.SUPABASE_JWT_SECRET;
+    let payload;
+    if (secret) {
+      payload = jwtLib.verify(token, secret, { algorithms: ['HS256'] });
+    } else {
+      payload = jwtLib.decode(token);
+      if (!payload) return { user: null, error: new Error('Malformed JWT') };
+      if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+        return { user: null, error: new Error('JWT expired') };
+      }
+    }
+    const user = {
+      id:            payload.sub,
+      email:         payload.email         || null,
+      phone:         payload.phone         || null,
+      role:          payload.role          || null,
+      user_metadata: payload.user_metadata || {},
+      app_metadata:  payload.app_metadata  || {},
+    };
+    return { user, error: null };
+  } catch (err) {
+    return { user: null, error: err };
+  }
+}
+
+/**
+ * CRITICAL: Authentication Middleware
+ * Verifies Supabase JWT tokens from Authorization header
+ * DENY-BY-DEFAULT: All requests without valid tokens are rejected
+ */
+const authenticateToken = async (req, res, next) => {
+  try {
+    // Extract token from Authorization header
+    const authHeader = req.headers.authorization;
+    
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ 
+        success: false, 
+        error: 'Unauthorized', 
+        message: 'No authentication token provided' 
+      });
+    }
+
+    const token = authHeader.substring(7); // Remove 'Bearer ' prefix
+
+    // Decode JWT locally — no Supabase auth network call needed
+    const { user, error } = decodeSupabaseJwt(token);
+
+    if (error || !user || !user.id) {
+      return res.status(401).json({ 
+        success: false, 
+        error: 'Unauthorized', 
+        message: 'Invalid or expired token' 
+      });
+    }
+
+    // Attach verified user to request object
+    req.user = user;
+    next();
+  } catch (error) {
+    console.error('Authentication error:', error);
+    return res.status(401).json({ 
+      success: false, 
+      error: 'Unauthorized', 
+      message: 'Authentication failed' 
+    });
+  }
+};
+
+/**
+ * CRITICAL: Role-Based Authorization Middleware
+ * Verifies user role from Supabase user metadata
+ * MUST be used after authenticateToken
+ */
+const requireRole = (...allowedRoles) => {
+  return async (req, res, next) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ 
+          success: false, 
+          error: 'Unauthorized', 
+          message: 'Authentication required' 
+        });
+      }
+
+      // Get user role from Supabase metadata
+      const userRole = req.user.user_metadata?.role || req.user.app_metadata?.role;
+
+      if (!userRole) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: 'User role not configured' 
+        });
+      }
+
+      // Check if user has required role
+      if (!allowedRoles.includes(userRole)) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: `Access denied. Required role: ${allowedRoles.join(' or ')}` 
+        });
+      }
+
+      // Attach role to request for downstream use
+      req.userRole = userRole;
+      next();
+    } catch (error) {
+      console.error('Authorization error:', error);
+      return res.status(403).json({ 
+        success: false, 
+        error: 'Forbidden', 
+        message: 'Authorization failed' 
+      });
+    }
+  };
+};
+
+/**
+ * CRITICAL: Customer Order Access Control
+ * Ensures customers can ONLY access their own orders
+ */
+const requireOwnOrder = async (req, res, next) => {
+  try {
+    const customerId = req.params.customerId || req.body.customerId;
+    
+    // Get user role from Supabase metadata (since requireRole may not have run)
+    const userRole = req.userRole || req.user?.user_metadata?.role || req.user?.app_metadata?.role;
+    
+    // Admin and Partner can access all orders
+    if (userRole === 'admin' || userRole === 'partner') {
+      req.userRole = userRole;
+      return next();
+    }
+
+    // Customer can only access their own orders
+    if (userRole === 'customer') {
+      // Verify customer ID matches authenticated user
+      if (customerId !== req.user.id) {
+        return res.status(403).json({ 
+          success: false, 
+          error: 'Forbidden', 
+          message: 'You can only access your own orders' 
+        });
+      }
+      req.userRole = userRole;
+      return next();
+    }
+
+    // If no role found, default to checking if user ID matches customer ID (for customers without role metadata)
+    if (req.user && customerId === req.user.id) {
+      req.userRole = 'customer';
+      return next();
+    }
+
+    return res.status(403).json({ 
+      success: false, 
+      error: 'Forbidden', 
+      message: 'Invalid user role or access denied' 
+    });
+  } catch (error) {
+    console.error('Order access control error:', error);
+    return res.status(403).json({ 
+      success: false, 
+      error: 'Forbidden', 
+      message: 'Access control failed' 
+    });
+  }
+};
+
+// Email Credentials Validation
+// Validate email credentials at startup before server starts
+console.log('Initializing Email Service...');
+try {
+  validateEmailCredentials();
+  console.log('✓ Email credentials validated');
+} catch (error) {
+  console.error('WARNING: Email configuration issue:', error.message);
+  console.error('  → Check EMAIL_USER and EMAIL_PASS in .env');
+  console.error('  → Email notifications will not work until configured.');
+  // Do NOT exit — allow the server to run without email
+}
+
+// Razorpay Instance
+// Always use the keys from .env — do NOT auto-swap to test keys based on hostname.
+// Changing the key between order creation and checkout opening causes a 500 from Razorpay.
+const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
+const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
+
+console.log('Initializing Razorpay...');
+const isLocalhost = !process.env.VERCEL && (process.env.NODE_ENV !== 'production');
+console.log('Environment:', isLocalhost ? 'LOCALHOST' : 'PRODUCTION');
+
+if (!razorpayKeyId || !razorpayKeySecret) {
+  console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env');
+  console.error('  → Payment features will not work until configured.');
+}
+
+const razorpay = new Razorpay({
+  key_id: razorpayKeyId,
+  key_secret: razorpayKeySecret
+});
+
+const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+if (isLocalhost && razorpayMode === 'LIVE') {
+  console.warn(
+    '⚠️  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
+  );
+}
+console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
+
+app.use(
+  '/api/vendors',
+  createVendorRouter({ supabase, razorpay, razorpayKeyId })
+);
+
+// Common NIVA Footer for all emails - function to generate unique content per email
+// Updated: Instagram + WhatsApp Channel + 8332929646
+const getNivaEmailFooter = () => {
+  const uniqueId = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+  return `
+              <div style="margin-top: 30px; padding-top: 20px; border-top: 1px solid #E5E7EB;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="text-align: center;">
+                  <tr>
+                    <td style="padding: 15px 0;">
+                      <p style="margin: 0 0 12px 0; font-size: 16px; color: #111827; font-weight: 700; letter-spacing: 0.5px;">NIVA</p>
+                      <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 auto;">
+                        <tr>
+                          <td style="padding: 0 12px;">
+                            <a href="https://www.instagram.com/niva2026.in/" style="text-decoration: none; display: inline-block;">
+                              <img src="https://cdn-icons-png.flaticon.com/32/174/174855.png" alt="Instagram" width="24" height="24" style="display: block; border: 0;" />
+                            </a>
+                          </td>
+                          <td style="padding: 0 12px;">
+                            <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="text-decoration: none; display: inline-block;">
+                              <img src="https://cdn-icons-png.flaticon.com/32/733/733585.png" alt="WhatsApp" width="24" height="24" style="display: block; border: 0;" />
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                      <p style="margin: 12px 0 4px 0; font-size: 12px; color: #9CA3AF;">
+                        <a href="https://www.instagram.com/niva2026.in/" style="color: #6B7280; text-decoration: none;">Instagram</a>
+                        &nbsp;&nbsp;&middot;&nbsp;&nbsp;
+                        <a href="https://whatsapp.com/channel/0029VbCQhdxId7nKq0tZEf3v" style="color: #6B7280; text-decoration: none;">WhatsApp Channel</a>
+                      </p>
+                      <p style="margin: 8px 0 0 0; font-size: 12px; color: #9CA3AF;">
+                        For any other queries: <strong style="color: #374151;">8332929646</strong>
+                      </p>
+                    </td>
+                  </tr>
+                </table>
+              </div>
+              <div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">&#847; &#847; &#847; ${uniqueId}</div>`;
+};
+// Keep backward compat reference
+const nivaEmailFooter = getNivaEmailFooter();
+
+// Email HTML wrapper - generates complete HTML with inline styles (no <style> block)
+// This prevents Gmail from clipping/trimming by reducing email size and avoiding repeated style blocks
+const generateEmailHTML = (headerBg, headerTitle, headerSubtitle, bodyContent) => {
+  const uid = Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+  return `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; margin: 0; padding: 0;">
+<div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+<div style="background: ${headerBg}; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+<h1 style="margin: 0; font-size: 24px;">${headerTitle}</h1>
+${headerSubtitle ? `<p style="margin: 5px 0 0 0; font-size: 14px;">${headerSubtitle}</p>` : ''}
+</div>
+<div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+${bodyContent}
+${getNivaEmailFooter()}
+</div>
+</div>
+<div style="display:none;font-size:0;line-height:0;max-height:0;overflow:hidden;opacity:0;">${uid}</div>
+</body>
+</html>`;
+};
+
+// Email Templates
+const emailTemplates = {
+  orderPlaced: {
+    customer: (orderData) => ({
+      subject: 'Your Order Has Been Placed Successfully | NIVA',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order Has Been Placed Successfully</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Thank you for your order! We've successfully received your request and our team is preparing it.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">Order Details</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Order Date:</strong> ${new Date().toLocaleString('en-IN')}</p>
+                <p><strong>Payment Method:</strong> ${orderData.payment_method || 'Online Payment'}</p>
+                <p><strong>Delivery Address:</strong> ${orderData.customer_college || 'N/A'}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Order Summary</h3>
+                ${orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
+                  </div>
+                `).join('')}
+                <p style="margin-top: 15px; font-size: 16px;"><strong>Total Amount Paid: Rs. ${orderData.total_amount}</strong></p>
+              </div>
+              
+              <p>We'll notify you once a delivery partner accepts your order.</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `New Order Placed | NIVA | #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">New Order Placed</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>A new order has been placed.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">Customer &amp; Order Info</h3>
+                <p><strong>Customer Name:</strong> ${orderData.customer_name}</p>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
+                <p><strong>Payment:</strong> ${orderData.payment_method || 'Online Payment'}</p>
+                <p><strong>Total:</strong> Rs. ${orderData.total_amount}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Items</h3>
+                ${orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: Rs. ${item.price} | Subtotal: Rs. ${item.price * item.quantity}</span>
+                  </div>
+                `).join('')}
+              </div>
+              
+              <p><strong>Order Time:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: ` New Delivery Available - #${orderData.orderId} | NIVA`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">New Delivery Order Available</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
+              <p>A new order is ready for delivery. Login to your partner dashboard to accept this order.</p>
+              
+              <div style="background-color: #D1FAE5; border-left: 4px solid #059669; padding: 15px; margin: 20px 0; border-radius: 5px;">
+                <p style="margin: 0; font-weight: bold; color: #065F46;">First to accept gets the order!</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Order Summary</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Delivery Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Amount:</strong> Rs. ${orderData.total_amount}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Items to Deliver</h3>
+                ${orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''} - Qty: ${item.quantity}
+                  </div>
+                `).join('')}
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderTaken: {
+    customer: (orderData) => ({
+      subject: 'Your Order is Confirmed & Being Prepared | NIVA',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Confirmed &amp; Being Prepared</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p><strong>Good news!</strong></p>
+              <p>Your order <strong>#${orderData.orderId}</strong> has been accepted by our delivery partner and is now being prepared.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Items Ordered</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
+                  </div>
+                `).join('') : '<p>Order items confirmed</p>'}
+              </div>
+              
+              <p>We'll notify you once your order is out for delivery.</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order Accepted by Partner | NIVA | #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Accepted by Partner</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> has been accepted by the delivery partner.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Order Info</h3>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Items</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 10px; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Qty: ${item.quantity} | Price: Rs. ${item.price}</span>
+                  </div>
+                `).join('') : '<p>Order items confirmed</p>'}
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} Confirmed - Ready for Delivery | NIVA`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Accepted Successfully</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
+              <p>You have successfully accepted this order. Please prepare for delivery.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0;">Delivery Details</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Customer Phone:</strong> ${orderData.customer_phone}</p>
+                <p><strong>Amount to Collect:</strong> Rs. ${orderData.total_amount}</p>
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderOutForDelivery: {
+    customer: (orderData) => ({
+      subject: 'Your Order is Out for Delivery | NIVA',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order is Out for Delivery</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order <strong>#${orderData.orderId}</strong> is now out for delivery.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Your Order</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
+                  </div>
+                `).join('') : ''}
+                <p style="margin-top: 10px;"><strong>Total: Rs. ${orderData.total_amount}</strong></p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">Delivery Address</h3>
+                <p>${orderData.customer_college || 'Your registered address'}</p>
+              </div>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;">Contact Us</h3>
+                <p> For Room Deliveries(Boys): <strong>9876027082</strong></p>
+                <p>ðŸŽ For Room Deliveries(Girls): <strong>9618263400</strong></p>
+                <p> For Any Issues: <strong>9392178949</strong></p>
+              </div>
+              
+              <p>Please keep your phone available.</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order Out for Delivery | NIVA | #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Out for Delivery</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> is out for delivery.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>Address:</strong> ${orderData.customer_college || 'N/A'}</p>
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} - Out for Delivery | NIVA`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Delivery in Progress</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
+              <p>Order marked as out for delivery. Safe travels!</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Location:</strong> ${orderData.customer_college}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone}</p>
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  },
+  
+  orderDelivered: {
+    customer: (orderData) => ({
+      subject: 'Your Order Has Been Delivered | NIVA',
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Your Order Has Been Delivered</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hi <strong>${orderData.customer_name}</strong>,</p>
+              <p>Your order <strong>#${orderData.orderId}</strong> has been successfully delivered.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #111;"> Your Order</h3>
+                ${orderData.items ? orderData.items.map(item => `
+                  <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB;">
+                    <strong>${item.name}</strong> ${item.type ? `(${item.type})` : ''}<br>
+                    <span style="color: #6B7280;">Quantity: ${item.quantity} | Price: Rs. ${item.price}</span>
+                  </div>
+                `).join('') : ''}
+                <p style="margin-top: 10px;"><strong>Total: Rs. ${orderData.total_amount}</strong></p>
+              </div>
+              
+              <p>We hope you enjoy your meal!</p>
+              <p>If you loved your experience, we'd appreciate your review.</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    admin: (orderData) => ({
+      subject: `Order Delivered Successfully | NIVA | #${orderData.orderId}`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Order Delivered Successfully</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Order <strong>#${orderData.orderId}</strong> has been delivered successfully.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Phone:</strong> ${orderData.customer_phone || 'N/A'}</p>
+                <p><strong>Total:</strong> Rs. ${orderData.total_amount}</p>
+              </div>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    }),
+    partner: (orderData) => ({
+      subject: `Order #${orderData.orderId} - Delivery Completed | NIVA`,
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body>
+          <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <div style="background: #000000; color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0;">
+              <h1 style="margin: 0; font-size: 24px;">NIVA</h1>
+              <p style="margin: 5px 0 0 0; font-size: 14px;">Delivery Completed</p>
+            </div>
+            <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-radius: 0 0 10px 10px;">
+              <p>Hello,</p>
+              <p>Great job! You have successfully completed the delivery.</p>
+              
+              <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                <h3 style="margin-top: 0; color: #059669;"> Delivery Summary</h3>
+                <p><strong>Order ID:</strong> #${orderData.orderId}</p>
+                <p><strong>Customer:</strong> ${orderData.customer_name}</p>
+                <p><strong>Amount Collected:</strong> Rs. ${orderData.total_amount}</p>
+                <p><strong>Completed At:</strong> ${new Date().toLocaleString('en-IN')}</p>
+              </div>
+              
+              <p style="text-align: center; font-size: 18px;">Thank you for your excellent service!</p>
+              
+              ${getNivaEmailFooter()}
+            </div>
+          </div>
+        </body>
+        </html>
+      `
+    })
+  }
+};
+
+// Helper function to send emails to customer ONLY
+// Admin and partner notifications are handled by the targeted notificationService
+async function sendEmailsToAll(templateType, orderData) {
+  const templates = emailTemplates[templateType];
+  const transporter = getTransporter();
+  
+  try {
+    // Send to customer ONLY
+    if (orderData.customer_email) {
+      const customerEmail = templates.customer(orderData);
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: orderData.customer_email,
+        subject: customerEmail.subject,
+        html: customerEmail.html
+      });
+      console.log('[EMAIL] Customer email sent for ' + templateType);
+    }
+    // NOTE: Admin and partner emails are NOT sent from here.
+    // They are routed by lib/notificationService.js to the correct recipients.
+  } catch (error) {
+    console.error('[EMAIL] Error sending customer email for ' + templateType + ':', error.message);
+  }
+}
+
+registerOrderPlacedNotifier(async (order, meta = {}) => {
+  try {
+    // Skip sending notifications for duplicate order events.
+    // Both the webhook handler and the verify handler call notifyOrderPlaced.
+    // The duplicate flag is set when the order was already in the DB.
+    if (meta.duplicate) {
+      console.log('[NOTIFY] Skipping duplicate notification for order:', order.id);
+      return;
+    }
+
+    // pushOnly: used by the verify "order already exists" safety-net path to
+    // (re)send the FCM siren push without re-sending the customer email that the
+    // webhook path already sent.
+    if (!meta.pushOnly) {
+      const items =
+        typeof order.items === 'string' ? JSON.parse(order.items) : order.items || [];
+      await sendEmailsToAll('orderPlaced', {
+        orderId: String(order.id).slice(0, 8).toUpperCase(),
+        customer_name: order.customer_name || 'Customer',
+        customer_email: order.customer_email || '',
+        customer_phone: order.customer_phone || '',
+        customer_college: order.customer_college || '',
+        total_amount: order.total_amount,
+        items: Array.isArray(items) ? items : [],
+        payment_method: order.payment_method || 'razorpay',
+        partner_phone: 'Contact Soon',
+        source: meta.source || 'payment',
+      });
+    }
+
+    // Trigger targeted notification system (restaurant + partner based on routing).
+    // AWAITED so the FCM push completes before the serverless function returns.
+    if (order.restaurant_id) {
+      // NIVA Foods order (Normal or Room Delivery)
+      await notifyNivaFoodsOrderPlaced(order).catch(err => {
+        console.error('[NOTIFY] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
+      });
+    } else if (order.delivery_type === 'room') {
+      // NIVA Deliveries (external room delivery)
+      await notifyNivaDeliveriesOrderPlaced(order).catch(err => {
+        console.error('[NOTIFY] notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
+      });
+    }
+  } catch (e) {
+    console.error('[NOTIFY] registerOrderPlacedNotifier:', e.message);
+  }
+});
+
+// Routes
+
+// Create or update customer record (bypasses RLS using service key)
+app.post('/api/customers/upsert', async (req, res) => {
+  try {
+    const { id, name, email, phone, college } = req.body;
+    
+    console.log('Customer upsert request:', { id, email, name, phone: phone ? 'provided' : 'empty' });
+    
+    if (!id || !email) {
+      return res.status(400).json({ success: false, message: 'Missing required fields: id and email' });
+    }
+    
+    // Check if supabase is initialized
+    if (!supabase) {
+      console.error('Supabase client not initialized');
+      return res.status(500).json({ success: false, message: 'Database connection not available' });
+    }
+    
+    // First check if a record exists with this ID or email
+    const { data: existing, error: fetchError } = await supabase
+      .from('customers')
+      .select('*')
+      .or(`id.eq.${id},email.eq.${email}`)
+      .maybeSingle();
+    
+    if (fetchError) {
+      console.error('Error fetching existing customer:', fetchError);
+      return res.status(500).json({ success: false, message: 'Database query failed: ' + fetchError.message });
+    }
+    
+    let data, error;
+    
+    if (existing) {
+      // Update existing record - preserve phone and college if not provided or empty
+      const updateData = {
+        name: name || existing.name || email.split('@')[0],
+        email
+      };
+      
+      // Only update phone if a non-empty value is provided
+      if (phone && phone.trim() !== '') {
+        updateData.phone = phone;
+      }
+      
+      // Only update college if a non-empty value is provided
+      if (college && college.trim() !== '') {
+        updateData.college = college;
+      }
+      
+      const updateResult = await supabase
+        .from('customers')
+        .update(updateData)
+        .eq('id', existing.id)
+        .select()
+        .single();
+      
+      data = updateResult.data;
+      error = updateResult.error;
+    } else {
+      // Insert new record
+      const insertResult = await supabase
+        .from('customers')
+        .insert([
+          { 
+            id,
+            name: name || email.split('@')[0],
+            email,
+            phone: phone || '',
+            college: college || ''
+          }
+        ])
+        .select()
+        .single();
+      
+      data = insertResult.data;
+      error = insertResult.error;
+    }
+    
+    if (error) {
+      console.error('Error upserting customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer upsert:', error);
+    res.status(500).json({ success: false, message: 'Failed to create/update customer record' });
+  }
+});
+
+// Update customer profile (bypasses RLS using service key)
+app.put('/api/customers/update/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, phone, college } = req.body;
+    
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    }
+    
+    const updateData = {};
+    if (name !== undefined) updateData.name = name;
+    if (phone !== undefined) updateData.phone = phone;
+    if (college !== undefined) updateData.college = college;
+    
+    const { data, error } = await supabase
+      .from('customers')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+    
+    if (error) {
+      console.error('Error updating customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer update:', error);
+    res.status(500).json({ success: false, message: 'Failed to update customer record' });
+  }
+});
+
+// Get customer by ID (bypasses RLS using service key)
+app.get('/api/customers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    }
+    
+    const { data, error } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    
+    if (error) {
+      console.error('Error fetching customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in customer fetch:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch customer record' });
+  }
+});
+
+// ============================================================
+// Saved Addresses — customer delivery addresses (saved_addresses)
+// Uses the existing saved_addresses table. Service key bypasses RLS.
+// ============================================================
+
+// The saved_addresses table enforces a CHECK constraint on hostel_type
+// (only 'boys' / 'girls' are allowed). Normalize whatever the client sends.
+function normalizeHostelType(value) {
+  if (!value) return null;
+  const s = String(value).trim().toLowerCase();
+  if (['boys', 'boy', 'male', 'men', 'm'].includes(s)) return 'boys';
+  if (['girls', 'girl', 'female', 'women', 'f'].includes(s)) return 'girls';
+  return s;
+}
+
+// List all saved addresses for a customer (default first, newest first)
+app.get('/api/customers/:id/addresses', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .select('*')
+      .eq('customer_id', id)
+      .order('is_default', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      console.error('Error fetching saved addresses:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    res.json({ success: true, data: data || [] });
+  } catch (error) {
+    console.error('Error in saved addresses fetch:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch saved addresses' });
+  }
+});
+
+// Create a new saved address (first address is always the default)
+app.post('/api/customers/:id/addresses', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      label, college, hostelType, hostelName,
+      roomNumber, landmark, deliveryNotes, isDefault,
+      recipientName, recipientPhone, addressType
+    } = req.body;
+
+    if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    if (!hostelName || !String(hostelName).trim()) {
+      return res.status(400).json({ success: false, message: 'Hostel name is required' });
+    }
+    if (!roomNumber || !String(roomNumber).trim()) {
+      return res.status(400).json({ success: false, message: 'Room number is required' });
+    }
+
+    // First address for this customer is always made the default
+    const { count, error: countError } = await supabase
+      .from('saved_addresses')
+      .select('id', { count: 'exact', head: true })
+      .eq('customer_id', id);
+
+    if (countError) {
+      console.error('Error counting saved addresses:', countError);
+      return res.status(500).json({ success: false, message: countError.message });
+    }
+
+    const isFirst = (count || 0) === 0;
+    const makeDefault = isFirst || isDefault === true;
+
+    // Only one default per customer
+    if (makeDefault && !isFirst) {
+      await supabase
+        .from('saved_addresses')
+        .update({ is_default: false })
+        .eq('customer_id', id);
+    }
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .insert([{
+        customer_id: id,
+        label: (label || '').trim() || 'Home',
+        college: (college || '').trim() || null,
+        hostel_type: normalizeHostelType(hostelType),
+        hostel_name: String(hostelName).trim(),
+        room_number: String(roomNumber).trim(),
+        landmark: (landmark || '').trim() || null,
+        delivery_notes: (deliveryNotes || '').trim() || null,
+        is_default: makeDefault,
+        recipient_name: (recipientName || '').trim() || null,
+        recipient_phone: (recipientPhone || '').trim() || null,
+        address_type: addressType === 'other' ? 'other' : 'self'
+      }])
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error creating saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in saved address create:', error);
+    res.status(500).json({ success: false, message: 'Failed to create saved address' });
+  }
+});
+
+// Update an existing saved address
+app.put('/api/customers/:id/addresses/:addressId', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    const {
+      label, college, hostelType, hostelName,
+      roomNumber, landmark, deliveryNotes,
+      recipientName, recipientPhone, addressType
+    } = req.body;
+
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    const updateData = { updated_at: new Date().toISOString() };
+    if (label !== undefined) updateData.label = (label || '').trim() || 'Home';
+    if (college !== undefined) updateData.college = (college || '').trim() || null;
+    if (hostelType !== undefined) updateData.hostel_type = normalizeHostelType(hostelType);
+    if (hostelName !== undefined) updateData.hostel_name = String(hostelName).trim();
+    if (roomNumber !== undefined) updateData.room_number = String(roomNumber).trim();
+    if (landmark !== undefined) updateData.landmark = (landmark || '').trim() || null;
+    if (deliveryNotes !== undefined) updateData.delivery_notes = (deliveryNotes || '').trim() || null;
+    if (recipientName !== undefined) updateData.recipient_name = (recipientName || '').trim() || null;
+    if (recipientPhone !== undefined) updateData.recipient_phone = (recipientPhone || '').trim() || null;
+    if (addressType !== undefined) updateData.address_type = addressType === 'other' ? 'other' : 'self';
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .update(updateData)
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error updating saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in saved address update:', error);
+    res.status(500).json({ success: false, message: 'Failed to update saved address' });
+  }
+});
+
+// Set a saved address as the default
+app.put('/api/customers/:id/addresses/:addressId/default', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    await supabase
+      .from('saved_addresses')
+      .update({ is_default: false })
+      .eq('customer_id', id);
+
+    const { data, error } = await supabase
+      .from('saved_addresses')
+      .update({ is_default: true, updated_at: new Date().toISOString() })
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error setting default address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error in set default address:', error);
+    res.status(500).json({ success: false, message: 'Failed to set default address' });
+  }
+});
+
+// Delete a saved address
+app.delete('/api/customers/:id/addresses/:addressId', async (req, res) => {
+  try {
+    const { id, addressId } = req.params;
+    if (!id || !addressId) {
+      return res.status(400).json({ success: false, message: 'Missing customer or address ID' });
+    }
+
+    // Was this the default? If so we promote another address afterwards.
+    const { data: target } = await supabase
+      .from('saved_addresses')
+      .select('is_default')
+      .eq('id', addressId)
+      .eq('customer_id', id)
+      .maybeSingle();
+
+    const { error } = await supabase
+      .from('saved_addresses')
+      .delete()
+      .eq('id', addressId)
+      .eq('customer_id', id);
+
+    if (error) {
+      console.error('Error deleting saved address:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+
+    // Promote the most recent remaining address to default
+    if (target?.is_default) {
+      const { data: remaining } = await supabase
+        .from('saved_addresses')
+        .select('id')
+        .eq('customer_id', id)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (remaining && remaining.length > 0) {
+        await supabase
+          .from('saved_addresses')
+          .update({ is_default: true })
+          .eq('id', remaining[0].id);
+      }
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error in saved address delete:', error);
+    res.status(500).json({ success: false, message: 'Failed to delete saved address' });
+  }
+});
+
+// Admin OTP Login via Email
+app.post('/api/admin/send-otp', async (req, res) => {
+  try {
+    const { email } = req.body;
+    
+    // Verify admin email
+    const adminEmail = process.env.ADMIN_EMAIL;
+    if (email !== adminEmail) {
+      return res.status(403).json({ success: false, message: 'Unauthorized email address' });
+    }
+    
+    // Generate 6-digit OTP
+    const otp = Math.floor(100000 + Math.random() * 900000);
+    
+    // Store OTP in database with expiry (5 minutes)
+    const { data, error } = await supabase
+      .from('admin_otp')
+      .insert([
+        { 
+          email: email, 
+          otp: otp,
+          expires_at: new Date(Date.now() + 5 * 60000).toISOString()
+        }
+      ]);
+    
+    if (error) throw error;
+    
+    // Send OTP via Email
+    const transporter = getTransporter();
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: email,
+      subject: 'Admin Login OTP - Fruit Bowl Delivery',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background-color: #f4f4f4;">
+          <div style="background-color: white; padding: 30px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1);">
+            <h2 style="color: #7c3aed; text-align: center; margin-bottom: 20px;">Admin Login OTP</h2>
+            <p style="color: #333; font-size: 16px;">Your One-Time Password for admin login is:</p>
+            <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; font-size: 36px; font-weight: bold; text-align: center; padding: 20px; border-radius: 8px; letter-spacing: 8px; margin: 30px 0;">
+              ${otp}
+            </div>
+            <p style="color: #666; font-size: 14px; margin-top: 20px;"> This OTP is valid for <strong>5 minutes</strong> only.</p>
+            <p style="color: #666; font-size: 14px;"> If you didn't request this OTP, please ignore this email.</p>
+            <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+            <p style="color: #999; font-size: 12px; text-align: center;">Fruit Bowl Delivery Admin System</p>
+          </div>
+        </div>
+      `
+    });
+    
+    console.log(`OTP sent to ${email}: ${otp}`);
+    
+    res.json({ success: true, message: 'OTP sent successfully to your email. Please check your inbox.' });
+  } catch (error) {
+    console.error('Error sending OTP:', error);
+    res.status(500).json({ success: false, message: 'Failed to send OTP. Please try again.' });
+  }
+});
+
+app.post('/api/admin/verify-otp', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    
+    const { data, error } = await supabase
+      .from('admin_otp')
+      .select('*')
+      .eq('email', email)
+      .eq('otp', otp)
+      .gt('expires_at', new Date().toISOString())
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .single();
+    
+    if (error || !data) {
+      return res.status(401).json({ success: false, message: 'Invalid or expired OTP' });
+    }
+    
+    // Delete used OTP
+    await supabase.from('admin_otp').delete().eq('id', data.id);
+    
+    res.json({ success: true, message: 'Login successful', role: 'admin' });
+  } catch (error) {
+    console.error('Error verifying OTP:', error);
+    res.status(500).json({ success: false, message: 'Verification failed' });
+  }
+});
+
+// NOTE: Legacy /api/partner/login endpoint removed.
+// Partner authentication is now handled entirely through Supabase Auth.
+// Partners log in at /dlv-q5n8t-auth using their phone@partner.com email + password.
+// The JWT issued by Supabase is verified by authenticateToken middleware.
+
+// ========================================
+// PARTNER PROFILE & SLOT CONTROL APIs
+// ========================================
+// Get slot availability (Public - for customer checkout)
+app.get('/api/slot-availability', async (req, res) => {
+  try {
+    // Get all active partners and their controls
+    const { data: partners, error } = await supabase
+      .from('partners')
+      .select('lunch_slot_active, evening_slot_active, lunch_room_delivery_active, evening_room_delivery_active, fast_foods_active, biryani_active')
+      .eq('active', true);
+
+    if (error) throw error;
+
+    let lunchSlotActive = true;
+    let eveningSlotActive = true;
+    let lunchRoomDeliveryActive = true;
+    let eveningRoomDeliveryActive = true;
+    let fastFoodsActive = true;
+    let biryaniActive = true;
+
+    if (partners && partners.length > 0) {
+      lunchSlotActive = partners.some(p => p.lunch_slot_active !== false);
+      eveningSlotActive = partners.some(p => p.evening_slot_active !== false);
+      lunchRoomDeliveryActive = partners.some(p => p.lunch_room_delivery_active !== false);
+      eveningRoomDeliveryActive = partners.some(p => p.evening_room_delivery_active !== false);
+      fastFoodsActive = partners.some(p => p.fast_foods_active !== false);
+      biryaniActive = partners.some(p => p.biryani_active !== false);
+    }
+
+    res.json({
+      success: true,
+      slots: {
+        lunchSlotActive,
+        eveningSlotActive,
+        lunchRoomDeliveryActive,
+        eveningRoomDeliveryActive
+      },
+      stock: {
+        fastFoodsActive,
+        biryaniActive
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching slot availability:', error);
+    res.json({
+      success: true,
+      slots: { lunchSlotActive: true, eveningSlotActive: true, lunchRoomDeliveryActive: true, eveningRoomDeliveryActive: true },
+      stock: { fastFoodsActive: true, biryaniActive: true }
+    });
+  }
+});
+
+// Get all orders (Admin)
+// SECURITY: CRITICAL - Protected - Only authenticated Admins can view all orders
+app.get('/api/admin/orders', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    // Try with joins first (if foreign keys are configured)
+    let data = null;
+    let error = null;
+
+    const joinResult = await supabase
+      .from('orders')
+      .select(`
+        *,
+        customers (name, email, phone, address),
+        delivery_partners (name, phone)
+      `)
+      .order('created_at', { ascending: false });
+
+    data = joinResult.data;
+    error = joinResult.error;
+
+    // Fallback: simple select without joins (if FK relationships don't exist)
+    if (error) {
+      console.warn('[ADMIN ORDERS] Join query failed, falling back to simple select:', error.message);
+      const simpleResult = await supabase
+        .from('orders')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      data = simpleResult.data;
+      error = simpleResult.error;
+      if (error) throw error;
+    }
+
+    console.log(`[ADMIN ORDERS] Returning ${(data || []).length} orders`);
+    res.json({ success: true, orders: data });
+  } catch (error) {
+    console.error('Error fetching admin orders:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+  }
+});
+
+// Get dashboard stats (Admin)
+//chnaged the security
+// SECURITY: Protected - Only authenticated Admins can view stats
+app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { data: orders } = await supabase.from('orders').select('*');
+    const { data: customers } = await supabase.from('customers').select('*');
+    
+    const totalRevenue = orders.reduce((sum, order) => sum + (order.amount || 0), 0);
+    
+    res.json({
+      success: true,
+      stats: {
+        totalOrders: orders.length,
+        totalCustomers: customers.length,
+        totalRevenue
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching stats:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch stats' });
+  }
+});
+
+
+// Get partner deliveries
+// SECURITY: Protected - Only authenticated Partners/Admins can view deliveries
+app.get('/api/partner/deliveries', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    
+    const { data, error } = await supabase
+      .from('deliveries')
+      .select(`
+        *,
+        orders (
+          *,
+          customers (name, email, phone, address)
+        )
+      `)
+      .eq('delivery_date', today)
+      .order('created_at', { ascending: false});
+    
+    if (error) throw error;
+    
+    res.json({ success: true, deliveries: data });
+  } catch (error) {
+    console.error('Error fetching deliveries:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch deliveries' });
+  }
+});
+
+
+
+
+
+
+// Update delivery status
+
+
+// Update delivery status
+// SECURITY: Protected - Only authenticated Partners/Admins can update delivery status
+app.put('/api/partner/delivery/:id/status', authenticateToken, requireRole('partner', 'admin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    
+    const { data, error } = await supabase
+      .from('deliveries')
+      .update({ status, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select(`
+        *,
+        orders (
+          customers (email, name)
+        )
+      `)
+      .single();
+    
+    if (error) throw error;
+    
+    // Send email notification to customer
+    const customer = data.orders?.customers;
+    if (customer && customer.email && status === 'delivered') {
+      const transporter = getTransporter();
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: customer.email,
+        subject: 'Your Fruit Bowl Has Been Delivered!',
+        html: `
+          <h2>Delivery Completed</h2>
+          <p>Hi ${customer.name},</p>
+          <p>Your fruit bowl has been delivered successfully!</p>
+          <p>Enjoy your fresh fruits. ðŸŽðŸŠðŸŒðŸ‡ðŸ“</p>
+          <p>See you tomorrow!</p>
+        `
+      });
+    }
+    
+    res.json({ success: true, delivery: data });
+  } catch (error) {
+    console.error('Error updating delivery:', error);
+    res.status(500).json({ success: false, message: 'Failed to update delivery' });
+  }
+});
+
+// Get daily menu
+app.get('/api/menu/today', async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    
+    const { data, error } = await supabase
+      .from('daily_menu')
+      .select('*')
+      .eq('date', today)
+      .single();
+    
+    if (error && error.code !== 'PGRST116') throw error;
+    
+    res.json({ success: true, menu: data || null });
+  } catch (error) {
+    console.error('Error fetching menu:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch menu' });
+  }
+});
+
+// Razorpay Routes
+
+// Test Razorpay connection
+app.get('/api/payment/test', async (req, res) => {
+  try {
+    if (!razorpayKeyId || !razorpayKeySecret) {
+      return res.status(500).json({
+        success: false,
+        error: 'Razorpay credentials not configured'
+      });
+    }
+    
+    const mode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+    
+    res.json({
+      success: true,
+      message: 'Razorpay is configured',
+      mode: mode,
+      keyId: razorpayKeyId,
+      keySecretSet: !!razorpayKeySecret,
+      isLocalhost: isLocalhost
+    });
+  } catch (error) {
+    console.error('Payment test error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * ============================================================================
+ * SECURE PAYMENT ORDER CREATION
+ * ============================================================================
+ * 
+ * SECURITY ARCHITECTURE:
+ * 1. Frontend sends ONLY cart item IDs, product types, and quantities
+ * 2. Backend fetches actual prices from Supabase database
+ * 3. Backend calculates the total - client amount is NEVER trusted
+ * 4. Razorpay order is created with server-calculated amount
+ * 5. Pending order stored in DB with razorpay_order_id for verification
+ * 
+ * WHY THIS PREVENTS Rs. 1 MANIPULATION:
+ * - The frontend cannot send a fake price
+ * - All prices come from the database (source of truth)
+ * - The razorpay_order_id is linked to the server-calculated amount
+ * - Payment verification checks that paid amount matches order amount
+ * ============================================================================
+ */
+
+// ============================================================================
+// EXTERNAL ROOM DELIVERY (Swiggy/Zomato)
+// ============================================================================
+app.post('/api/orders/external-room-delivery', async (req, res) => {
+  try {
+    const { 
+      customerId, 
+      hostelType, 
+      hostelName, 
+      roomNumber, 
+      numberOfPackets, 
+      vendorPlatform, 
+      paymentMethod,
+      foodAmount,
+      vendorOrderType,
+      description,
+      codTax: frontendCodTax,
+      penaltyFee: frontendPenaltyFee,
+      recipientName,
+      recipientPhone,
+      college
+    } = req.body;
+
+    if (!customerId || !hostelType || !hostelName || !numberOfPackets || !vendorPlatform) {
+      return res.status(400).json({ success: false, message: 'Missing required fields' });
+    }
+
+    // ── NIVA Deliveries charge tiers (server-authoritative, matches roomDeliveryUtils.js) ──
+    // Boys hostel: 1-2 packets → ₹15. Girls hostel: 1-2 packets → ₹20.
+    // 3-4 → ₹30 (gender-neutral). 5-6 → ₹55. 7-8 → ₹59. 9+ → ₹69.
+    // DO NOT trust client-provided delivery charge — always recalculate here.
+    const hostelTypeNormalizedEarly = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
+    const calculateCharge = (packets) => {
+      const count = parseInt(packets) || 0;
+      if (count <= 0) return 0;
+      if (count <= 2) return hostelTypeNormalizedEarly === 'girls' ? 20 : 15;
+      if (count <= 4) return 30;
+      if (count <= 6) return 55;
+      if (count <= 8) return 59;
+      return 69;
+    };
+
+    const calculatePartnerEarning = (packets) => {
+      const count = parseInt(packets) || 0;
+      if (count <= 0) return 0;
+      if (count <= 2) return hostelTypeNormalizedEarly === 'girls' ? 18 : 13;
+      if (count <= 4) return 25;
+      if (count <= 6) return 35;
+      if (count <= 8) return 40;
+      return 45;
+    };
+
+    const serverCharge = calculateCharge(parseInt(numberOfPackets));
+    const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
+
+    // ── COD calculation (NIVA Deliveries) ──
+    // The customer does NOT pay the food/order amount to NIVA.
+    // NIVA only charges: delivery fee + 2% of the user-entered order amount.
+    // The food amount is what the customer pays directly to the partner on collection.
+    const penaltyFee = 0;
+    const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
+    // codTax = 2% of user-entered order amount only (not delivery charge)
+    const codTax = (vendorOrderType === 'cod') ? Math.round(finalFoodAmount * 0.02) : 0;
+
+    // NIVA-payable amount: delivery charge + 2% service fee only.
+    // For COD: food amount is paid by customer to partner separately — NOT included in NIVA charge.
+    const finalTotalAmount = serverCharge + codTax + penaltyFee;
+    const maintenanceAmount = serverCharge - partnerAmount;
+
+    if (serverCharge <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid packet count' });
+    }
+
+    // Get customer details
+    const { data: customer, error: custError } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', customerId)
+      .single();
+
+    if (custError || !customer) {
+      console.error('Customer lookup error:', custError?.message);
+      return res.status(404).json({ success: false, message: 'Customer not found. Please ensure you are logged in.' });
+    }
+
+    // Use recipient details from the selected address, falling back to customer profile
+    const orderRecipientName = (recipientName || '').trim() || customer.name;
+    const orderRecipientPhone = (recipientPhone || '').trim() || customer.phone || '';
+    const orderCollege = (college || '').trim() || customer.college || '';
+
+    const hostelTypeNormalized = hostelTypeNormalizedEarly;
+    const deliveryDesc = `${hostelName}${roomNumber ? ', Room ' + roomNumber : ''}${orderCollege ? ' - ' + orderCollege : ''} (${vendorPlatform})`;
+
+    // ============================================================
+    // ELIGIBILITY CHECK: At least one active+online+gender-matched partner must exist.
+    // If none, reject immediately — do not create an unassignable order.
+    // ============================================================
+    const requiredPartnerGender = hostelTypeNormalized === 'boys' ? 'male' : 'female';
+    const { data: eligiblePartners } = await supabase
+      .from('partners')
+      .select('id')
+      .eq('active', true)
+      .eq('is_online', true)
+      .eq('gender', requiredPartnerGender)
+      .limit(1);
+
+    if (!eligiblePartners || eligiblePartners.length === 0) {
+      const genderLabel = hostelTypeNormalized === 'boys' ? 'boy' : 'girl';
+      return res.status(503).json({
+        success: false,
+        message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
+        error_code: 'NO_ROOM_DELIVERY_PARTNER',
+        hostelType: hostelTypeNormalized,
+      });
+    }
+    const orderItems = [{
+      name: `Room Delivery (${vendorPlatform}) - ${hostelName}${roomNumber ? ', Room ' + roomNumber : ''} - ${vendorOrderType === 'cod' ? 'Partner Pays at Gate' : 'Prepaid on Vendor'}`,
+      quantity: parseInt(numberOfPackets),
+      price: serverCharge,
+      type: 'room_delivery',
+      foodAmount: finalFoodAmount,
+      description: description || ''
+    }];
+
+    if (paymentMethod === 'online') {
+      // --- ONLINE: Create Razorpay order and store in pending_orders ---
+      const razorpayOptions = {
+        amount: Math.round(finalTotalAmount * 100),
+        currency: 'INR',
+        receipt: `ext_del_${Date.now()}`,
+        notes: {
+          customer_id: customerId,
+          hostel: hostelName,
+          room: roomNumber || 'N/A',
+          platform: vendorPlatform,
+          packets: numberOfPackets
+        }
+      };
+
+      let razorpayOrder;
+      try {
+        razorpayOrder = await razorpay.orders.create(razorpayOptions);
+      } catch (rzpError) {
+        console.error('Razorpay order creation error:', rzpError.message);
+        return res.status(500).json({ success: false, message: 'Payment gateway error. Please try again.' });
+      }
+
+      // Store in pending_orders - the /api/payment/verify route reads from here
+      const pendingSettlement = JSON.stringify({
+        deliveryCharge: serverCharge,
+        partnerAmount,
+        websiteMaintenance: serverCharge - partnerAmount,
+        penaltyFee,
+        codTax,
+        foodAmount: finalFoodAmount,
+        vendor_platform: vendorPlatform,
+        number_of_packets: parseInt(numberOfPackets),
+        recipient_name: orderRecipientName,
+        recipient_phone: orderRecipientPhone,
+        recipient_college: orderCollege,
+      });
+
+      const basePendingRecord = {
+        razorpay_order_id: razorpayOrder.id,
+        customer_id: customerId,
+        items: JSON.stringify(orderItems),
+        original_amount: finalTotalAmount,
+        discount_amount: 0,
+        final_amount: finalTotalAmount,
+        coupon_code: null,
+        delivery_slot: 'External Room Delivery - ' + deliveryDesc,
+        delivery_date: new Date().toISOString().split('T')[0],
+        delivery_type: 'room',
+        hostel_type: hostelTypeNormalized,
+        hostel_name: hostelName,
+        room_number: roomNumber || null,
+        room_delivery_charge: serverCharge,
+        food_amount: finalFoodAmount,
+        order_id: null,
+        cod_tax: codTax,
+        penalty_fee: penaltyFee,
+        gate_confirmation: false,
+        partner_amount: partnerAmount,
+        vendor_amount: 0,
+        maintenance_amount: maintenanceAmount,
+        settlement_breakdown: pendingSettlement,
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      };
+
+      // Try with optional new columns first; fall back without them if not yet migrated
+      let pending, pendingError;
+      const pendingWithNewCols = { ...basePendingRecord, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
+      ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(pendingWithNewCols, { onConflict: 'razorpay_order_id' }).select().single());
+
+      if (pendingError && pendingError.code === 'PGRST204') {
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders — run migration');
+        ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(basePendingRecord, { onConflict: 'razorpay_order_id' }).select().single());
+      }
+
+      if (pendingError) {
+        console.error('[EXTERNAL-ORDER] pending_orders failed:', pendingError.message);
+        return res.status(500).json({
+          success: false,
+          message: 'Could not prepare payment. Please try again.',
+          error_code: 'PENDING_ORDER_FAILED',
+        });
+      }
+
+      console.log('External room delivery pending order created:', razorpayOrder.id, '| amount:', finalTotalAmount);
+
+      return res.json({ 
+        success: true, 
+        orderId: pending?.id || null,
+        razorpayOrderId: razorpayOrder.id,
+        amount: razorpayOptions.amount,
+        key: razorpayKeyId,
+        customerName: customer.name,
+        customerEmail: customer.email,
+        customerPhone: customer.phone,
+        customerCollege: customer.college
+      });
+
+    } else {
+      // --- COD: Insert directly into orders ---
+      // settlement_breakdown always carries vendor_platform + number_of_packets so data is never lost
+      // even if the optional columns haven't been migrated yet in the DB.
+      const settlementBreakdown = {
+        deliveryCharge: serverCharge,
+        partnerAmount,
+        websiteMaintenance: serverCharge - partnerAmount,
+        penaltyFee,
+        codTax,
+        foodAmount: finalFoodAmount,
+        // Store here as fallback for partner dashboard until DB migration is applied
+        vendor_platform: vendorPlatform,
+        number_of_packets: parseInt(numberOfPackets),
+      };
+
+      const baseOrderRecord = {
+        customer_id: customerId,
+        customer_name: orderRecipientName,
+        customer_email: customer.email || '',
+        customer_phone: orderRecipientPhone,
+        customer_college: orderCollege,
+        items: JSON.stringify(orderItems),
+        total_amount: finalTotalAmount,
+        status: 'placed',
+        placed_at: new Date().toISOString(),
+        payment_method: 'cod',
+        delivery_slot: 'External Room Delivery - ' + deliveryDesc,
+        delivery_date: new Date().toISOString().split('T')[0],
+        is_subscription: false,
+        delivery_dates: '[]',
+        delivery_type: 'room',
+        hostel_type: hostelTypeNormalized,
+        hostel_name: hostelName,
+        room_number: roomNumber || null,
+        room_delivery_charge: serverCharge,
+        food_amount: finalFoodAmount,
+        order_id: null,
+        cod_tax: codTax,
+        penalty_fee: penaltyFee,
+        gate_confirmation: false,
+        partner_amount: partnerAmount,
+        vendor_amount: 0,
+        maintenance_amount: maintenanceAmount,
+        settlement_breakdown: JSON.stringify(settlementBreakdown),
+      };
+
+      // Try inserting with optional new columns; fall back without them if not yet migrated
+      let savedOrder, orderError;
+      const withNewCols = { ...baseOrderRecord, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
+      ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
+
+      if (orderError && orderError.code === 'PGRST204') {
+        // Columns don't exist yet — insert without them (data is in settlement_breakdown)
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing — run add_room_delivery_columns.sql migration');
+        ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
+      }
+
+      if (orderError) {
+        console.error('COD order insert error:', orderError.message, '|', orderError.details, '|', orderError.hint);
+        return res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+      }
+
+      console.log('COD room delivery order created:', savedOrder.id, '| amount:', finalTotalAmount);
+
+      // Trigger notifications for COD order (non-blocking)
+      // 1. Customer confirmation email
+      const codItems = typeof savedOrder.items === 'string'
+        ? (() => { try { return JSON.parse(savedOrder.items); } catch { return []; } })()
+        : (savedOrder.items || []);
+      sendEmailsToAll('orderPlaced', {
+        orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
+        customer_name: savedOrder.customer_name || 'Customer',
+        customer_email: savedOrder.customer_email || '',
+        customer_phone: savedOrder.customer_phone || '',
+        customer_college: savedOrder.customer_college || '',
+        total_amount: savedOrder.total_amount,
+        items: codItems,
+        payment_method: 'cod',
+      }).catch(err => {
+        console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
+      });
+
+      // 2. Eligible partner notifications — awaited so the FCM push completes
+      //    before the serverless function returns (COD room delivery).
+      await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
+        console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
+      });
+
+      return res.json({ success: true, orderId: savedOrder.id });
+    }
+
+  } catch (error) {
+    console.error('Error creating external delivery order:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+  }
+});
+
+
+
+// ============================================================================
+// NIVA FOODS — CASH ON DELIVERY ORDER
+// ============================================================================
+// Creates a NIVA Foods order with payment_method = 'cod'.
+// No Razorpay payment is created. The backend is authoritative for all amounts.
+//
+// COD formula:
+//   foodOrderValue = server-calculated item total (after coupon)
+//   codFee         = Math.round(foodOrderValue × 0.02)  ← 2% of food value ONLY
+//   nivaCharge     = serverRoomDeliveryCharge + codFee
+//                    (0 for normal delivery; tier-based for room delivery)
+//   food_amount    = foodOrderValue  ← what the PARTNER collects from the customer
+//
+// Partner collects only foodOrderValue. NIVA's portion (nivaCharge) is separate.
+// ============================================================================
+app.post('/api/orders/foods-cod', async (req, res) => {
+  try {
+    const {
+      customerId,
+      cartItems,
+      couponCode,
+      deliverySlot,
+      deliveryDate,
+      deliveryMode,
+      deliveryType,
+      hostelType,
+      hostelName,
+      roomNumber,
+      vendorId: bodyVendorId,
+    } = req.body;
+
+    // ── Basic validation ────────────────────────────────────────────────────
+    if (!customerId) {
+      return res.status(400).json({ success: false, message: 'Customer ID is required.' });
+    }
+    if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+      return res.status(400).json({ success: false, message: 'Cart is empty.' });
+    }
+
+    const vendorId = bodyVendorId || vendorCatalog.DEFAULT_VENDOR_ID;
+    const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
+
+    // ── Restaurant availability check ───────────────────────────────────────
+    if (isRestaurantUUID) {
+      const { data: restaurantRow } = await supabase
+        .from('restaurants')
+        .select('id, name, is_active, restaurant_available')
+        .eq('id', vendorId)
+        .maybeSingle();
+
+      if (!restaurantRow || !restaurantRow.is_active) {
+        return res.status(400).json({
+          success: false,
+          message: 'This restaurant is not available right now.',
+          error_code: 'VENDOR_UNAVAILABLE',
+        });
+      }
+      if (restaurantRow.restaurant_available === false) {
+        return res.status(400).json({
+          success: false,
+          message: 'This restaurant is currently closed.',
+          error_code: 'VENDOR_CLOSED',
+        });
+      }
+    }
+
+    // ── Delivery slot validation ─────────────────────────────────────────────
+    const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
+    if (!slotValidation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: slotValidation.message,
+        error_code: 'SLOT_EXPIRED',
+      });
+    }
+    const dateValidation = validateDeliveryDate(deliveryDate);
+    if (!dateValidation.valid) {
+      return res.status(400).json({ success: false, message: dateValidation.message });
+    }
+
+    // ── Room delivery: server-authoritative charge + partner eligibility ─────
+    const VALID_HOSTEL_TYPES = ['girls', 'boys'];
+    let serverRoomDeliveryCharge = 0;
+
+    if (deliveryType === 'room') {
+      if (!hostelType || !VALID_HOSTEL_TYPES.includes(hostelType)) {
+        return res.status(400).json({ success: false, message: 'Invalid hostel type for room delivery.' });
+      }
+      if (!hostelName || !hostelName.trim()) {
+        return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
+      }
+
+      // Room delivery charge tiers — same logic as /api/payment/create-order
+      const totalCartItems = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
+      const isGirlsHostel = hostelType === 'girls';
+      if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
+      else if (totalCartItems <= 4) serverRoomDeliveryCharge = 30;
+      else if (totalCartItems <= 6) serverRoomDeliveryCharge = 55;
+      else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
+      else                          serverRoomDeliveryCharge = 69;
+
+      // Eligibility check: at least one eligible online partner must exist
+      const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
+      const { data: eligiblePartners } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .eq('gender', requiredPartnerGender)
+        .limit(1);
+
+      if (!eligiblePartners || eligiblePartners.length === 0) {
+        const genderLabel = hostelType === 'girls' ? 'girl' : 'boy';
+        return res.status(503).json({
+          success: false,
+          message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
+          error_code: 'NO_ROOM_DELIVERY_PARTNER',
+          hostelType,
+        });
+      }
+    }
+
+    // ── Fetch customer ───────────────────────────────────────────────────────
+    const { data: customer, error: custError } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', customerId)
+      .single();
+
+    if (custError || !customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found. Please log in again.' });
+    }
+
+    // ── Validate cart items and resolve server prices ────────────────────────
+    let serverCalculatedTotal = 0;
+    const verifiedItems = [];
+
+    for (const cartItem of cartItems) {
+      if (!cartItem.id || !cartItem.quantity || cartItem.quantity < 1) {
+        return res.status(400).json({ success: false, message: 'Invalid cart item. Please refresh your cart.' });
+      }
+
+      let productData = await getProductFromCatalog(
+        cartItem.id,
+        cartItem.productType || cartItem.type,
+        vendorId
+      );
+      if (!productData && cartItem.name) {
+        productData = await getProductByName(cartItem.name, vendorId);
+      }
+      if (!productData) {
+        return res.status(400).json({
+          success: false,
+          message: `Product "${cartItem.name || cartItem.id}" not found. Please refresh your cart.`,
+        });
+      }
+
+      const serverPrice = parseFloat(productData.price);
+      const quantity = parseInt(cartItem.quantity);
+      serverCalculatedTotal += serverPrice * quantity;
+      verifiedItems.push({
+        id: productData.id,
+        name: productData.name,
+        price: serverPrice,
+        quantity,
+        total: serverPrice * quantity,
+        productType: cartItem.productType || productData.type || 'fastfood',
+        type: cartItem.type || productData.type,
+        vendorId,
+      });
+    }
+
+    // ── In-stock check via menu_items ────────────────────────────────────────
+    const verifiedItemIds = verifiedItems.map(i => i.id).filter(Boolean);
+    if (verifiedItemIds.length > 0) {
+      const { data: dbMenuItems, error: menuLookupError } = await supabase
+        .from('menu_items')
+        .select('id, name, restaurant_id, in_stock')
+        .in('id', verifiedItemIds);
+
+      if (!menuLookupError && dbMenuItems && dbMenuItems.length > 0) {
+        const outOfStockItems = dbMenuItems
+          .filter(mi => mi.in_stock === false)
+          .map(mi => mi.name);
+        if (outOfStockItems.length > 0) {
+          return res.status(409).json({
+            success: false,
+            message: `Items unavailable: ${outOfStockItems.join(', ')}`,
+          });
+        }
+      }
+    }
+
+    // ── Coupon validation (server-side, identical to create-order) ───────────
+    let discountAmount = 0;
+    let appliedCoupon = null;
+
+    if (couponCode && couponCode.trim()) {
+      const { data: coupon, error: couponError } = await supabase
+        .from('coupons')
+        .select('*')
+        .eq('coupon_code', couponCode.trim().toUpperCase())
+        .eq('is_active', true)
+        .single();
+
+      if (!couponError && coupon) {
+        const now = new Date();
+        const startDate = coupon.start_date ? new Date(coupon.start_date) : null;
+        const endDate = coupon.end_date ? new Date(coupon.end_date) : null;
+        const isValidDate = (!startDate || now >= startDate) && (!endDate || now <= endDate);
+        const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
+
+        if (isValidDate && hasUsesLeft) {
+          const couponType = coupon.coupon_type || 'pack';
+          if (couponType === 'combo') {
+            const comboProductIds = (coupon.applicable_products || []).map(String);
+            const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
+            if (comboProductIds.length > 0 && !isNaN(fixedComboPrice)) {
+              const numCombos = Math.min(...comboProductIds.map(pid => {
+                const item = verifiedItems.find(i => String(i.id) === pid);
+                return item ? item.quantity : 0;
+              }));
+              if (numCombos > 0) {
+                const comboOriginalTotal = comboProductIds.reduce((sum, pid) => {
+                  const item = verifiedItems.find(i => String(i.id) === pid);
+                  return sum + (item ? item.price * numCombos : 0);
+                }, 0);
+                discountAmount = comboOriginalTotal - fixedComboPrice * numCombos;
+                appliedCoupon = { code: coupon.coupon_code, discountType: 'combo', discountValue: fixedComboPrice, discountAmount };
+              }
+            }
+          } else {
+            let eligibleTotal = serverCalculatedTotal;
+            if (coupon.applicable_products && coupon.applicable_products.length > 0) {
+              eligibleTotal = verifiedItems
+                .filter(item => coupon.applicable_products.includes(String(item.id)))
+                .reduce((sum, item) => sum + item.total, 0);
+            }
+            if (eligibleTotal > 0) {
+              if (coupon.discount_type === 'percentage') {
+                discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
+              } else {
+                discountAmount = Math.min(coupon.discount_value, eligibleTotal);
+              }
+              appliedCoupon = { code: coupon.coupon_code, discountType: coupon.discount_type, discountValue: coupon.discount_value, discountAmount };
+            }
+          }
+        }
+      }
+    }
+
+    // ── COD amount calculation (server-authoritative) ────────────────────────
+    // Normal delivery:  nivaCharge = 2% of foodOrderValue only (no delivery fee)
+    // Room delivery:    nivaCharge = serverRoomDeliveryCharge (tier-based) + 2%
+    //
+    // What customer pays the PARTNER (cash at door):
+    //   foodOrderValue = item total after coupon  ← stored as food_amount
+    //
+    // serverRoomDeliveryCharge is already 0 for normal delivery and tier-based
+    // for room delivery — calculated earlier in this endpoint.
+    const foodOrderValue = Math.max(serverCalculatedTotal - discountAmount, 0);
+    const codFee = Math.round(foodOrderValue * 0.02);
+    // nivaCharge = what NIVA collects (room delivery fee + 2% commission)
+    // For normal delivery: serverRoomDeliveryCharge = 0, so nivaCharge = codFee only
+    const nivaCharge = serverRoomDeliveryCharge + codFee;
+
+    console.log(`[FOODS-COD] deliveryType=${deliveryType} food=₹${foodOrderValue} roomFee=₹${serverRoomDeliveryCharge} codFee=₹${codFee} nivaCharge=₹${nivaCharge} partnerCollects=₹${foodOrderValue}`);
+
+    if (foodOrderValue <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid order amount.' });
+    }
+
+    // ── Resolve restaurant from items ────────────────────────────────────────
+    const { restaurantId: resolvedRestaurantId, error: restaurantError } =
+      await resolveRestaurantFromItems(verifiedItems);
+    if (restaurantError) {
+      return res.status(400).json({ success: false, message: restaurantError });
+    }
+
+    // Resolve vendor name from restaurants table (for order record)
+    let resolvedVendorName = null;
+    if (resolvedRestaurantId) {
+      const { data: restRow } = await supabase
+        .from('restaurants')
+        .select('name')
+        .eq('id', resolvedRestaurantId)
+        .maybeSingle();
+      resolvedVendorName = restRow?.name || null;
+    }
+
+    // ── Duplicate order guard ────────────────────────────────────────────────
+    // Prevent double-submission within a 60-second window.
+    const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
+    const { data: recentDuplicate } = await supabase
+      .from('orders')
+      .select('id')
+      .eq('customer_id', customerId)
+      .eq('payment_method', 'cod')
+      .gte('placed_at', sixtySecondsAgo)
+      .limit(1);
+
+    if (recentDuplicate && recentDuplicate.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: 'A COD order was just placed. Please wait before placing another.',
+        error_code: 'DUPLICATE_ORDER',
+      });
+    }
+
+    // ── Determine delivery type / hostel info ────────────────────────────────
+    const resolvedDeliveryType = deliveryType || 'normal';
+    const { status: resolvedStatus, deliveryType: finalDeliveryType } =
+      resolveOrderStatusAndDeliveryType(resolvedDeliveryType);
+
+    // ── Build order items array ──────────────────────────────────────────────
+    const orderItems = verifiedItems.map(item => ({
+      id: item.id,
+      name: item.name,
+      price: item.price,
+      quantity: item.quantity,
+      total: item.total,
+      type: item.type || item.productType || 'fastfood',
+    }));
+
+    // ── Insert COD order into orders table ───────────────────────────────────
+    // Field mapping for COD:
+    //   total_amount = nivaCharge (room delivery fee + 2% codFee) — what NIVA collects
+    //                  For normal delivery: nivaCharge = codFee only (no room fee)
+    //   food_amount  = foodOrderValue — what the PARTNER collects from the customer
+    //   cod_tax      = codFee — the 2% commission component (for analytics breakdown)
+    //
+    // Partner app [id].tsx: payment_method === 'cod' → shows food_amount as "Collect (COD)"
+    // Admin restaurant stats: revenue = food_amount (excludes NIVA's delivery+commission)
+    const orderRecord = {
+      customer_id: customerId,
+      customer_name: customer.name || '',
+      customer_email: customer.email || '',
+      customer_phone: customer.phone || '',
+      customer_college: customer.college || '',
+      items: JSON.stringify(orderItems),
+      // total_amount = nivaCharge (what NIVA receives — delivery fee + 2%)
+      total_amount: nivaCharge,
+      status: resolvedStatus || 'placed',
+      placed_at: new Date().toISOString(),
+      payment_method: 'cod',
+      delivery_slot: deliveryMode === 'instant' ? 'Instant Delivery' : (deliverySlot || 'Instant Delivery'),
+      delivery_date: deliveryDate || new Date().toISOString().split('T')[0],
+      delivery_mode: deliveryMode || 'instant',
+      delivery_type: finalDeliveryType || resolvedDeliveryType,
+      hostel_type: resolvedDeliveryType === 'room' ? hostelType : null,
+      hostel_name: resolvedDeliveryType === 'room' ? (hostelName || null) : null,
+      room_number: (resolvedDeliveryType === 'room' && hostelType === 'boys') ? (roomNumber || null) : null,
+      room_delivery_charge: serverRoomDeliveryCharge,
+      restaurant_id: resolvedRestaurantId || null,
+      vendor_name: resolvedVendorName || null,
+      // food_amount = foodOrderValue — the cash the partner collects from the customer
+      food_amount: foodOrderValue,
+      // cod_tax = 2% commission component (already inside total_amount; stored separately for analytics)
+      cod_tax: codFee,
+      penalty_fee: 0,
+      partner_amount: 0,
+      vendor_amount: 0,
+      maintenance_amount: 0,
+      gate_confirmation: false,
+      is_subscription: false,
+      delivery_dates: '[]',
+    };
+
+    const { data: savedOrder, error: orderError } = await supabase
+      .from('orders')
+      .insert([orderRecord])
+      .select()
+      .single();
+
+    if (orderError) {
+      console.error('[FOODS-COD] Order insert error:', orderError.message, '|', orderError.details);
+      return res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+    }
+
+    console.log(`[FOODS-COD] Order created: ${savedOrder.id} | food=₹${foodOrderValue} codFee=₹${codFee} nivaCharge=₹${nivaCharge} partnerCollects=₹${foodOrderValue}`);
+
+    // ── Increment coupon usage counter ───────────────────────────────────────
+    if (appliedCoupon) {
+      supabase
+        .from('coupons')
+        .select('times_used')
+        .eq('coupon_code', appliedCoupon.code)
+        .single()
+        .then(({ data: couponRow }) => {
+          if (couponRow) {
+            return supabase
+              .from('coupons')
+              .update({ times_used: (couponRow.times_used || 0) + 1 })
+              .eq('coupon_code', appliedCoupon.code);
+          }
+        })
+        .catch(err => console.error('[FOODS-COD] Coupon increment failed (non-fatal):', err.message));
+    }
+
+    // ── Send customer confirmation email (non-blocking) ──────────────────────
+    // Uses same 'orderPlaced' template; payment_method = 'cod' so no fake
+    // "payment success" email is sent — existing email service handles this correctly.
+    sendEmailsToAll('orderPlaced', {
+      orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
+      customer_name: savedOrder.customer_name || 'Customer',
+      customer_email: savedOrder.customer_email || '',
+      customer_phone: savedOrder.customer_phone || '',
+      customer_college: savedOrder.customer_college || '',
+      // Show the food order value (what customer pays partner) in the confirmation email
+      total_amount: foodOrderValue,
+      items: orderItems,
+      payment_method: 'cod',
+    }).catch(err => {
+      console.error('[FOODS-COD] Customer email failed (non-fatal):', err.message);
+    });
+
+    // ── Notify restaurant + eligible partners via existing NIVA Foods notifier ─
+    // notifyNivaFoodsOrderPlaced fires because savedOrder.restaurant_id is set.
+    // This is EXACTLY the same notifier used by prepaid NIVA Foods orders.
+    // Partner app receives the FCM push and shows the order with COD tag.
+    await notifyNivaFoodsOrderPlaced(savedOrder).catch(err => {
+      console.error('[FOODS-COD] notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
+    });
+
+    return res.json({ success: true, orderId: savedOrder.id });
+
+  } catch (error) {
+    console.error('[FOODS-COD] Unexpected error:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+  }
+});

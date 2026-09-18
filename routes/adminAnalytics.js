@@ -172,7 +172,7 @@ router.get('/college-stats', async (req, res) => {
 router.get('/restaurant-stats', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { restaurantId } = req.query;
+    const { restaurantId, days } = req.query;
 
     const { data: restaurants, error: restErr } = await supabase
       .from('restaurants')
@@ -180,9 +180,20 @@ router.get('/restaurant-stats', async (req, res) => {
 
     if (restErr) throw restErr;
 
-    let ordersQuery = supabase.from('orders').select('id, total_amount, status, restaurant_id, created_at, delivered_at');
-    if (restaurantId) ordersQuery = ordersQuery.eq('restaurant_id', restaurantId);
-    else ordersQuery = ordersQuery.not('restaurant_id', 'is', null);
+    // Build orders query — include food_amount and cod_tax so we can compute
+    // restaurant revenue as food value only (excluding NIVA's delivery fee + 2% commission)
+    let ordersQuery = supabase.from('orders').select('id, total_amount, food_amount, cod_tax, payment_method, status, restaurant_id, items, created_at, delivered_at');
+    if (restaurantId) {
+      ordersQuery = ordersQuery.eq('restaurant_id', restaurantId);
+    } else {
+      ordersQuery = ordersQuery.not('restaurant_id', 'is', null);
+    }
+    // Date range filter — mirrors the dateRange selector in the admin UI
+    if (days && parseInt(days) > 0) {
+      const fromDate = new Date();
+      fromDate.setDate(fromDate.getDate() - parseInt(days));
+      ordersQuery = ordersQuery.gte('created_at', fromDate.toISOString());
+    }
 
     const { data: orders, error: ordErr } = await ordersQuery;
     if (ordErr) throw ordErr;
@@ -190,20 +201,46 @@ router.get('/restaurant-stats', async (req, res) => {
     // Group by restaurant
     const stats = {};
     (restaurants || []).forEach(r => {
-      stats[r.id] = { id: r.id, name: r.name, cuisine: r.cuisine, location: r.location, isActive: r.is_active, orders: 0, revenue: 0, delivered: 0, cancelled: 0, avgOrderValue: 0 };
+      stats[r.id] = {
+        id: r.id, name: r.name, cuisine: r.cuisine, location: r.location,
+        isActive: r.is_active, orders: 0, revenue: 0, delivered: 0,
+        cancelled: 0, avgOrderValue: 0, totalPackets: 0,
+      };
     });
 
     (orders || []).forEach(o => {
       if (!o.restaurant_id || !stats[o.restaurant_id]) return;
-      stats[o.restaurant_id].orders++;
-      stats[o.restaurant_id].revenue += parseFloat(o.total_amount) || 0;
-      if (o.status === 'delivered') stats[o.restaurant_id].delivered++;
-      if (o.status === 'cancelled') stats[o.restaurant_id].cancelled++;
+      const s = stats[o.restaurant_id];
+      s.orders++;
+
+      // Revenue = food order value only (what the restaurant earns)
+      // For COD orders: food_amount is the food value; total_amount is only NIVA's charge.
+      // For Prepaid: food_amount is 0 (not used); total_amount is the full order amount
+      //             (food + GST + room delivery). Use total_amount for prepaid.
+      if (o.payment_method === 'cod') {
+        // food_amount holds the restaurant's food value — exclude NIVA's delivery+2%
+        s.revenue += parseFloat(o.food_amount) || 0;
+      } else {
+        // Prepaid: total_amount is the full order amount (includes GST etc.)
+        // Subtract cod_tax if somehow set, just in case (should be 0 for prepaid)
+        const codTaxAmt = parseFloat(o.cod_tax) || 0;
+        s.revenue += Math.max(0, (parseFloat(o.total_amount) || 0) - codTaxAmt);
+      }
+
+      if (o.status === 'delivered') s.delivered++;
+      if (o.status === 'cancelled') s.cancelled++;
+
+      // Count total item quantities as "packets" — number of individual items ordered
+      try {
+        const items = typeof o.items === 'string' ? JSON.parse(o.items) : (o.items || []);
+        s.totalPackets += items.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
+      } catch { /* ignore parse errors */ }
     });
 
     Object.values(stats).forEach(s => {
       s.avgOrderValue = s.orders > 0 ? Number((s.revenue / s.orders).toFixed(2)) : 0;
       s.revenue = Number(s.revenue.toFixed(2));
+      s.totalPackets = s.totalPackets;
     });
 
     const result = Object.values(stats).sort((a, b) => b.revenue - a.revenue);

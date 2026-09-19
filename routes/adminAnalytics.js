@@ -215,16 +215,25 @@ router.get('/restaurant-stats', async (req, res) => {
 
       // Revenue = food order value only (what the restaurant earns)
       // For COD orders: food_amount is the food value; total_amount is only NIVA's charge.
-      // For Prepaid: food_amount is 0 (not used); total_amount is the full order amount
-      //             (food + GST + room delivery). Use total_amount for prepaid.
+      // For Prepaid: food_amount is now stored correctly for new orders.
+      //   For older prepaid orders where food_amount = 0, derive it:
+      //   total_amount = food + room_delivery_charge + 2% GST → food = (total - del) / 1.02
       if (o.payment_method === 'cod') {
         // food_amount holds the restaurant's food value — exclude NIVA's delivery+2%
         s.revenue += parseFloat(o.food_amount) || 0;
       } else {
-        // Prepaid: total_amount is the full order amount (includes GST etc.)
-        // Subtract cod_tax if somehow set, just in case (should be 0 for prepaid)
-        const codTaxAmt = parseFloat(o.cod_tax) || 0;
-        s.revenue += Math.max(0, (parseFloat(o.total_amount) || 0) - codTaxAmt);
+        const foodAmt = parseFloat(o.food_amount);
+        if (foodAmt > 0) {
+          // New orders: food_amount is set correctly
+          s.revenue += foodAmt;
+        } else {
+          // Older prepaid orders: derive food from total_amount by removing delivery fee + 2% GST
+          const tot = parseFloat(o.total_amount) || 0;
+          const del = parseFloat(o.room_delivery_charge) || 0;
+          const tax = parseFloat(o.cod_tax) || 0;
+          const afterDel = tot - del - tax;
+          s.revenue += Math.max(0, Math.round((afterDel / 1.02) * 100) / 100);
+        }
       }
 
       if (o.status === 'delivered') s.delivered++;
@@ -558,7 +567,7 @@ router.get('/settlements', async (req, res) => {
 router.get('/orders-search', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { q, status, deliveryType, restaurantId, partnerId, dateFilter, limit = 100, offset = 0 } = req.query;
+    const { q, status, deliveryType, restaurantId, partnerId, dateFilter, paymentMethod, limit = 100, offset = 0 } = req.query;
 
     let query = supabase
       .from('orders')
@@ -581,6 +590,18 @@ router.get('/orders-search', async (req, res) => {
     // Partner filter — filter by assigned_partner_id
     if (partnerId && partnerId !== 'all') {
       query = query.eq('assigned_partner_id', partnerId);
+    }
+
+    // Payment method filter — 'cod' or 'razorpay' (prepaid)
+    // Uses the authoritative orders.payment_method column stored at order creation.
+    if (paymentMethod && paymentMethod !== 'all') {
+      if (paymentMethod === 'cod') {
+        query = query.eq('payment_method', 'cod');
+      } else if (paymentMethod === 'prepaid') {
+        // Prepaid = any payment_method that is NOT 'cod'
+        // (covers 'razorpay' and any future prepaid methods)
+        query = query.neq('payment_method', 'cod');
+      }
     }
 
     // Date filter — uses IST (UTC+5:30) timezone for day boundaries
@@ -645,6 +666,21 @@ router.get('/orders-search', async (req, res) => {
       });
     }
 
+    // ─── Per-order total_quantity ────────────────────────────────────────────
+    // Compute total item quantity (SUM of all item.quantity values) from the
+    // items JSON stored on each order. This avoids N+1 queries — all item data
+    // is already embedded in the orders rows returned above.
+    enrichedOrders.forEach(order => {
+      try {
+        const items = order.items
+          ? (Array.isArray(order.items) ? order.items : JSON.parse(order.items))
+          : [];
+        order.total_quantity = items.reduce((sum, item) => sum + (parseInt(item.quantity, 10) || 1), 0);
+      } catch {
+        order.total_quantity = 0;
+      }
+    });
+
     // ─── Settlement Summary ───────────────────────────────────────────────
     // Compute summary from the filtered orders set.
     // Valid orders = all non-cancelled, non-failed statuses once a payment is confirmed.
@@ -657,21 +693,34 @@ router.get('/orders-search', async (req, res) => {
     const totalOrders    = validOrders.length;
     // Product/food value only — excludes delivery fee and tax
     const productTotal   = validOrders.reduce((s, o) => {
-      // food_amount is the product-only value. For orders that don't have it set,
-      // fall back to total_amount minus delivery charges.
+      // food_amount is the product-only value (set correctly for all new orders).
+      // For older prepaid orders where food_amount was not stored (= 0), derive it:
+      //   total_amount = food + room_delivery_charge + 2% GST
+      //   food = (total_amount - room_delivery_charge) / 1.02
+      // For COD orders: food_amount is always set correctly; total_amount is only the advance.
       const food = parseFloat(o.food_amount);
       if (food > 0) return s + food;
       const tot = parseFloat(o.total_amount) || 0;
       const del = parseFloat(o.room_delivery_charge) || 0;
       const tax = parseFloat(o.cod_tax) || 0;
+      if (o.payment_method === 'razorpay' || o.payment_method !== 'cod') {
+        // Prepaid: total_amount includes 2% GST. Remove delivery fee then un-apply 2%.
+        // Math: food = (tot - del) / 1.02  rounded to 2dp.
+        const afterDel = tot - del - tax;
+        return s + Math.max(0, Math.round((afterDel / 1.02) * 100) / 100);
+      }
       return s + Math.max(0, tot - del - tax);
     }, 0);
     const orderTotal     = validOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0);
     const deliveryTotal  = validOrders.reduce((s, o) => s + (parseFloat(o.room_delivery_charge) || 0), 0);
     const codTaxTotal    = validOrders.reduce((s, o) => s + (parseFloat(o.cod_tax) || 0), 0);
+    // Total quantity (sum of all item quantities) across valid orders in the current filter.
+    // order.total_quantity was already computed per-order above from the items JSON.
+    const totalQuantity  = validOrders.reduce((s, o) => s + (o.total_quantity || 0), 0);
 
     const summary = {
       totalOrders,
+      totalQuantity,                                        // total item units across all valid orders
       productTotal:     Number(productTotal.toFixed(2)),   // food/product value only
       orderTotal:       Number(orderTotal.toFixed(2)),      // total paid by customer (food + delivery + tax)
       deliveryFeeTotal: Number(deliveryTotal.toFixed(2)),

@@ -2852,6 +2852,16 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
 
     if (existingOrder) {
       console.log('[VERIFY-COD-ADVANCE] Duplicate callback — order already exists:', existingOrder.id);
+      // The Razorpay webhook (source of truth) most likely created this order
+      // already. On serverless (Vercel) the webhook's own FCM push is unreliable
+      // because the instance freezes right after responding. This verify call is
+      // the reliable, client-driven path, so re-fire the new-order push here —
+      // exactly like the prepaid /api/payment/verify "order already exists" branch.
+      // Client-side alerting is idempotent per orderId, so a duplicate push
+      // never causes a double siren.
+      await notifyNivaFoodsOrderPlaced(existingOrder).catch(err =>
+        console.error('[VERIFY-COD-ADVANCE] duplicate-path re-push failed (non-fatal):', err.message)
+      );
       return res.json({
         success: true,
         message: 'Payment already verified',
@@ -2933,6 +2943,14 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
         .select('*')
         .eq('payment_id', razorpay_payment_id)
         .maybeSingle();
+      // Same reliability guarantee as the Step 2 duplicate branch: re-fire the
+      // client-driven new-order push so the Restaurant/Partner siren rings in the
+      // background even if the webhook created this order. Idempotent per orderId.
+      if (full) {
+        await notifyNivaFoodsOrderPlaced(full).catch(err =>
+          console.error('[VERIFY-COD-ADVANCE] race-path re-push failed (non-fatal):', err.message)
+        );
+      }
       return res.json({
         success: true,
         message: 'Payment already verified',

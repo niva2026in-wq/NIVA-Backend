@@ -342,7 +342,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
         delivery_type: deliveryType || 'normal',
         hostel_type: deliveryType === 'room' ? hostelType : null,
         hostel_name: deliveryType === 'room' ? hostelName : null,
-        room_number: deliveryType === 'room' && hostelType === 'boys' ? roomNumber : null,
+        room_number: deliveryType === 'room' ? (roomNumber || null) : null,
         room_delivery_charge: serverRoomDeliveryCharge,
         restaurant_id: resolvedRestaurantId || null,
         vendor_name: resolvedVendorName,
@@ -652,9 +652,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       delivery_type: finalDeliveryType || resolvedDeliveryType,
       hostel_type: resolvedDeliveryType === 'room' ? pending.hostel_type : null,
       hostel_name: resolvedDeliveryType === 'room' ? (pending.hostel_name || null) : null,
-      room_number: (resolvedDeliveryType === 'room' && pending.hostel_type === 'boys')
-        ? (pending.room_number || null)
-        : null,
+      room_number: resolvedDeliveryType === 'room' ? (pending.room_number || null) : null,
       room_delivery_charge: serverRoomDeliveryCharge,
       restaurant_id: pending.restaurant_id || null,
       order_number: orderNumber,

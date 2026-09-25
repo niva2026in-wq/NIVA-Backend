@@ -4157,18 +4157,12 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       // Clean up the joined object from the response
       const { restaurants, ...orderWithoutJoin } = order;
 
-      // ── SECURITY: Partner Phone Privacy ───────────────────────────────
-      // For NIVA Foods Room Delivery orders, the partner's phone number MUST NOT
-      // be sent to the customer until the QR handover has been verified by the backend.
-      // This is enforced server-side — not via CSS or frontend hiding.
-      // Before QR verification: partner_phone is stripped from the response.
-      // After QR verification: partner_phone is included as normal.
-      const isNivaFoodsRoom =
-        order.delivery_type === 'room' && !!order.restaurant_id;
-      let safePartnerPhone = order.partner_phone;
-      if (isNivaFoodsRoom && !order.qr_handover_verified) {
-        safePartnerPhone = null; // withhold until QR handover is confirmed
-      }
+      // ── Partner Phone Visibility ──────────────────────────────────────
+      // The delivery partner's phone number is exposed to the customer as soon
+      // as a partner is ASSIGNED to the order (partner_phone is only ever set
+      // by the atomic accept/claim handler). The customer can then reach the
+      // partner directly for tracking and coordination. No QR-handover gate.
+      const safePartnerPhone = order.partner_phone || null;
 
       return {
         ...orderWithoutJoin,

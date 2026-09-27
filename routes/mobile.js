@@ -26,7 +26,7 @@ const router = express.Router();
 // installed the latest APK, instead of nagging forever.
 const APP_VERSIONS = {
   restaurant: {
-    currentVersion: '1.0.2',
+    currentVersion: '1.0.3',
     minVersion:     '1.0.0',
     downloadUrl:    'https://www.niva2026.in/download/NIVA-Restaurant.apk',
   },

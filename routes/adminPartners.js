@@ -461,6 +461,131 @@ router.get('/:id/settlement', async (req, res) => {
   }
 });
 
+// ─── GET /:id/cod-orders ─────────────────────────────────────────────────────
+/**
+ * COD orders assigned to a specific delivery partner.
+ *
+ * Scoped strictly by orders.assigned_partner_id = :id AND payment_method='cod'
+ * so another partner's orders can never leak in. Returns the FOOD AMOUNT ONLY
+ * per order (product/item subtotal) — never taxes, delivery fees, the COD
+ * advance, or any commission — plus the total item quantity.
+ *
+ * Count scope: all COD orders ever assigned to the partner by default. An
+ * optional ?days=N (or ?dateFrom/?dateTo) narrows the window; when a window is
+ * supplied the returned list, count and totals all reflect the same filter.
+ */
+router.get('/:id/cod-orders', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const supabase = getSupabase();
+    const { days, dateFrom, dateTo } = req.query;
+
+    // Verify the partner exists (and surface their name for the UI).
+    const { data: partner } = await supabase
+      .from('partners')
+      .select('id, name, phone, gender')
+      .eq('id', id)
+      .maybeSingle();
+    if (!partner) return res.status(404).json({ success: false, message: 'Partner not found' });
+
+    let query = supabase
+      .from('orders')
+      .select(
+        'id, order_number, customer_name, customer_phone, items, ' +
+        'food_amount, total_amount, room_delivery_charge, cod_tax, cod_advance, ' +
+        'payment_method, status, delivery_type, restaurant_id, vendor_name, ' +
+        'created_at, order_date, delivered_at'
+      )
+      .eq('assigned_partner_id', id)
+      .eq('payment_method', 'cod')
+      .order('created_at', { ascending: false });
+
+    // Optional date window (IST day boundaries).
+    const IST = 5.5 * 60 * 60 * 1000;
+    if (dateFrom || dateTo) {
+      if (dateFrom) query = query.gte('created_at', dateFrom);
+      if (dateTo) query = query.lte('created_at', dateTo);
+    } else if (days && parseInt(days, 10) > 0) {
+      const nowIst = new Date(Date.now() + IST);
+      const start = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate()) - IST - (parseInt(days, 10) - 1) * 86400000);
+      query = query.gte('created_at', start.toISOString());
+    }
+
+    const { data: rawOrders, error } = await query;
+    if (error) throw error;
+
+    // Food amount ONLY — product/item subtotal. For COD, food_amount holds the
+    // true food value; derive it defensively for any legacy row where it is 0.
+    const foodValueOf = (o) => {
+      const food = parseFloat(o.food_amount);
+      if (food > 0) return food;
+      const tot = parseFloat(o.total_amount) || 0;
+      const del = parseFloat(o.room_delivery_charge) || 0;
+      const adv = parseFloat(o.cod_tax) || parseFloat(o.cod_advance) || 0;
+      return Math.max(0, tot - del - adv);
+    };
+
+    // Enrich restaurant name (owner_phone/location not needed here).
+    const restaurantIds = [...new Set((rawOrders || []).filter(o => o.restaurant_id).map(o => o.restaurant_id))];
+    const restMap = {};
+    if (restaurantIds.length > 0) {
+      const { data: rests } = await supabase.from('restaurants').select('id, name').in('id', restaurantIds);
+      (rests || []).forEach(r => { restMap[r.id] = r.name; });
+    }
+
+    // De-dupe defensively by order id (one row per order; guards against any
+    // accidental duplication) so counts/totals are never inflated.
+    const seen = new Set();
+    const orders = [];
+    let totalFoodAmount = 0;
+    let totalQuantity = 0;
+
+    for (const o of (rawOrders || [])) {
+      if (seen.has(o.id)) continue;
+      seen.add(o.id);
+
+      let qty = 0;
+      try {
+        const items = o.items ? (Array.isArray(o.items) ? o.items : JSON.parse(o.items)) : [];
+        qty = items.reduce((s, it) => s + (parseInt(it.quantity, 10) || 1), 0);
+      } catch { qty = 0; }
+
+      const foodAmount = Number(foodValueOf(o).toFixed(2));
+      totalFoodAmount += foodAmount;
+      totalQuantity += qty;
+
+      orders.push({
+        id: o.id,
+        orderNumber: o.order_number,
+        customerName: o.customer_name,
+        customerPhone: o.customer_phone,
+        restaurantName: o.restaurant_id ? (restMap[o.restaurant_id] || o.vendor_name || null) : (o.vendor_name || 'NIVA Deliveries'),
+        deliveryType: o.delivery_type || 'normal',
+        foodAmount,          // FOOD ONLY — excludes tax, delivery, COD advance, commission
+        totalQuantity: qty,
+        codAdvancePaid: Number((parseFloat(o.cod_advance) || parseFloat(o.cod_tax) || 0).toFixed(2)),
+        status: o.status,
+        createdAt: o.created_at,
+        deliveredAt: o.delivered_at,
+      });
+    }
+
+    return res.json({
+      success: true,
+      partner,
+      summary: {
+        totalCodOrders: orders.length,                       // distinct COD order count
+        totalFoodAmount: Number(totalFoodAmount.toFixed(2)), // Σ food-only subtotals
+        totalQuantity,                                       // Σ item quantities
+      },
+      orders,
+    });
+  } catch (err) {
+    console.error('[ADMIN/PARTNERS] GET /:id/cod-orders error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch partner COD orders' });
+  }
+});
+
 // ─── DELETE /:id (safe delete — sets active=false, never hard-deletes) ──────
 /**
  * Soft-deletes a partner by setting active=false and is_online=false.

@@ -45,29 +45,96 @@ function resolveEarning(partnerAmountRaw, packets) {
   return calcPartnerEarning(packets);
 }
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // +05:30
+
+/**
+ * Resolve an inclusive [fromISO, toISO] window from query params.
+ * Supports ?days=N (last N days, IST-anchored) OR explicit ?dateFrom/?dateTo.
+ * Returns { fromISO, toISO } where either may be null (no bound).
+ */
+function resolveDateRange({ days, dateFrom, dateTo }) {
+  if (dateFrom || dateTo) {
+    return { fromISO: dateFrom || null, toISO: dateTo || null };
+  }
+  const n = parseInt(days, 10);
+  if (Number.isFinite(n) && n > 0) {
+    // Start of the day N-1 days ago in IST, through now.
+    const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+    const y = nowIst.getUTCFullYear();
+    const m = nowIst.getUTCMonth();
+    const d = nowIst.getUTCDate();
+    const startIstMidnightUtc = new Date(Date.UTC(y, m, d) - IST_OFFSET_MS - (n - 1) * 86400000);
+    return { fromISO: startIstMidnightUtc.toISOString(), toISO: null };
+  }
+  return { fromISO: null, toISO: null };
+}
+
+/**
+ * Page through all rows for a Supabase query builder factory to avoid the
+ * default 1000-row cap silently truncating analytics aggregates at scale.
+ * `makeQuery(from, to)` must return a range-bounded query.
+ */
+async function fetchAllRows(makeQuery, pageSize = 1000, maxRows = 200000) {
+  let all = [];
+  let from = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await makeQuery(from, to);
+    if (error) throw error;
+    const batch = data || [];
+    all = all.concat(batch);
+    if (batch.length < pageSize || all.length >= maxRows) break;
+    from += pageSize;
+  }
+  return all;
+}
+
+const { CANCELLED_STATUSES, orderFoodValue, computeRevenue } = require('../lib/analyticsRevenue');
+
 // ─── GET /overview ──────────────────────────────────────────────────────────
 router.get('/overview', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { dateFrom, dateTo } = req.query;
+    const { fromISO, toISO } = resolveDateRange(req.query);
 
-    let ordersQuery = supabase.from('orders').select('id, total_amount, status, delivery_type, delivery_mode, restaurant_id, created_at, delivered_at', { count: 'exact' });
-    if (dateFrom) ordersQuery = ordersQuery.gte('created_at', dateFrom);
-    if (dateTo) ordersQuery = ordersQuery.lte('created_at', dateTo);
+    // Fetch ALL matching orders (paginated) with the columns needed to compute
+    // a correct revenue figure. We page to avoid the 1000-row default cap that
+    // would otherwise silently understate totals.
+    const selectCols = 'id, total_amount, food_amount, room_delivery_charge, cod_tax, payment_method, status, delivery_type, delivery_mode, restaurant_id, created_at, delivered_at';
+    const orders = await fetchAllRows((from, to) => {
+      let qb = supabase.from('orders').select(selectCols).order('created_at', { ascending: false }).range(from, to);
+      if (fromISO) qb = qb.gte('created_at', fromISO);
+      if (toISO) qb = qb.lte('created_at', toISO);
+      return qb;
+    });
 
-    const [ordersResult, customersResult, restaurantsResult, partnersResult] = await Promise.all([
-      ordersQuery,
-      supabase.from('customers').select('id', { count: 'exact' }),
-      supabase.from('restaurants').select('id', { count: 'exact' }).eq('is_active', true),
-      supabase.from('partners').select('id', { count: 'exact' }).eq('active', true),
+    const [customersResult, restaurantsResult, partnersResult] = await Promise.all([
+      supabase.from('customers').select('id', { count: 'exact', head: true }),
+      supabase.from('restaurants').select('id', { count: 'exact', head: true }).eq('is_active', true),
+      supabase.from('partners').select('id', { count: 'exact', head: true }).eq('active', true),
     ]);
 
-    const orders = ordersResult.data || [];
-    const totalRevenue = orders.reduce((sum, o) => sum + (parseFloat(o.total_amount) || 0), 0);
     const deliveredOrders = orders.filter(o => o.status === 'delivered');
-    const cancelledOrders = orders.filter(o => o.status === 'cancelled');
+    const cancelledOrders = orders.filter(o => CANCELLED_STATUSES.has(o.status));
     const nivaFoodsOrders = orders.filter(o => !!o.restaurant_id);
     const nivaDeliveriesOrders = orders.filter(o => !o.restaurant_id);
+
+    // ── Revenue definition (documented) ──────────────────────────────────────
+    // Total Revenue = Gross transaction value flowing through NIVA for every
+    // NON-CANCELLED order = Σ(food value) + Σ(delivery fees).
+    //
+    // This is the defensible, consistent definition because the raw
+    // `total_amount` column means different things for prepaid (full bill) vs
+    // COD (only the small online advance), so summing it understates COD orders.
+    // We instead use the food value (via orderFoodValue) + the room delivery fee.
+    const valid = orders.filter(o => !CANCELLED_STATUSES.has(o.status));
+    const sumRevenue = (list) => list.reduce((s, o) =>
+      s + orderFoodValue(o) + (parseFloat(o.room_delivery_charge) || 0), 0);
+
+    const grossFoodValue = valid.reduce((s, o) => s + orderFoodValue(o), 0);
+    const deliveryRevenue = valid.reduce((s, o) => s + (parseFloat(o.room_delivery_charge) || 0), 0);
+    const totalRevenue = grossFoodValue + deliveryRevenue;
 
     return res.json({
       success: true,
@@ -77,13 +144,15 @@ router.get('/overview', async (req, res) => {
         totalPartners: partnersResult.count || 0,
         totalOrders: orders.length,
         totalRevenue: Number(totalRevenue.toFixed(2)),
+        grossFoodValue: Number(grossFoodValue.toFixed(2)),
+        deliveryRevenue: Number(deliveryRevenue.toFixed(2)),
         totalDelivered: deliveredOrders.length,
         totalCancelled: cancelledOrders.length,
         totalPending: orders.length - deliveredOrders.length - cancelledOrders.length,
         nivaFoodsOrders: nivaFoodsOrders.length,
         nivaDeliveriesOrders: nivaDeliveriesOrders.length,
-        nivaFoodsRevenue: Number(nivaFoodsOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0).toFixed(2)),
-        nivaDeliveriesRevenue: Number(nivaDeliveriesOrders.reduce((s, o) => s + (parseFloat(o.total_amount) || 0), 0).toFixed(2)),
+        nivaFoodsRevenue: Number(sumRevenue(nivaFoodsOrders.filter(o => !CANCELLED_STATUSES.has(o.status))).toFixed(2)),
+        nivaDeliveriesRevenue: Number(sumRevenue(nivaDeliveriesOrders.filter(o => !CANCELLED_STATUSES.has(o.status))).toFixed(2)),
       }
     });
   } catch (err) {
@@ -92,35 +161,127 @@ router.get('/overview', async (req, res) => {
   }
 });
 
+// ─── GET /delivery-comparison ───────────────────────────────────────────────
+// Room Delivery vs Normal Delivery for NIVA FOODS orders (restaurant_id set),
+// plus NIVA Deliveries shown separately so the services are not conflated.
+// Powers the Room vs Normal chart section. Date-scoped via ?days / ?dateFrom/To.
+router.get('/delivery-comparison', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { fromISO, toISO } = resolveDateRange(req.query);
+
+    const selectCols = 'id, total_amount, food_amount, room_delivery_charge, cod_tax, payment_method, status, delivery_type, restaurant_id, created_at';
+    const orders = await fetchAllRows((from, to) => {
+      let qb = supabase.from('orders').select(selectCols).order('created_at', { ascending: false }).range(from, to);
+      if (fromISO) qb = qb.gte('created_at', fromISO);
+      if (toISO) qb = qb.lte('created_at', toISO);
+      return qb;
+    });
+
+    const blank = () => ({ orders: 0, delivered: 0, cancelled: 0, cod: 0, prepaid: 0, foodValue: 0, deliveryFee: 0 });
+    const foodsRoom = blank();
+    const foodsNormal = blank();
+    const nivaDeliveries = blank();
+
+    for (const o of orders) {
+      const isCancelled = CANCELLED_STATUSES.has(o.status);
+      let bucket;
+      if (!o.restaurant_id) bucket = nivaDeliveries;                        // NIVA Deliveries service
+      else if (o.delivery_type === 'room') bucket = foodsRoom;              // NIVA Foods — Room
+      else bucket = foodsNormal;                                           // NIVA Foods — Normal
+
+      bucket.orders += 1;
+      if (o.status === 'delivered') bucket.delivered += 1;
+      if (isCancelled) { bucket.cancelled += 1; continue; }
+      if (o.payment_method === 'cod') bucket.cod += 1; else bucket.prepaid += 1;
+      bucket.foodValue += orderFoodValue(o);
+      bucket.deliveryFee += parseFloat(o.room_delivery_charge) || 0;
+    }
+
+    const round = (b) => ({ ...b, foodValue: Number(b.foodValue.toFixed(2)), deliveryFee: Number(b.deliveryFee.toFixed(2)) });
+    const totalFoods = foodsRoom.orders + foodsNormal.orders;
+
+    return res.json({
+      success: true,
+      data: {
+        room: round(foodsRoom),
+        normal: round(foodsNormal),
+        nivaDeliveries: round(nivaDeliveries),
+        roomPct: totalFoods > 0 ? Number(((foodsRoom.orders / totalFoods) * 100).toFixed(1)) : 0,
+        normalPct: totalFoods > 0 ? Number(((foodsNormal.orders / totalFoods) * 100).toFixed(1)) : 0,
+      },
+    });
+  } catch (err) {
+    console.error('[Analytics] GET /delivery-comparison error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch delivery comparison' });
+  }
+});
+
+// ─── GET /delivery-comparison-by-date ───────────────────────────────────────
+// Time-series of Room vs Normal NIVA Foods order counts per day for the chart.
+router.get('/delivery-comparison-by-date', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { fromISO, toISO } = resolveDateRange(req.query.days ? req.query : { days: 30 });
+
+    const orders = await fetchAllRows((from, to) => {
+      let qb = supabase.from('orders')
+        .select('id, delivery_type, restaurant_id, status, created_at')
+        .order('created_at', { ascending: true }).range(from, to);
+      if (fromISO) qb = qb.gte('created_at', fromISO);
+      if (toISO) qb = qb.lte('created_at', toISO);
+      return qb;
+    });
+
+    const byDate = {};
+    for (const o of orders) {
+      if (!o.created_at) continue;
+      // Bucket by IST calendar day.
+      const istDay = new Date(new Date(o.created_at).getTime() + IST_OFFSET_MS).toISOString().split('T')[0];
+      if (!byDate[istDay]) byDate[istDay] = { date: istDay, room: 0, normal: 0 };
+      if (!o.restaurant_id) continue; // NIVA Deliveries excluded from Foods room/normal split
+      if (o.delivery_type === 'room') byDate[istDay].room += 1;
+      else byDate[istDay].normal += 1;
+    }
+
+    return res.json({ success: true, data: Object.values(byDate) });
+  } catch (err) {
+    console.error('[Analytics] GET /delivery-comparison-by-date error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch delivery comparison by date' });
+  }
+});
+
 // ─── GET /orders-by-date ────────────────────────────────────────────────────
 router.get('/orders-by-date', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { days = 30 } = req.query;
-    const fromDate = new Date();
-    fromDate.setDate(fromDate.getDate() - parseInt(days));
+    const { fromISO, toISO } = resolveDateRange(req.query.days || req.query.dateFrom ? req.query : { days: 30 });
 
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('id, total_amount, status, delivery_type, restaurant_id, created_at')
-      .gte('created_at', fromDate.toISOString())
-      .order('created_at', { ascending: true });
+    const orders = await fetchAllRows((from, to) => {
+      let qb = supabase.from('orders')
+        .select('id, total_amount, food_amount, room_delivery_charge, cod_tax, payment_method, status, delivery_type, restaurant_id, created_at')
+        .order('created_at', { ascending: true }).range(from, to);
+      if (fromISO) qb = qb.gte('created_at', fromISO);
+      if (toISO) qb = qb.lte('created_at', toISO);
+      return qb;
+    });
 
-    if (error) throw error;
-
-    // Group by date
+    // Group by IST calendar day. Revenue uses the SAME definition as /overview
+    // (food value + delivery fee for non-cancelled orders) so charts and cards agree.
     const byDate = {};
-    (orders || []).forEach(order => {
-      const date = order.created_at.split('T')[0];
+    orders.forEach(order => {
+      if (!order.created_at) return;
+      const date = new Date(new Date(order.created_at).getTime() + IST_OFFSET_MS).toISOString().split('T')[0];
       if (!byDate[date]) byDate[date] = { date, orders: 0, revenue: 0, delivered: 0, cancelled: 0, nivaFoods: 0, nivaDeliveries: 0 };
       byDate[date].orders++;
-      byDate[date].revenue += parseFloat(order.total_amount) || 0;
       if (order.status === 'delivered') byDate[date].delivered++;
-      if (order.status === 'cancelled') byDate[date].cancelled++;
+      if (CANCELLED_STATUSES.has(order.status)) byDate[date].cancelled++;
+      else byDate[date].revenue += orderFoodValue(order) + (parseFloat(order.room_delivery_charge) || 0);
       if (order.restaurant_id) byDate[date].nivaFoods++;
       else byDate[date].nivaDeliveries++;
     });
 
+    Object.values(byDate).forEach(d => { d.revenue = Number(d.revenue.toFixed(2)); });
     return res.json({ success: true, data: Object.values(byDate) });
   } catch (err) {
     console.error('[Analytics] GET /orders-by-date error:', err.message);
@@ -416,14 +577,15 @@ router.get('/restaurant-rankings', async (req, res) => {
 router.get('/comparison', async (req, res) => {
   try {
     const supabase = getSupabase();
-    const { days = 30 } = req.query;
-    const fromDate = new Date();
-    fromDate.setDate(fromDate.getDate() - parseInt(days));
+    // days=0 (or absent) → all-time; otherwise last N days (IST-anchored).
+    const { fromISO, toISO } = resolveDateRange(req.query.days !== undefined ? req.query : { days: 30 });
 
-    const { data: orders, error } = await supabase
+    let cmpQuery = supabase
       .from('orders')
-      .select('id, total_amount, status, restaurant_id, delivery_mode, created_at, delivered_at, taken_at')
-      .gte('created_at', fromDate.toISOString());
+      .select('id, total_amount, status, restaurant_id, delivery_mode, created_at, delivered_at, taken_at');
+    if (fromISO) cmpQuery = cmpQuery.gte('created_at', fromISO);
+    if (toISO) cmpQuery = cmpQuery.lte('created_at', toISO);
+    const { data: orders, error } = await cmpQuery;
 
     if (error) throw error;
 
@@ -629,15 +791,38 @@ router.get('/orders-search', async (req, res) => {
     if (q) {
       // Sanitize the search term to avoid breaking the .or() filter's comma-delimited
       // grammar. Commas, parentheses and control characters are stripped.
-      const safeQ = String(q).replace(/[,()]/g, ' ').trim();
+      const safeQ = String(q).replace(/[,()*]/g, ' ').trim();
       if (safeQ.length > 0) {
-        // Search across multiple fields using OR — includes the human-readable order_number
-        // (e.g. MN247, MR102) alongside existing search targets.
-        query = query.or(
-          `order_number.ilike.%${safeQ}%,customer_name.ilike.%${safeQ}%,` +
-          `customer_phone.ilike.%${safeQ}%,partner_name.ilike.%${safeQ}%,` +
-          `payment_id.ilike.%${safeQ}%,id.ilike.%${safeQ}%`
-        );
+        // Build OR clauses across TEXT columns only.
+        //
+        // BUG FIX: the previous implementation included `id.ilike.%q%`. `orders.id`
+        // is a UUID column and Postgres cannot apply ILIKE to a uuid — PostgREST
+        // returned `operator does not exist: uuid ~~* unknown`, the route threw,
+        // responded 500, and the frontend (which only renders on data.success)
+        // silently showed nothing for ANY typed search. We now never ILIKE the
+        // UUID; instead we match the full id with `.eq` only when the query is a
+        // valid UUID.
+        const clauses = [
+          `order_number.ilike.%${safeQ}%`,
+          `customer_name.ilike.%${safeQ}%`,
+          `customer_phone.ilike.%${safeQ}%`,
+          `partner_name.ilike.%${safeQ}%`,
+          `payment_id.ilike.%${safeQ}%`,
+        ];
+
+        // Phone search: also try a digits-only variant so "+91 98765 43210",
+        // "98765-43210" and "9876543210" all match stored phone formats, without
+        // over-normalising (we still require a run of digits, not a single digit).
+        const digitsOnly = safeQ.replace(/\D/g, '');
+        if (digitsOnly.length >= 4 && digitsOnly !== safeQ) {
+          clauses.push(`customer_phone.ilike.%${digitsOnly}%`);
+        }
+
+        // Exact id match only when the term is a complete UUID.
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeQ);
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+
+        query = query.or(clauses.join(','));
       }
     }
 

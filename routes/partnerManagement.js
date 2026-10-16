@@ -146,6 +146,81 @@ function resolvePartnerEarning(partnerAmountRaw, packets) {
   return calculatePartnerEarning(packets);
 }
 
+/**
+ * Pure settlement builder — groups a partner's DELIVERED orders by date and
+ * computes the per-day and per-order partner earnings.
+ *
+ * Extracted from the GET /settlement route so it can be unit-tested directly.
+ * The caller is responsible for passing ONLY the authenticated partner's
+ * delivered orders (the route scopes the query by assigned_partner_id +
+ * status='delivered'); this function does no additional filtering so it never
+ * hides or double-counts anything — one order in, one order counted.
+ *
+ * Returns an array of SettlementDay objects sorted newest-date first.
+ */
+function buildSettlements(orders) {
+  const settlementByDate = {};
+
+  for (const order of orders || []) {
+    const items = typeof order.items === 'string'
+      ? (() => { try { return JSON.parse(order.items); } catch { return []; } })()
+      : (order.items || []);
+
+    const orderDate =
+      order.delivery_date ||
+      (order.order_date ? order.order_date.split('T')[0] : 'unknown');
+
+    if (!settlementByDate[orderDate]) {
+      settlementByDate[orderDate] = {
+        date: orderDate,
+        deliveryTotal: 0,
+        totalOrders: 0,
+        orders: [],
+      };
+    }
+
+    const totalQty = items.reduce((s, it) => s + (parseInt(it.quantity) || 1), 0);
+    const packets = order.number_of_packets || totalQty;
+    const partnerEarning = resolvePartnerEarning(order.partner_amount, packets);
+
+    settlementByDate[orderDate].deliveryTotal =
+      Number((settlementByDate[orderDate].deliveryTotal + partnerEarning).toFixed(2));
+    settlementByDate[orderDate].totalOrders += 1;
+    settlementByDate[orderDate].orders.push({
+      id: order.id,
+      orderNumber: order.order_number,
+      customerName: order.customer_name,
+      customerPhone: order.customer_phone,
+      hostelName: order.hostel_name,
+      roomNumber: order.room_number,
+      hostelType: order.hostel_type,
+      items: items.map((it) => ({ name: it.name, quantity: it.quantity, price: it.price })),
+      partnerEarning: Number(partnerEarning.toFixed(2)),
+      totalAmount: order.total_amount,
+      foodAmount: order.food_amount,
+      deliveryCharge: order.room_delivery_charge,
+      paymentMethod: order.payment_method,
+      deliveryType: order.delivery_type || 'normal',
+      deliverySlot: order.delivery_slot,
+      vendorName: order.vendor_name,
+      vendorPlatform: order.vendor_platform,
+      restaurantId: order.restaurant_id,
+      restaurantPhone: order.restaurant_phone,
+      orderDate: order.order_date,
+      createdAt: order.created_at,
+      placedAt: order.placed_at,
+      takenAt: order.taken_at,
+      outForDeliveryAt: order.out_for_delivery_at,
+      deliveredAt: order.delivered_at,
+      status: order.status,
+    });
+  }
+
+  return Object.values(settlementByDate).sort((a, b) =>
+    b.date.localeCompare(a.date)
+  );
+}
+
 // ─── GET /api/partner/profile ───────────────────────────────────────────────
 /**
  * Returns the authenticated partner's profile row.
@@ -685,7 +760,7 @@ router.get(
           'order_date, delivery_type, room_delivery_charge, partner_amount, ' +
           'food_amount, cod_tax, maintenance_amount, number_of_packets, ' +
           'customer_name, customer_phone, hostel_name, room_number, hostel_type, ' +
-          'vendor_platform, vendor_name, restaurant_id, restaurant_phone, ' +
+          'vendor_platform, vendor_name, restaurant_id, ' +
           'delivery_slot, delivery_mode, ' +
           'updated_at, created_at, placed_at, taken_at, out_for_delivery_at, delivered_at, ' +
           'settlement_breakdown'
@@ -696,66 +771,13 @@ router.get(
 
       if (error) throw error;
 
-      const settlementByDate = {};
+      // Enrich with restaurant phone from restaurants table (restaurant_phone is not
+      // a column on orders — it comes from restaurants.owner_phone via enrichment).
+      const enrichedOrders = await enrichOrdersWithRestaurant(supabase, orders || []);
 
-      for (const order of orders || []) {
-        const items = typeof order.items === 'string'
-          ? (() => { try { return JSON.parse(order.items); } catch { return []; } })()
-          : (order.items || []);
-
-        const orderDate =
-          order.delivery_date ||
-          (order.order_date ? order.order_date.split('T')[0] : 'unknown');
-
-        if (!settlementByDate[orderDate]) {
-          settlementByDate[orderDate] = {
-            date: orderDate,
-            deliveryTotal: 0,
-            totalOrders: 0,
-            orders: [],
-          };
-        }
-
-        const totalQty = items.reduce((s, it) => s + (parseInt(it.quantity) || 1), 0);
-        const packets = order.number_of_packets || totalQty;
-        const partnerEarning = resolvePartnerEarning(order.partner_amount, packets);
-
-        settlementByDate[orderDate].deliveryTotal =
-          Number((settlementByDate[orderDate].deliveryTotal + partnerEarning).toFixed(2));
-        settlementByDate[orderDate].totalOrders += 1;
-        settlementByDate[orderDate].orders.push({
-          id: order.id,
-          orderNumber: order.order_number,
-          customerName: order.customer_name,
-          customerPhone: order.customer_phone,
-          hostelName: order.hostel_name,
-          roomNumber: order.room_number,
-          hostelType: order.hostel_type,
-          items: items.map((it) => ({ name: it.name, quantity: it.quantity, price: it.price })),
-          partnerEarning: Number(partnerEarning.toFixed(2)),
-          totalAmount: order.total_amount,
-          foodAmount: order.food_amount,
-          deliveryCharge: order.room_delivery_charge,
-          paymentMethod: order.payment_method,
-          deliveryType: order.delivery_type || 'normal',
-          deliverySlot: order.delivery_slot,
-          vendorName: order.vendor_name,
-          vendorPlatform: order.vendor_platform,
-          restaurantId: order.restaurant_id,
-          restaurantPhone: order.restaurant_phone,
-          orderDate: order.order_date,
-          createdAt: order.created_at,
-          placedAt: order.placed_at,
-          takenAt: order.taken_at,
-          outForDeliveryAt: order.out_for_delivery_at,
-          deliveredAt: order.delivered_at,
-          status: order.status,
-        });
-      }
-
-      const settlements = Object.values(settlementByDate).sort((a, b) =>
-        b.date.localeCompare(a.date)
-      );
+      // Group + compute earnings via the pure, unit-tested helper. The query
+      // above already scopes to this partner's delivered orders only.
+      const settlements = buildSettlements(enrichedOrders);
 
       return res.json({ success: true, settlements });
     } catch (err) {
@@ -1222,6 +1244,15 @@ router.post(
     }
   }
 );
+
+// Expose pure helpers on the router for unit testing. Attaching them as
+// properties keeps `module.exports = router` intact so index.js's
+// `app.use('/api/partner', partnerManagementRouter)` is unaffected.
+router._test = {
+  calculatePartnerEarning,
+  resolvePartnerEarning,
+  buildSettlements,
+};
 
 module.exports = router;
 

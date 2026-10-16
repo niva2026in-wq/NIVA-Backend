@@ -13,6 +13,7 @@ const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = requir
 const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
 const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
 const vendorCatalog = require('./lib/vendorCatalog');
+const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
 const partnerManagementRouter = require('./routes/partnerManagement');
@@ -2591,66 +2592,44 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       }
     }
 
-    // ── Coupon validation (server-side, identical to create-order) ───────────
+    // ── Coupon validation (server-side, shared couponEngine) ────────────────
+    // Supports food discounts AND the new Free Room Delivery benefit, with
+    // restaurant/cuisine/min-order/usage-limit eligibility. The backend is the
+    // sole authority — client-supplied totals are never trusted.
     let discountAmount = 0;
     let appliedCoupon = null;
+    const originalRoomDeliveryCharge = serverRoomDeliveryCharge;
+    let couponFreeRoomDelivery = false;
+    let couponRoomDiscount = 0;
+    let couponWaiveGst = false;
 
-    if (couponCode && couponCode.trim()) {
-      const { data: coupon } = await supabase
-        .from('coupons')
-        .select('*')
-        .eq('coupon_code', couponCode.trim().toUpperCase())
-        .eq('is_active', true)
-        .single();
+    const couponResult = await applyCouponServerSide(supabase, {
+      couponCode,
+      verifiedItems,
+      serverCalculatedTotal,
+      deliveryType,
+      roomDeliveryCharge: serverRoomDeliveryCharge,
+      customerId,
+    });
 
-      if (coupon) {
-        const now = new Date();
-        const startDate = coupon.start_date ? new Date(coupon.start_date) : null;
-        const endDate = coupon.end_date ? new Date(coupon.end_date) : null;
-        const isValidDate = (!startDate || now >= startDate) && (!endDate || now <= endDate);
-        const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
+    if (couponResult.error) {
+      // Coupon was supplied but is invalid — reject rather than silently charging
+      // the normal fee (Requirement: reject if invalid before order creation).
+      return res.status(400).json({
+        success: false,
+        message: couponResult.error.message,
+        error_code: 'COUPON_INVALID',
+      });
+    }
 
-        if (isValidDate && hasUsesLeft) {
-          const couponType = coupon.coupon_type || 'pack';
-          if (couponType === 'combo') {
-            const comboProductIds = (coupon.applicable_products || []).map(String);
-            const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
-            if (comboProductIds.length > 0 && !isNaN(fixedComboPrice)) {
-              const numCombos = Math.min(...comboProductIds.map(pid => {
-                const item = verifiedItems.find(i => String(i.id) === pid);
-                return item ? item.quantity : 0;
-              }));
-              if (numCombos > 0) {
-                const comboOriginalTotal = comboProductIds.reduce((sum, pid) => {
-                  const item = verifiedItems.find(i => String(i.id) === pid);
-                  return sum + (item ? item.price * numCombos : 0);
-                }, 0);
-                discountAmount = comboOriginalTotal - fixedComboPrice * numCombos;
-                appliedCoupon = { code: coupon.coupon_code, discountType: 'combo', discountValue: fixedComboPrice, discountAmount };
-              }
-            }
-          } else {
-            let eligibleTotal = serverCalculatedTotal;
-            if (coupon.applicable_products && coupon.applicable_products.length > 0) {
-              eligibleTotal = verifiedItems
-                .filter(item => coupon.applicable_products.includes(String(item.id)))
-                .reduce((sum, item) => sum + item.total, 0);
-            }
-            if (eligibleTotal > 0) {
-              if (coupon.discount_type === 'percentage') {
-                discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
-              } else {
-                discountAmount = Math.min(coupon.discount_value, eligibleTotal);
-              }
-              appliedCoupon = {
-                code: coupon.coupon_code,
-                discountType: coupon.discount_type,
-                discountValue: coupon.discount_value,
-                discountAmount,
-              };
-            }
-          }
-        }
+    if (couponResult.applied) {
+      discountAmount = couponResult.discountAmount || 0;
+      appliedCoupon = couponResult.appliedCoupon;
+      couponWaiveGst = couponResult.waiveGst === true;
+      if (couponResult.freeRoomDelivery) {
+        couponFreeRoomDelivery = true;
+        couponRoomDiscount = couponResult.roomDeliveryDiscount || 0;
+        serverRoomDeliveryCharge = couponResult.finalRoomDeliveryCharge; // zeroed room fee
       }
     }
 
@@ -2670,7 +2649,11 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
 
     const foodOrderValuePaise = Math.round(foodOrderValue * 100);
     let codAdvancePaise;
-    if (foodOrderValuePaise <= 50000) {
+    if (couponWaiveGst) {
+      // "Waive GST" coupon: flat Rs.9 COD advance regardless of order value
+      // (even a Rs.1000 order pays only Rs.9 online).
+      codAdvancePaise = 900;
+    } else if (foodOrderValuePaise <= 50000) {
       // food_order_value <= Rs.500 — flat Rs.9
       codAdvancePaise = 900;
     } else {
@@ -2755,6 +2738,10 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
         hostel_name: deliveryType === 'room' ? hostelName : null,
         room_number: deliveryType === 'room' ? (roomNumber || null) : null,
         room_delivery_charge: serverRoomDeliveryCharge,
+        coupon_free_room_delivery: couponFreeRoomDelivery,
+        coupon_room_discount: couponRoomDiscount,
+        original_room_delivery_charge: originalRoomDeliveryCharge,
+        coupon_waive_gst: couponWaiveGst,
         restaurant_id: resolvedRestaurantId || null,
         vendor_name: resolvedVendorName,
         payment_type: 'cod_advance',
@@ -3093,6 +3080,12 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       remaining_to_collect: remainingToCollect,
       coupon_code: pending.coupon_code || null,
       coupon_discount: parseFloat(pending.discount_amount) || 0,
+      coupon_free_room_delivery: pending.coupon_free_room_delivery === true,
+      coupon_room_discount: parseFloat(pending.coupon_room_discount) || 0,
+      original_room_delivery_charge: pending.original_room_delivery_charge != null
+        ? parseFloat(pending.original_room_delivery_charge)
+        : serverRoomDeliveryCharge,
+      coupon_waive_gst: pending.coupon_waive_gst === true,
       penalty_fee: 0,
       partner_amount: 0,
       vendor_amount: 0,
@@ -3141,22 +3134,13 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       })
       .eq('razorpay_order_id', razorpay_order_id);
 
-    // ── Step 14: Increment coupon usage counter (non-blocking) ───────────────
-    if (pending.coupon_code) {
-      supabase
-        .from('coupons')
-        .select('times_used')
-        .eq('coupon_code', pending.coupon_code)
-        .single()
-        .then(({ data: couponRow }) => {
-          if (couponRow) {
-            return supabase
-              .from('coupons')
-              .update({ times_used: (couponRow.times_used || 0) + 1 })
-              .eq('coupon_code', pending.coupon_code);
-          }
-        })
-        .catch(err => console.error('[VERIFY-COD-ADVANCE] Coupon increment failed (non-fatal):', err.message));
+    // ── Step 14: Record coupon redemption + bump usage (idempotent) ──────────
+    // recordRedemption writes an immutable coupon_redemptions ledger row and
+    // atomically increments coupons.times_used exactly once per order+coupon,
+    // so duplicate callbacks / retries can never double-count.
+    if (savedOrder.coupon_code) {
+      await recordRedemption(supabase, savedOrder)
+        .catch(err => console.error('[VERIFY-COD-ADVANCE] recordRedemption failed (non-fatal):', err.message));
     }
 
     // ── Step 15: Send customer confirmation email (non-blocking) ─────────────
@@ -3650,92 +3634,44 @@ app.post('/api/payment/create-order', async (req, res) => {
     }
 
     // ========================================================================
-    // APPLY COUPON DISCOUNT (if any) - Server-side validation
+    // APPLY COUPON (if any) — server-authoritative via shared couponEngine
+    // Supports food discounts AND Free Room Delivery with restaurant/cuisine/
+    // min-order/usage eligibility. The client is never the authority.
     // ========================================================================
     let discountAmount = 0;
     let appliedCoupon = null;
+    const originalRoomDeliveryCharge = serverRoomDeliveryCharge;
+    let couponFreeRoomDelivery = false;
+    let couponRoomDiscount = 0;
+    let couponWaiveGst = false;
 
-    if (couponCode && couponCode.trim()) {
-      // Validate coupon server-side (fixed: use coupon_code column)
-      const { data: coupon, error: couponError } = await supabase
-        .from('coupons')
-        .select('*')
-        .eq('coupon_code', couponCode.trim().toUpperCase())
-        .eq('is_active', true)
-        .single();
+    const couponResult = await applyCouponServerSide(supabase, {
+      couponCode,
+      verifiedItems,
+      serverCalculatedTotal,
+      deliveryType,
+      roomDeliveryCharge: serverRoomDeliveryCharge,
+      customerId,
+    });
 
-      if (!couponError && coupon) {
-        // Check coupon validity
-        const now = new Date();
-        const startDate = coupon.start_date ? new Date(coupon.start_date) : null;
-        const endDate = coupon.end_date ? new Date(coupon.end_date) : null;
+    if (couponResult.error) {
+      // Coupon supplied but invalid — reject so the customer is not charged the
+      // normal fee after a coupon was shown as applied.
+      return res.status(400).json({
+        success: false,
+        message: couponResult.error.message,
+        error_code: 'COUPON_INVALID',
+      });
+    }
 
-        const isValidDate = (!startDate || now >= startDate) && (!endDate || now <= endDate);
-        const hasUsesLeft = !coupon.max_uses || coupon.times_used < coupon.max_uses;
-
-        if (isValidDate && hasUsesLeft) {
-          const couponType = coupon.coupon_type || 'pack';
-
-          if (couponType === 'combo') {
-            // COMBO coupon: fixed price for product combo
-            const comboProductIds = (coupon.applicable_products || []).map(String);
-            const fixedComboPrice = parseFloat(coupon.fixed_combo_price);
-
-            if (comboProductIds.length > 0 && !isNaN(fixedComboPrice)) {
-              // Check how many combos can be formed
-              const cartQuantitiesMap = {};
-              for (const pid of comboProductIds) {
-                const matchingItem = verifiedItems.find(item => String(item.id) === pid);
-                cartQuantitiesMap[pid] = matchingItem ? matchingItem.quantity : 0;
-              }
-
-              const numCombos = Math.min(...comboProductIds.map(pid => cartQuantitiesMap[pid]));
-
-              if (numCombos > 0) {
-                const comboOriginalPricePerSet = comboProductIds.reduce((sum, pid) => {
-                  const item = verifiedItems.find(i => String(i.id) === pid);
-                  return sum + (item ? item.price : 0);
-                }, 0);
-
-                const comboOriginalTotal = comboOriginalPricePerSet * numCombos;
-                const comboDiscountedTotal = fixedComboPrice * numCombos;
-                discountAmount = comboOriginalTotal - comboDiscountedTotal;
-
-                appliedCoupon = {
-                  code: coupon.coupon_code,
-                  discountType: 'combo',
-                  discountValue: fixedComboPrice,
-                  discountAmount: discountAmount
-                };
-              }
-            }
-          } else {
-            // PACK coupon: percentage or flat discount (existing logic)
-            let eligibleTotal = serverCalculatedTotal;
-
-            // If coupon is product-specific, only apply to eligible items
-            if (coupon.applicable_products && coupon.applicable_products.length > 0) {
-              eligibleTotal = verifiedItems
-                .filter(item => coupon.applicable_products.includes(String(item.id)))
-                .reduce((sum, item) => sum + item.total, 0);
-            }
-
-            if (eligibleTotal > 0) {
-              if (coupon.discount_type === 'percentage') {
-                discountAmount = Math.round((eligibleTotal * coupon.discount_value) / 100);
-              } else {
-                discountAmount = Math.min(coupon.discount_value, eligibleTotal);
-              }
-
-              appliedCoupon = {
-                code: coupon.coupon_code,
-                discountType: coupon.discount_type,
-                discountValue: coupon.discount_value,
-                discountAmount: discountAmount
-              };
-            }
-          }
-        }
+    if (couponResult.applied) {
+      discountAmount = couponResult.discountAmount || 0;
+      appliedCoupon = couponResult.appliedCoupon;
+      couponWaiveGst = couponResult.waiveGst === true;
+      if (couponResult.freeRoomDelivery) {
+        couponFreeRoomDelivery = true;
+        couponRoomDiscount = couponResult.roomDeliveryDiscount || 0;
+        serverRoomDeliveryCharge = couponResult.finalRoomDeliveryCharge; // zeroed room fee
       }
     }
 
@@ -3743,7 +3679,8 @@ app.post('/api/payment/create-order', async (req, res) => {
     // CALCULATE FINAL AMOUNT - Server-side only (includes room delivery charge)
     // ========================================================================
     const foodSubtotal = Math.max(serverCalculatedTotal - discountAmount, 0);
-    const gstAmount = Math.round(foodSubtotal * 0.02); // 2% GST on food subtotal
+    // A "Waive GST" coupon removes the 2% GST entirely.
+    const gstAmount = couponWaiveGst ? 0 : Math.round(foodSubtotal * 0.02);
     const finalAmount = foodSubtotal + serverRoomDeliveryCharge + gstAmount;
 
     if (finalAmount <= 0) {
@@ -3825,6 +3762,10 @@ app.post('/api/payment/create-order', async (req, res) => {
         hostel_name: deliveryType === 'room' ? hostelName : null,
         room_number: deliveryType === 'room' ? (roomNumber || null) : null,
         room_delivery_charge: serverRoomDeliveryCharge,
+        coupon_free_room_delivery: couponFreeRoomDelivery,
+        coupon_room_discount: couponRoomDiscount,
+        original_room_delivery_charge: originalRoomDeliveryCharge,
+        coupon_waive_gst: couponWaiveGst,
         restaurant_id: resolvedRestaurantId || null,
         vendor_name: resolvedVendorName,
         status: 'pending',
@@ -4322,109 +4263,138 @@ app.get('/api/products/by-category/:category', async (req, res) => {
   }
 });
 
-// Get all coupons (Admin)
+// ── Shared helper: build coupon column payload from the admin request body ──
+// Only maps provided fields so PUT can do partial updates. All eligibility
+// fields default safely at the DB level (migration 017).
+function buildCouponPayload(body, { isCreate } = {}) {
+  const payload = {};
+  const set = (key, val) => { if (val !== undefined) payload[key] = val; };
+
+  if (body.couponName !== undefined) set('coupon_name', body.couponName || null);
+  if (body.description !== undefined) set('description', body.description || null);
+  if (body.discountType !== undefined) set('discount_type', body.discountType || null);
+  if (body.discountValue !== undefined) set('discount_value', parseFloat(body.discountValue) || 0);
+  if (body.couponType !== undefined) set('coupon_type', body.couponType || 'pack');
+  if (body.fixedComboPrice !== undefined) set('fixed_combo_price', body.fixedComboPrice != null ? parseFloat(body.fixedComboPrice) : null);
+  if (body.applicableProducts !== undefined) set('applicable_products', Array.isArray(body.applicableProducts) ? body.applicableProducts.map(String) : []);
+
+  if (body.freeRoomDelivery !== undefined) set('free_room_delivery', body.freeRoomDelivery === true);
+  if (body.waiveGst !== undefined) set('waive_gst', body.waiveGst === true);
+  if (body.restaurantScope !== undefined) set('restaurant_scope', body.restaurantScope === 'selected' ? 'selected' : 'all');
+  if (body.applicableRestaurantIds !== undefined) set('applicable_restaurant_ids', Array.isArray(body.applicableRestaurantIds) ? body.applicableRestaurantIds : []);
+  if (body.cuisineScope !== undefined) set('cuisine_scope', body.cuisineScope === 'selected' ? 'selected' : 'all');
+  if (body.applicableCuisines !== undefined) set('applicable_cuisines', Array.isArray(body.applicableCuisines) ? body.applicableCuisines : []);
+
+  if (body.minOrderValue !== undefined) set('min_order_value', parseFloat(body.minOrderValue) || 0);
+  if (body.maxOrderValue !== undefined) set('max_order_value', body.maxOrderValue !== '' && body.maxOrderValue != null ? parseFloat(body.maxOrderValue) : null);
+
+  if (body.singleUsePerCustomer !== undefined) set('single_use_per_customer', body.singleUsePerCustomer === true);
+  if (body.perCustomerLimit !== undefined) set('per_customer_limit', body.perCustomerLimit !== '' && body.perCustomerLimit != null ? parseInt(body.perCustomerLimit, 10) : null);
+  if (body.maxUses !== undefined) set('max_uses', body.maxUses !== '' && body.maxUses != null ? parseInt(body.maxUses, 10) : null);
+
+  if (body.startDate !== undefined) set('start_date', body.startDate || null);
+  if (body.endDate !== undefined) set('end_date', body.endDate || null);
+  if (typeof body.isActive === 'boolean') set('is_active', body.isActive);
+
+  if (isCreate) {
+    // Preserve legacy non-null-ish defaults used elsewhere.
+    if (payload.coupon_type === undefined) payload.coupon_type = 'fastfood';
+    if (payload.product_name === undefined) payload.product_name = 'All Fast Food Items';
+    if (payload.product_type === undefined) payload.product_type = 'fastfood';
+    if (payload.is_active === undefined) payload.is_active = true;
+  }
+  return payload;
+}
+
+// Get all coupons (Admin) — supports optional ?q= and ?status=active|inactive|expired|all
 // SECURITY: Protected - Only authenticated Admins can view coupons
 app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('coupons')
-      .select('*')
-      .order('created_at', { ascending: false });
-    
+    const { q, status } = req.query;
+    let query = supabase.from('coupons').select('*').order('created_at', { ascending: false });
+    if (q && String(q).trim()) {
+      const safe = String(q).replace(/[,()%]/g, ' ').trim();
+      query = query.or(`coupon_code.ilike.%${safe}%,coupon_name.ilike.%${safe}%`);
+    }
+    const { data, error } = await query;
     if (error) throw error;
-    
-    res.json({ success: true, coupons: data });
+
+    let coupons = data || [];
+    const now = new Date();
+    if (status && status !== 'all') {
+      coupons = coupons.filter((c) => {
+        const expired = c.end_date && new Date(c.end_date) < now;
+        if (status === 'active') return c.is_active && !expired;
+        if (status === 'inactive') return !c.is_active;
+        if (status === 'expired') return !!expired;
+        return true;
+      });
+    }
+    res.json({ success: true, coupons });
   } catch (error) {
     console.error('Error fetching coupons:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch coupons' });
   }
 });
 
-// Create coupon (Admin) - Supports PACK and COMBO coupon types
+// Coupon meta (Admin) — active restaurants + distinct cuisines/categories for
+// the create/edit multi-selects. Fetched dynamically (never hardcoded).
+app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const [restRes, menuRes] = await Promise.all([
+      supabase.from('restaurants').select('id, name').eq('is_active', true).order('name', { ascending: true }),
+      supabase.from('menu_items').select('category').eq('is_active', true),
+    ]);
+    const cuisines = [...new Set((menuRes.data || [])
+      .map((m) => (m.category || '').trim())
+      .filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    res.json({ success: true, restaurants: restRes.data || [], cuisines });
+  } catch (error) {
+    console.error('Error fetching coupon meta:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch coupon meta' });
+  }
+});
+
+// Create coupon (Admin) — full field set incl. Free Room Delivery + eligibility
 // SECURITY: Protected - Only authenticated Admins can create coupons
 app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const { couponCode, discountType, discountValue, couponType, applicableProducts, applicableProductNames, fixedComboPrice, endDate } = req.body;
-    
-    const type = couponType || 'fastfood';
+    const { couponCode, discountType, discountValue, freeRoomDelivery, waiveGst } = req.body;
 
-    // Validate required fields
-    if (!couponCode) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Coupon code is required' 
-      });
+    if (!couponCode || !String(couponCode).trim()) {
+      return res.status(400).json({ success: false, message: 'Coupon code is required' });
     }
 
-    // Validate discount fields
-    if (!discountType || !discountValue) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Required fields: discountType, discountValue' 
-      });
+    // A coupon must provide at least one benefit: free room delivery, GST waiver, or a discount.
+    const hasDiscount = discountType && parseFloat(discountValue) > 0;
+    if (!freeRoomDelivery && !waiveGst && !hasDiscount) {
+      return res.status(400).json({ success: false, message: 'Enable Free Room Delivery, Waive GST, or set a discount value.' });
     }
-    if (!['percentage', 'flat'].includes(discountType)) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'discountType must be either "percentage" or "flat"' 
-      });
+    if (hasDiscount) {
+      if (!['percentage', 'flat'].includes(discountType)) {
+        return res.status(400).json({ success: false, message: 'discountType must be "percentage" or "flat"' });
+      }
+      if (discountType === 'percentage' && parseFloat(discountValue) > 100) {
+        return res.status(400).json({ success: false, message: 'Percentage discount cannot exceed 100%' });
+      }
     }
-    const discountVal = parseFloat(discountValue);
-    if (isNaN(discountVal) || discountVal <= 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Discount value must be a positive number' 
-      });
-    }
-    if (discountType === 'percentage' && discountVal > 100) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Percentage discount cannot exceed 100%' 
-      });
-    }
-    
-    // Check if coupon code already exists
+
     const { data: existing } = await supabase
       .from('coupons')
       .select('coupon_code')
       .eq('coupon_code', couponCode.toUpperCase())
       .maybeSingle();
-    
     if (existing) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Coupon code already exists' 
-      });
-    }
-    
-    // Build insert data
-    const insertData = {
-      coupon_code: couponCode.toUpperCase(),
-      coupon_type: type,
-      product_name: 'All Fast Food Items',
-      product_type: 'fastfood',
-      discount_type: discountType,
-      discount_value: discountVal,
-      is_active: true
-    };
-
-    if (endDate) {
-      insertData.end_date = endDate;
+      return res.status(400).json({ success: false, message: 'Coupon code already exists' });
     }
 
-    console.log('Creating coupon with data:', JSON.stringify(insertData, null, 2));
+    const insertData = buildCouponPayload(req.body, { isCreate: true });
+    insertData.coupon_code = couponCode.toUpperCase();
+    if (!hasDiscount) { insertData.discount_type = insertData.discount_type || 'flat'; insertData.discount_value = 0; }
 
-    const { data, error } = await supabase
-      .from('coupons')
-      .insert([insertData])
-      .select()
-      .single();
-    
-    if (error) {
-      console.error('Supabase insert error:', error);
-      throw error;
-    }
-    
+    const { data, error } = await supabase.from('coupons').insert([insertData]).select().single();
+    if (error) { console.error('Supabase insert error:', error); throw error; }
+
     res.json({ success: true, coupon: data, message: 'Coupon created successfully' });
   } catch (error) {
     console.error('Error creating coupon:', error);
@@ -4432,36 +4402,22 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
   }
 });
 
-// Update coupon status (Admin)
+// Update coupon (Admin) — supports full edit AND quick enable/disable toggle
 // SECURITY: Protected - Only authenticated Admins can update coupons
 app.put('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
-    const { isActive, discountType, discountValue } = req.body;
-    
-    const updateData = { updated_at: new Date().toISOString() };
-    
-    if (typeof isActive === 'boolean') {
-      updateData.is_active = isActive;
-    }
-    
-    if (discountType) {
-      updateData.discount_type = discountType;
-    }
-    
-    if (discountValue) {
-      updateData.discount_value = parseFloat(discountValue);
-    }
-    
+    const updateData = buildCouponPayload(req.body, { isCreate: false });
+    updateData.updated_at = new Date().toISOString();
+
     const { data, error } = await supabase
       .from('coupons')
       .update(updateData)
       .eq('id', id)
       .select()
       .single();
-    
+
     if (error) throw error;
-    
     res.json({ success: true, coupon: data, message: 'Coupon updated successfully' });
   } catch (error) {
     console.error('Error updating coupon:', error);
@@ -4469,19 +4425,84 @@ app.put('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async
   }
 });
 
-// Delete coupon (Admin)
+// Coupon usage statistics + associated orders (Admin)
+app.get('/api/admin/coupons/:id/usage', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: coupon } = await supabase.from('coupons').select('*').eq('id', id).maybeSingle();
+    if (!coupon) return res.status(404).json({ success: false, message: 'Coupon not found' });
+
+    let redemptions = [];
+    try {
+      const { data } = await supabase
+        .from('coupon_redemptions')
+        .select('*')
+        .eq('coupon_id', id)
+        .order('created_at', { ascending: false });
+      redemptions = data || [];
+    } catch { redemptions = []; }
+
+    // Enrich with order info (order_number, customer, created_at) where available.
+    const orderIds = [...new Set(redemptions.map((r) => r.order_id).filter(Boolean))];
+    let orderMap = {};
+    if (orderIds.length > 0) {
+      const { data: orders } = await supabase
+        .from('orders')
+        .select('id, order_number, customer_name, customer_phone, total_amount, created_at, delivery_type')
+        .in('id', orderIds);
+      (orders || []).forEach((o) => { orderMap[o.id] = o; });
+    }
+
+    const uniqueCustomers = new Set(redemptions.map((r) => r.customer_id).filter(Boolean)).size;
+    const usage = redemptions.map((r) => ({
+      ...r,
+      order: orderMap[r.order_id] || null,
+    }));
+
+    res.json({
+      success: true,
+      stats: {
+        timesUsed: coupon.times_used || 0,
+        redemptionCount: redemptions.length,
+        uniqueCustomers,
+        maxUses: coupon.max_uses || null,
+        remainingUses: coupon.max_uses != null ? Math.max(0, coupon.max_uses - (coupon.times_used || 0)) : null,
+      },
+      redemptions: usage,
+    });
+  } catch (error) {
+    console.error('Error fetching coupon usage:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch coupon usage' });
+  }
+});
+
+// Delete coupon (Admin) — safe: if the coupon has been redeemed, it is disabled
+// (not hard-deleted) so historical order records remain intact.
 // SECURITY: Protected - Only authenticated Admins can delete coupons
 app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const { id } = req.params;
-    
-    const { error } = await supabase
-      .from('coupons')
-      .delete()
-      .eq('id', id);
-    
+
+    let redemptionCount = 0;
+    try {
+      const { count } = await supabase
+        .from('coupon_redemptions')
+        .select('id', { count: 'exact', head: true })
+        .eq('coupon_id', id);
+      redemptionCount = count || 0;
+    } catch { redemptionCount = 0; }
+
+    if (redemptionCount > 0) {
+      await supabase.from('coupons').update({ is_active: false, updated_at: new Date().toISOString() }).eq('id', id);
+      return res.json({
+        success: true,
+        softDeleted: true,
+        message: 'This coupon has been used on past orders, so it was disabled instead of deleted to preserve order history.',
+      });
+    }
+
+    const { error } = await supabase.from('coupons').delete().eq('id', id);
     if (error) throw error;
-    
     res.json({ success: true, message: 'Coupon deleted successfully' });
   } catch (error) {
     console.error('Error deleting coupon:', error);
@@ -4493,153 +4514,103 @@ app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), as
 // Validate and apply fastfood coupon
 app.post('/api/coupon/validate', async (req, res) => {
   try {
-    const { couponCode, cartItems } = req.body;
-    
-    // Validate input
+    // deliveryType/hostelType/customerId are optional — when provided we can
+    // preview the Free Room Delivery benefit exactly as it will be applied at
+    // order creation. The backend remains the sole authority; this is a preview.
+    const { couponCode, cartItems, deliveryType, hostelType, customerId } = req.body;
+
     if (!couponCode || typeof couponCode !== 'string') {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Coupon code is required' 
-      });
+      return res.status(400).json({ success: false, message: 'Coupon code is required' });
     }
-    
     if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Cart items are required' 
-      });
-    }
-    
-    console.log('Validating coupon:', couponCode.toUpperCase());
-    console.log('Cart items:', JSON.stringify(cartItems, null, 2));
-    
-    // Fetch the coupon
-    const { data: coupon, error } = await supabase
-      .from('coupons')
-      .select('*')
-      .eq('coupon_code', couponCode.toUpperCase())
-      .maybeSingle();
-    
-    if (error) {
-      console.error('Supabase error:', error);
-      throw error;
-    }
-    
-    // Check if coupon exists
-    if (!coupon) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Invalid coupon code' 
-      });
-    }
-    
-    console.log('Found coupon:', JSON.stringify(coupon, null, 2));
-    
-    // Check if coupon is active
-    if (!coupon.is_active) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'This coupon is no longer active' 
-      });
+      return res.status(400).json({ success: false, message: 'Cart items are required' });
     }
 
-    // Check expiry date if set
-    if (coupon.end_date) {
-      const now = new Date();
-      const endDate = new Date(coupon.end_date);
-      if (now > endDate) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'This coupon has expired' 
-        });
-      }
-    }
-
-    // ============================
-    // COUPON VALIDATION - DATABASE-DRIVEN PRICING
-    // ============================
-    // Calculate cart total using DATABASE prices (never trust frontend prices)
-    const cartPrices = await Promise.all(
+    // ── Re-price the cart from the DB (never trust frontend prices) ──────────
+    const priced = await Promise.all(
       cartItems.map(async (item) => {
-        try {
-          // Query database for current product price and availability
-          const { data: product, error } = await supabase
-            .from('menu_items')
-            .select('id, name, price, is_active, in_stock')
-            .eq('id', item.id)
-            .eq('is_active', true)
-            .eq('in_stock', true)
-            .maybeSingle();
-          
-          if (error || !product) {
-            console.warn(`Product ${item.id} not found or unavailable in database`);
-            return { price: parseFloat(item.price) || 0, productId: item.id, found: false };
-          }
-          
-          const dbPrice = parseFloat(product.price);
-          const frontendPrice = parseFloat(item.price) || 0;
-          
-          // Log price mismatch for debugging
-          if (Math.abs(dbPrice - frontendPrice) > 0.01) {
-            console.warn(`Price mismatch for product ${item.id}: frontend=${frontendPrice}, database=${dbPrice}`);
-          }
-          
-          return { price: dbPrice, productId: item.id, found: true, dbPrice };
-        } catch (dbError) {
-          console.error(`Error fetching price for product ${item.id}:`, dbError);
-          return { price: parseFloat(item.price) || 0, productId: item.id, found: false };
-        }
+        const { data: product } = await supabase
+          .from('menu_items')
+          .select('id, name, price, category, restaurant_id, is_active, in_stock')
+          .eq('id', item.id)
+          .maybeSingle();
+        const quantity = parseInt(item.quantity) || 1;
+        const price = product ? parseFloat(product.price) : (parseFloat(item.price) || 0);
+        return {
+          id: item.id,
+          name: product?.name || item.name,
+          price,
+          quantity,
+          total: price * quantity,
+          category: product?.category || null,
+          restaurant_id: product?.restaurant_id || item.restaurant_id || null,
+        };
       })
     );
-    
-    const cartTotal = cartItems.reduce((sum, item, index) => {
-      const quantity = parseInt(item.quantity) || 1;
-      const price = cartPrices[index]?.price || parseFloat(item.price) || 0;
-      return sum + (price * quantity);
-    }, 0);
-    
-    let discountAmount = 0;
-    
-    if (coupon.discount_type === 'percentage') {
-      discountAmount = Math.round((cartTotal * coupon.discount_value) / 100);
-    } else {
-      // Flat discount
-      discountAmount = Math.min(coupon.discount_value, cartTotal);
+
+    const serverCalculatedTotal = priced.reduce((sum, it) => sum + it.total, 0);
+    const resolvedRestaurantId = priced.find((p) => p.restaurant_id)?.restaurant_id || null;
+
+    // ── Preview room-delivery charge using the same server tiers ─────────────
+    let previewRoomDeliveryCharge = 0;
+    if (deliveryType === 'room') {
+      const totalItems = priced.reduce((s, it) => s + (it.quantity || 1), 0);
+      const isGirls = hostelType === 'girls';
+      if (totalItems <= 2) previewRoomDeliveryCharge = isGirls ? 20 : 15;
+      else if (totalItems <= 4) previewRoomDeliveryCharge = 30;
+      else if (totalItems <= 6) previewRoomDeliveryCharge = 55;
+      else if (totalItems <= 8) previewRoomDeliveryCharge = 59;
+      else previewRoomDeliveryCharge = 69;
     }
-    
-    // Ensure discount doesn't exceed cart total
-    discountAmount = Math.min(discountAmount, cartTotal);
-    const finalTotal = cartTotal - discountAmount;
-    
-    console.log('Coupon validation result:', {
-      cartTotal,
-      discountAmount,
-      finalTotal,
-      itemsVerified: cartPrices.filter(p => p.found).length
+
+    const result = await applyCouponServerSide(supabase, {
+      couponCode,
+      verifiedItems: priced,
+      serverCalculatedTotal,
+      deliveryType: deliveryType || 'normal',
+      roomDeliveryCharge: previewRoomDeliveryCharge,
+      customerId: customerId || null,
+      restaurantId: resolvedRestaurantId,
     });
-    
-    res.json({
+
+    if (result.error) {
+      const status = result.error.code === 'INVALID_CODE' ? 404 : 400;
+      return res.status(status).json({ success: false, message: result.error.message, error_code: result.error.code });
+    }
+    if (!result.applied) {
+      return res.status(400).json({ success: false, message: 'This coupon does not apply to your order.' });
+    }
+
+    const discountAmount = result.discountAmount || 0;
+    const roomDeliveryDiscount = result.roomDeliveryDiscount || 0;
+    const finalTotal = Math.max(0, serverCalculatedTotal - discountAmount);
+
+    const savings = [];
+    if (discountAmount > 0) savings.push(`₹${discountAmount} off food`);
+    if (roomDeliveryDiscount > 0) savings.push('free room delivery');
+    if (result.waiveGst) savings.push('GST waived');
+
+    return res.json({
       success: true,
-      message: `Coupon applied! You save ₹${discountAmount}!`,
+      message: savings.length ? `Coupon applied! ${savings.join(' + ')}.` : 'Coupon applied!',
       coupon: {
-        code: coupon.coupon_code,
-        category: 'fastfood',
-        couponType: 'fastfood',
-        discountType: coupon.discount_type,
-        discountValue: coupon.discount_value
+        code: result.appliedCoupon.code,
+        name: result.appliedCoupon.name,
+        benefitType: result.appliedCoupon.benefitType,
+        discountType: result.appliedCoupon.discountType,
+        discountValue: result.appliedCoupon.discountValue,
+        freeRoomDelivery: result.freeRoomDelivery,
+        waiveGst: result.waiveGst,
       },
-      eligibleItems: cartItems.map(item => ({
-        id: item.id,
-        name: item.name,
-        price: item.price,
-        quantity: item.quantity
-      })),
       pricing: {
-        eligibleTotal: cartTotal,
+        eligibleTotal: serverCalculatedTotal,
+        originalTotal: serverCalculatedTotal,
         discountAmount,
-        originalTotal: cartTotal,
-        finalTotal
-      }
+        finalTotal,
+        roomDeliveryDiscount,
+        originalRoomDeliveryCharge: previewRoomDeliveryCharge,
+        finalRoomDeliveryCharge: result.finalRoomDeliveryCharge,
+      },
     });
   } catch (error) {
     console.error('Error validating coupon:', error);

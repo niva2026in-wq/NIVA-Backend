@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const dotenv = require('dotenv');
@@ -115,7 +115,7 @@ app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
 
-// RAW BODY for Razorpay webhooks — MUST be before express.json()
+// RAW BODY for Razorpay webhooks � MUST be before express.json()
 const WEBHOOK_PATHS = ['/api/payment/webhook', '/api/webhook/razorpay'];
 function isWebhookPath(url = '') {
   const path = url.split('?')[0];
@@ -193,32 +193,18 @@ function safeCompareHex(a, b) {
 // Handle favicon.ico requests
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-// Health check endpoint to verify database connection
+// Health check endpoint � minimal response, no internal details exposed
 app.get('/api/health', async (req, res) => {
   try {
-    const { data, error } = await supabase.from('customers').select('count').limit(1);
+    const { error } = await supabase.from('customers').select('count').limit(1);
     if (error) {
-      return res.status(500).json({ 
-        status: 'unhealthy', 
-        database: 'disconnected',
-        error: error.message,
-        supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
-        supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
-      });
+      console.error('[HEALTH] Database check failed:', error.message);
+      return res.status(500).json({ status: 'unhealthy' });
     }
-    res.json({ 
-      status: 'healthy', 
-      database: 'connected',
-      supabaseUrl: 'configured',
-      supabaseKey: 'configured'
-    });
+    res.json({ status: 'healthy' });
   } catch (err) {
-    res.status(500).json({ 
-      status: 'error', 
-      message: err.message,
-      supabaseUrl: process.env.SUPABASE_URL ? 'configured' : 'MISSING',
-      supabaseKey: process.env.SUPABASE_SERVICE_KEY ? 'configured' : 'MISSING'
-    });
+    console.error('[HEALTH] Unexpected error:', err.message);
+    res.status(500).json({ status: 'error' });
   }
 });
 
@@ -231,151 +217,8 @@ const supabase = createClient(
 // ========================================
 // DEBUG: Order verification endpoint (protected by secret)
 // ========================================
-app.get('/api/debug/orders-check', async (req, res) => {
-  // Simple secret check — authenticateToken is defined later in the file
-  if (req.query.key !== process.env.ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Unauthorized' });
-  }
-  try {
-    console.log('ðŸ” [DEBUG] Orders check endpoint hit');
-
-    // 1. Check recent orders
-    const { data: recentOrders, error: ordersError } = await supabase
-      .from('orders')
-      .select('id, customer_name, total_amount, status, payment_id, razorpay_order_id, delivery_slot, delivery_date, coupon_code, created_at')
-      .order('created_at', { ascending: false })
-      .limit(10);
-
-    // 2. Check recent pending orders
-    const { data: pendingOrders, error: pendingError } = await supabase
-      .from('pending_orders')
-      .select('id, razorpay_order_id, customer_id, final_amount, status, delivery_slot, delivery_date, created_at')
-      .order('created_at', { ascending: false })
-      .limit(10);
-
-    // 3. Try inserting and deleting a test record to verify schema
-    let schemaTest = { success: false, message: '' };
-    const testRecord = {
-      customer_id: '00000000-0000-0000-0000-000000000000',
-      customer_name: '__SCHEMA_TEST__',
-      customer_email: 'test@test.com',
-      customer_phone: '0000000000',
-      items: '[]',
-      total_amount: 0,
-      status: 'placed',
-      payment_id: '__test_' + Date.now(),
-      payment_method: 'test',
-      delivery_slot: null,
-      delivery_date: null,
-      razorpay_order_id: '__test_' + Date.now(),
-      coupon_code: null,
-      coupon_discount: 0,
-      is_subscription: false,
-      placed_at: new Date().toISOString(),
-      delivery_dates: '[]'
-    };
-
-    const { data: testInsert, error: testInsertError } = await supabase
-      .from('orders')
-      .insert([testRecord])
-      .select()
-      .single();
-
-    if (testInsertError) {
-      schemaTest = { 
-        success: false, 
-        message: testInsertError.message,
-        code: testInsertError.code,
-        details: testInsertError.details,
-        hint: testInsertError.hint,
-        missingColumns: 'Check the error above â€” it likely mentions a missing column. Run fix_orders_table_migration.sql in Supabase SQL Editor.'
-      };
-    } else {
-      // Clean up test record
-      await supabase.from('orders').delete().eq('id', testInsert.id);
-      schemaTest = { success: true, message: 'All required columns exist. Schema is correct.' };
-    }
-
-    res.json({
-      success: true,
-      timestamp: new Date().toISOString(),
-      schemaTest,
-      recentOrders: {
-        count: (recentOrders || []).length,
-        error: ordersError?.message || null,
-        orders: recentOrders || []
-      },
-      pendingOrders: {
-        count: (pendingOrders || []).length,
-        error: pendingError?.message || null,
-        orders: pendingOrders || []
-      },
-      config: {
-        razorpayMode: razorpayKeyId?.startsWith('rzp_live_') ? 'LIVE' : 'TEST',
-        razorpayKeyConfigured: !!razorpayKeyId,
-        razorpaySecretConfigured: !!razorpayKeySecret,
-        supabaseConfigured: !!process.env.SUPABASE_URL && !!process.env.SUPABASE_SERVICE_KEY
-      }
-    });
-  } catch (error) {
-    console.error('âŒ [DEBUG] Orders check failed:', error.message);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
+// DEBUG endpoints removed for security
 // ========================================
-// DEBUG: Verify a specific payment ID (protected by secret)
-// ========================================
-app.get('/api/debug/payment-status/:paymentId', async (req, res) => {
-  if (req.query.key !== process.env.ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Unauthorized' });
-  }
-  try {
-    const { paymentId } = req.params;
-    console.log(`ðŸ” [DEBUG] Checking payment status for: ${paymentId}`);
-
-    // Check orders table
-    const { data: order } = await supabase
-      .from('orders')
-      .select('id, status, payment_id, total_amount, created_at')
-      .eq('payment_id', paymentId)
-      .single();
-
-    // Check pending_orders table
-    const { data: pendingOrder } = await supabase
-      .from('pending_orders')
-      .select('id, razorpay_order_id, status, final_amount, created_at')
-      .eq('payment_id', paymentId)
-      .single();
-
-    // Check Razorpay
-    let razorpayPayment = null;
-    try {
-      razorpayPayment = await razorpay.payments.fetch(paymentId);
-    } catch (e) {
-      razorpayPayment = { error: e.message };
-    }
-
-    res.json({
-      success: true,
-      paymentId,
-      orderInDB: order || null,
-      pendingOrderInDB: pendingOrder || null,
-      razorpayStatus: razorpayPayment ? {
-        status: razorpayPayment.status,
-        amount: razorpayPayment.amount,
-        method: razorpayPayment.method,
-        error: razorpayPayment.error
-      } : null,
-      diagnosis: !order && razorpayPayment?.status === 'captured'
-        ? 'âš ï¸ PAYMENT CAPTURED BUT NO ORDER IN DB â€” Order creation likely failed. Check server logs.'
-        : order ? ' Order exists in database' : 'â„¹ï¸ No order found'
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
 // ========================================
 // DELIVERY SLOT CONFIGURATION & VALIDATION
 // ========================================
@@ -403,7 +246,7 @@ const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
     return { valid: false, message: 'Cart is empty.' };
   }
 
-  // Instant Delivery has no time-window restriction — always valid if restaurant is online
+  // Instant Delivery has no time-window restriction � always valid if restaurant is online
   if (deliverySlot === DELIVERY_SLOTS.INSTANT) {
     return { valid: true };
   }
@@ -417,13 +260,13 @@ const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
     const now = new Date();
     const currentHour = now.getHours() + now.getMinutes() / 60;
 
-    // 12:00 PM – 2:00 PM → expires at 14:00 (2 PM)
+    // 12:00 PM � 2:00 PM ? expires at 14:00 (2 PM)
     if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && currentHour >= 14) {
-      return { valid: false, message: 'The 12:00 PM – 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
+      return { valid: false, message: 'The 12:00 PM � 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
     }
-    // 6:30 PM – 9:00 PM → expires at 21:00 (9 PM)
+    // 6:30 PM � 9:00 PM ? expires at 21:00 (9 PM)
     if (deliverySlot === DELIVERY_SLOTS.SLOT_630_9 && currentHour >= 21) {
-      return { valid: false, message: 'The 6:30 PM – 9:00 PM slot has already passed for today. Please pick a future date.' };
+      return { valid: false, message: 'The 6:30 PM � 9:00 PM slot has already passed for today. Please pick a future date.' };
     }
   }
 
@@ -503,7 +346,7 @@ const validateCategory = (category) => {
 // ========================================
 
 /**
- * Decode a Supabase JWT locally — no network call, no timeout.
+ * Decode a Supabase JWT locally � no network call, no timeout.
  * If SUPABASE_JWT_SECRET is set in .env, verifies the HS256 signature.
  * Otherwise decodes without signature check but still enforces expiry.
  */
@@ -555,7 +398,7 @@ const authenticateToken = async (req, res, next) => {
 
     const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-    // Decode JWT locally — no Supabase auth network call needed
+    // Decode JWT locally � no Supabase auth network call needed
     const { user, error } = decodeSupabaseJwt(token);
 
     if (error || !user || !user.id) {
@@ -686,16 +529,16 @@ const requireOwnOrder = async (req, res, next) => {
 console.log('Initializing Email Service...');
 try {
   validateEmailCredentials();
-  console.log('✓ Email credentials validated');
+  console.log('? Email credentials validated');
 } catch (error) {
   console.error('WARNING: Email configuration issue:', error.message);
-  console.error('  → Check EMAIL_USER and EMAIL_PASS in .env');
-  console.error('  → Email notifications will not work until configured.');
-  // Do NOT exit — allow the server to run without email
+  console.error('  ? Check EMAIL_USER and EMAIL_PASS in .env');
+  console.error('  ? Email notifications will not work until configured.');
+  // Do NOT exit � allow the server to run without email
 }
 
 // Razorpay Instance
-// Always use the keys from .env — do NOT auto-swap to test keys based on hostname.
+// Always use the keys from .env � do NOT auto-swap to test keys based on hostname.
 // Changing the key between order creation and checkout opening causes a 500 from Razorpay.
 const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
@@ -706,7 +549,7 @@ console.log('Environment:', isLocalhost ? 'LOCALHOST' : 'PRODUCTION');
 
 if (!razorpayKeyId || !razorpayKeySecret) {
   console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env');
-  console.error('  → Payment features will not work until configured.');
+  console.error('  ? Payment features will not work until configured.');
 }
 
 const razorpay = new Razorpay({
@@ -717,7 +560,7 @@ const razorpay = new Razorpay({
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
 if (isLocalhost && razorpayMode === 'LIVE') {
   console.warn(
-    '⚠️  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
+    '??  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
   );
 }
 console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
@@ -1073,7 +916,7 @@ const emailTemplates = {
               <div style="background-color: #F3F4F6; padding: 20px; border-radius: 8px; margin: 20px 0;">
                 <h3 style="margin-top: 0; color: #111;">Contact Us</h3>
                 <p> For Room Deliveries(Boys): <strong>9876027082</strong></p>
-                <p>ðŸŽ For Room Deliveries(Girls): <strong>9618263400</strong></p>
+                <p>🍎 For Room Deliveries(Girls): <strong>9618263400</strong></p>
                 <p> For Any Issues: <strong>9392178949</strong></p>
               </div>
               
@@ -1324,7 +1167,7 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
 // Routes
 
 // Create or update customer record (bypasses RLS using service key)
-app.post('/api/customers/upsert', async (req, res) => {
+app.post('/api/customers/upsert', authenticateToken, async (req, res) => {
   try {
     const { id, name, email, phone, college } = req.body;
     
@@ -1413,7 +1256,7 @@ app.post('/api/customers/upsert', async (req, res) => {
 });
 
 // Update customer profile (bypasses RLS using service key)
-app.put('/api/customers/update/:id', async (req, res) => {
+app.put('/api/customers/update/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, phone, college } = req.body;
@@ -1451,7 +1294,7 @@ app.put('/api/customers/update/:id', async (req, res) => {
 });
 
 // Get customer by ID (bypasses RLS using service key)
-app.get('/api/customers/:id', async (req, res) => {
+app.get('/api/customers/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1478,7 +1321,7 @@ app.get('/api/customers/:id', async (req, res) => {
 });
 
 // ============================================================
-// Saved Addresses — customer delivery addresses (saved_addresses)
+// Saved Addresses � customer delivery addresses (saved_addresses)
 // Uses the existing saved_addresses table. Service key bypasses RLS.
 // ============================================================
 
@@ -1493,7 +1336,7 @@ function normalizeHostelType(value) {
 }
 
 // List all saved addresses for a customer (default first, newest first)
-app.get('/api/customers/:id/addresses', async (req, res) => {
+app.get('/api/customers/:id/addresses', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
@@ -1518,7 +1361,7 @@ app.get('/api/customers/:id/addresses', async (req, res) => {
 });
 
 // Create a new saved address (first address is always the default)
-app.post('/api/customers/:id/addresses', async (req, res) => {
+app.post('/api/customers/:id/addresses', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const {
@@ -1589,7 +1432,7 @@ app.post('/api/customers/:id/addresses', async (req, res) => {
 });
 
 // Update an existing saved address
-app.put('/api/customers/:id/addresses/:addressId', async (req, res) => {
+app.put('/api/customers/:id/addresses/:addressId', authenticateToken, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     const {
@@ -1638,7 +1481,7 @@ app.put('/api/customers/:id/addresses/:addressId', async (req, res) => {
 });
 
 // Set a saved address as the default
-app.put('/api/customers/:id/addresses/:addressId/default', async (req, res) => {
+app.put('/api/customers/:id/addresses/:addressId/default', authenticateToken, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     if (!id || !addressId) {
@@ -1674,7 +1517,7 @@ app.put('/api/customers/:id/addresses/:addressId/default', async (req, res) => {
 });
 
 // Delete a saved address
-app.delete('/api/customers/:id/addresses/:addressId', async (req, res) => {
+app.delete('/api/customers/:id/addresses/:addressId', authenticateToken, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     if (!id || !addressId) {
@@ -2003,7 +1846,7 @@ app.put('/api/partner/delivery/:id/status', authenticateToken, requireRole('part
           <h2>Delivery Completed</h2>
           <p>Hi ${customer.name},</p>
           <p>Your fruit bowl has been delivered successfully!</p>
-          <p>Enjoy your fresh fruits. ðŸŽðŸŠðŸŒðŸ‡ðŸ“</p>
+          <p>Enjoy your fresh fruits. 🍎🍊🍌🍇🍓</p>
           <p>See you tomorrow!</p>
         `
       });
@@ -2111,10 +1954,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing required fields' });
     }
 
-    // ── NIVA Deliveries charge tiers (server-authoritative, matches roomDeliveryUtils.js) ──
-    // Boys hostel: 1-2 packets → ₹15. Girls hostel: 1-2 packets → ₹20.
-    // 3-4 → ₹30 (gender-neutral). 5-6 → ₹55. 7-8 → ₹59. 9+ → ₹69.
-    // DO NOT trust client-provided delivery charge — always recalculate here.
+    // -- NIVA Deliveries charge tiers (server-authoritative, matches roomDeliveryUtils.js) --
+    // Boys hostel: 1-2 packets ? ?15. Girls hostel: 1-2 packets ? ?20.
+    // 3-4 ? ?30 (gender-neutral). 5-6 ? ?55. 7-8 ? ?59. 9+ ? ?69.
+    // DO NOT trust client-provided delivery charge � always recalculate here.
     const hostelTypeNormalizedEarly = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
     const calculateCharge = (packets) => {
       const count = parseInt(packets) || 0;
@@ -2139,7 +1982,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     const serverCharge = calculateCharge(parseInt(numberOfPackets));
     const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
 
-    // ── COD calculation (NIVA Deliveries) ──
+    // -- COD calculation (NIVA Deliveries) --
     // The customer does NOT pay the food/order amount to NIVA.
     // NIVA only charges: delivery fee + 2% of the user-entered order amount.
     // The food amount is what the customer pays directly to the partner on collection.
@@ -2149,7 +1992,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     const codTax = (vendorOrderType === 'cod') ? Math.round(finalFoodAmount * 0.02) : 0;
 
     // NIVA-payable amount: delivery charge + 2% service fee only.
-    // For COD: food amount is paid by customer to partner separately — NOT included in NIVA charge.
+    // For COD: food amount is paid by customer to partner separately � NOT included in NIVA charge.
     const finalTotalAmount = serverCharge + codTax + penaltyFee;
     const maintenanceAmount = serverCharge - partnerAmount;
 
@@ -2179,7 +2022,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
     // ============================================================
     // ELIGIBILITY CHECK: At least one active+online+gender-matched partner must exist.
-    // If none, reject immediately — do not create an unassignable order.
+    // If none, reject immediately � do not create an unassignable order.
     // ============================================================
     const requiredPartnerGender = hostelTypeNormalized === 'boys' ? 'male' : 'female';
     const { data: eligiblePartners } = await supabase
@@ -2281,7 +2124,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(pendingWithNewCols, { onConflict: 'razorpay_order_id' }).select().single());
 
       if (pendingError && pendingError.code === 'PGRST204') {
-        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders — run migration');
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders � run migration');
         ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(basePendingRecord, { onConflict: 'razorpay_order_id' }).select().single());
       }
 
@@ -2361,8 +2204,8 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
 
       if (orderError && orderError.code === 'PGRST204') {
-        // Columns don't exist yet — insert without them (data is in settlement_breakdown)
-        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing — run add_room_delivery_columns.sql migration');
+        // Columns don't exist yet � insert without them (data is in settlement_breakdown)
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing � run add_room_delivery_columns.sql migration');
         ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
       }
 
@@ -2391,7 +2234,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
       });
 
-      // 2. Eligible partner notifications — awaited so the FCM push completes
+      // 2. Eligible partner notifications � awaited so the FCM push completes
       //    before the serverless function returns (COD room delivery).
       await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
         console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
@@ -2409,21 +2252,21 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
 
 // ============================================================================
-// NIVA FOODS — COD ADVANCE: INITIATE (Step 1 of 2)
+// NIVA FOODS � COD ADVANCE: INITIATE (Step 1 of 2)
 // ============================================================================
 // Validates the cart server-side, calculates the COD advance, and creates a
 // Razorpay order for ONLY the advance amount. The full food order is NOT yet
-// created — it is created only after advance payment is verified (Step 2).
+// created � it is created only after advance payment is verified (Step 2).
 //
-// COD ADVANCE RULE (final — NIVA Foods specific):
+// COD ADVANCE RULE (final � NIVA Foods specific):
 //   food_order_value <= 500  ->  advance = Rs.9  (flat)
 //   food_order_value >  500  ->  advance = 3% of food_order_value
-//   Calculation is based on food value ONLY — delivery fee is excluded.
+//   Calculation is based on food value ONLY � delivery fee is excluded.
 //
 // Returns: { success, razorpayOrderId, amount (paise), key, codAdvance,
 //            foodOrderValue, roomDeliveryCharge, remainingToCollect }
 // ============================================================================
-app.post('/api/orders/foods-cod-initiate', async (req, res) => {
+app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) => {
   try {
     const {
       customerId,
@@ -2439,7 +2282,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       vendorId: bodyVendorId,
     } = req.body;
 
-    // ── Basic validation ────────────────────────────────────────────────────
+    // -- Basic validation ----------------------------------------------------
     if (!customerId) {
       return res.status(400).json({ success: false, message: 'Customer ID is required.' });
     }
@@ -2450,7 +2293,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
     const vendorId = bodyVendorId || vendorCatalog.DEFAULT_VENDOR_ID;
     const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
 
-    // ── Restaurant availability check ───────────────────────────────────────
+    // -- Restaurant availability check ---------------------------------------
     if (isRestaurantUUID) {
       const { data: restaurantRow } = await supabase
         .from('restaurants')
@@ -2474,7 +2317,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       }
     }
 
-    // ── Delivery slot validation ─────────────────────────────────────────────
+    // -- Delivery slot validation ---------------------------------------------
     const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
     if (!slotValidation.valid) {
       return res.status(400).json({
@@ -2488,7 +2331,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       return res.status(400).json({ success: false, message: dateValidation.message });
     }
 
-    // ── Room delivery: server-authoritative charge + partner eligibility ─────
+    // -- Room delivery: server-authoritative charge + partner eligibility -----
     const VALID_HOSTEL_TYPES = ['girls', 'boys'];
     let serverRoomDeliveryCharge = 0;
 
@@ -2499,7 +2342,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       if (!hostelName || !hostelName.trim()) {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
-      // Existing NIVA Foods room delivery tier structure — unchanged
+      // Existing NIVA Foods room delivery tier structure � unchanged
       const totalCartItems = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
       const isGirlsHostel = hostelType === 'girls';
       if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
@@ -2528,7 +2371,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       }
     }
 
-    // ── Fetch customer ───────────────────────────────────────────────────────
+    // -- Fetch customer -------------------------------------------------------
     const { data: customer, error: custError } = await supabase
       .from('customers')
       .select('*')
@@ -2539,7 +2382,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Customer not found. Please log in again.' });
     }
 
-    // ── Validate cart items and resolve server prices ────────────────────────
+    // -- Validate cart items and resolve server prices ------------------------
     let serverCalculatedTotal = 0;
     const verifiedItems = [];
 
@@ -2574,7 +2417,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       });
     }
 
-    // ── In-stock check ───────────────────────────────────────────────────────
+    // -- In-stock check -------------------------------------------------------
     const verifiedItemIds = verifiedItems.map(i => i.id).filter(Boolean);
     if (verifiedItemIds.length > 0) {
       const { data: dbMenuItems, error: menuLookupError } = await supabase
@@ -2592,10 +2435,10 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       }
     }
 
-    // ── Coupon validation (server-side, shared couponEngine) ────────────────
+    // -- Coupon validation (server-side, shared couponEngine) ----------------
     // Supports food discounts AND the new Free Room Delivery benefit, with
     // restaurant/cuisine/min-order/usage-limit eligibility. The backend is the
-    // sole authority — client-supplied totals are never trusted.
+    // sole authority � client-supplied totals are never trusted.
     let discountAmount = 0;
     let appliedCoupon = null;
     const originalRoomDeliveryCharge = serverRoomDeliveryCharge;
@@ -2613,7 +2456,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
     });
 
     if (couponResult.error) {
-      // Coupon was supplied but is invalid — reject rather than silently charging
+      // Coupon was supplied but is invalid � reject rather than silently charging
       // the normal fee (Requirement: reject if invalid before order creation).
       return res.status(400).json({
         success: false,
@@ -2633,8 +2476,8 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       }
     }
 
-    // ── COD ADVANCE CALCULATION (server-authoritative) ───────────────────────
-    // Based on FOOD ORDER VALUE ONLY — delivery fee is excluded.
+    // -- COD ADVANCE CALCULATION (server-authoritative) -----------------------
+    // Based on FOOD ORDER VALUE ONLY � delivery fee is excluded.
     //
     //   food_order_value <= Rs.500  ->  cod_advance = Rs.9 (flat)
     //   food_order_value >  Rs.500  ->  cod_advance = 3% of food_order_value
@@ -2654,10 +2497,10 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       // (even a Rs.1000 order pays only Rs.9 online).
       codAdvancePaise = 900;
     } else if (foodOrderValuePaise <= 50000) {
-      // food_order_value <= Rs.500 — flat Rs.9
+      // food_order_value <= Rs.500 � flat Rs.9
       codAdvancePaise = 900;
     } else {
-      // food_order_value > Rs.500 — 3% rounded to nearest paisa
+      // food_order_value > Rs.500 � 3% rounded to nearest paisa
       codAdvancePaise = Math.round(foodOrderValuePaise * 0.03);
     }
     const codAdvance = codAdvancePaise / 100; // e.g. 9.00, 15.03, 18.00, 30.00
@@ -2668,13 +2511,13 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
     const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
     // The partner collects the FULL food order value at the door.
-    // The COD advance is NIVA's platform fee — it is separate from the food payment.
+    // The COD advance is NIVA's platform fee � it is separate from the food payment.
     // Do NOT deduct the advance from what the partner collects.
     const remainingToCollect = foodOrderValue;
 
     console.log(`[FOODS-COD-INITIATE] food=Rs.${foodOrderValue} advance=Rs.${codAdvance} roomFee=Rs.${serverRoomDeliveryCharge} razorpayTotal=Rs.${totalRazorpayAmountRupees} partnerCollects=Rs.${remainingToCollect}`);
 
-    // ── Resolve restaurant ───────────────────────────────────────────────────
+    // -- Resolve restaurant ---------------------------------------------------
     const { restaurantId: resolvedRestaurantId, error: restaurantError } =
       await resolveRestaurantFromItems(verifiedItems);
     if (restaurantError) {
@@ -2690,7 +2533,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       resolvedVendorName = restRow?.name || null;
     }
 
-    // ── Create Razorpay order for advance amount only ────────────────────────
+    // -- Create Razorpay order for advance amount only ------------------------
     const razorpayOrder = await razorpay.orders.create({
       amount: totalRazorpayPaise,
       currency: 'INR',
@@ -2711,7 +2554,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       });
     }
 
-    // ── Store in pending_orders for verification ─────────────────────────────
+    // -- Store in pending_orders for verification -----------------------------
     // payment_type = 'cod_advance' tells verify-foods-cod-advance to build a COD
     // order (not prepaid). All order data is preserved here until payment succeeds.
     const { error: pendingError } = await supabase
@@ -2765,7 +2608,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
       success: true,
       key: razorpayKeyId,
       razorpayOrderId: razorpayOrder.id,
-      amount: razorpayOrder.amount,              // paise — Razorpay uses this
+      amount: razorpayOrder.amount,              // paise � Razorpay uses this
       amountInRupees: totalRazorpayAmountRupees, // for display
       codAdvance,                                // advance only (Rs.9 or 3%)
       foodOrderValue,
@@ -2780,7 +2623,7 @@ app.post('/api/orders/foods-cod-initiate', async (req, res) => {
 });
 
 // ============================================================================
-// NIVA FOODS — COD ADVANCE: VERIFY PAYMENT & CREATE ORDER (Step 2 of 2)
+// NIVA FOODS � COD ADVANCE: VERIFY PAYMENT & CREATE ORDER (Step 2 of 2)
 // ============================================================================
 // Called after the customer successfully pays the COD advance via Razorpay.
 // Verifies the HMAC signature and confirms capture with Razorpay, then creates
@@ -2818,7 +2661,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       return res.status(500).json({ success: false, message: 'Payment verification not configured.' });
     }
 
-    // ── Step 1: Verify Razorpay HMAC signature ───────────────────────────────
+    // -- Step 1: Verify Razorpay HMAC signature -------------------------------
     const sigBody = `${razorpay_order_id}|${razorpay_payment_id}`;
     const expectedSig = crypto
       .createHmac('sha256', razorpayKeySecret)
@@ -2830,7 +2673,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid payment signature.' });
     }
 
-    // ── Step 2: Idempotency — return existing order if already created ───────
+    // -- Step 2: Idempotency � return existing order if already created -------
     const { data: existingOrder } = await supabase
       .from('orders')
       .select('*')
@@ -2838,11 +2681,11 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       .maybeSingle();
 
     if (existingOrder) {
-      console.log('[VERIFY-COD-ADVANCE] Duplicate callback — order already exists:', existingOrder.id);
+      console.log('[VERIFY-COD-ADVANCE] Duplicate callback � order already exists:', existingOrder.id);
       // The Razorpay webhook (source of truth) most likely created this order
       // already. On serverless (Vercel) the webhook's own FCM push is unreliable
       // because the instance freezes right after responding. This verify call is
-      // the reliable, client-driven path, so re-fire the new-order push here —
+      // the reliable, client-driven path, so re-fire the new-order push here �
       // exactly like the prepaid /api/payment/verify "order already exists" branch.
       // Client-side alerting is idempotent per orderId, so a duplicate push
       // never causes a double siren.
@@ -2858,7 +2701,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       });
     }
 
-    // ── Step 3: Confirm payment captured with Razorpay ───────────────────────
+    // -- Step 3: Confirm payment captured with Razorpay -----------------------
     let payment;
     try {
       payment = await razorpay.payments.fetch(razorpay_payment_id);
@@ -2878,7 +2721,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       });
     }
 
-    // ── Step 4: Load pending_order (holds all COD order data) ────────────────
+    // -- Step 4: Load pending_order (holds all COD order data) ----------------
     const { data: pending, error: pendingErr } = await supabase
       .from('pending_orders')
       .select('*')
@@ -2903,7 +2746,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       });
     }
 
-    // ── Step 5: Amount integrity check ───────────────────────────────────────
+    // -- Step 5: Amount integrity check ---------------------------------------
     const expectedPaise = Math.round(Number(pending.final_amount) * 100);
     if (payment.amount !== expectedPaise) {
       console.error(`[VERIFY-COD-ADVANCE] Amount mismatch: expected ${expectedPaise} got ${payment.amount}`);
@@ -2918,7 +2761,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       });
     }
 
-    // ── Step 6: Race-condition idempotency re-check ───────────────────────────
+    // -- Step 6: Race-condition idempotency re-check ---------------------------
     const { data: raceCheck } = await supabase
       .from('orders')
       .select('id')
@@ -2947,7 +2790,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       });
     }
 
-    // ── Step 7: Resolve customer details ────────────────────────────────────
+    // -- Step 7: Resolve customer details ------------------------------------
     let cust = {
       customer_name: customer_name || 'Customer',
       customer_email: customer_email || '',
@@ -2982,24 +2825,24 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       } catch { /* ignore parse errors */ }
     }
 
-    // ── Step 8: Reconstruct COD amounts from pending_order ───────────────────
+    // -- Step 8: Reconstruct COD amounts from pending_order -------------------
     // food_amount = full food order value   (stored in pending_orders.food_amount)
     // cod_tax     = cod advance amount      (stored in pending_orders.cod_tax)
     // final_amount= advance + room fee      (what Razorpay actually collected)
     const foodOrderValue = parseFloat(pending.food_amount) || 0;
     const codAdvance = parseFloat(pending.cod_tax) || 0;
     const serverRoomDeliveryCharge = parseFloat(pending.room_delivery_charge) || 0;
-    // Partner collects the FULL food order value — the advance is NIVA's fee, not a deduction.
+    // Partner collects the FULL food order value � the advance is NIVA's fee, not a deduction.
     const remainingToCollect = foodOrderValue;
     const resolvedDeliveryType = pending.delivery_type || 'normal';
 
     console.log(`[VERIFY-COD-ADVANCE] food=Rs.${foodOrderValue} advance=Rs.${codAdvance} roomFee=Rs.${serverRoomDeliveryCharge} remaining=Rs.${remainingToCollect}`);
 
-    // ── Step 9: Resolve status and delivery type ────────────────────────────
+    // -- Step 9: Resolve status and delivery type ----------------------------
     const { status: resolvedStatus, deliveryType: finalDeliveryType } =
       resolveOrderStatusAndDeliveryType(resolvedDeliveryType);
 
-    // ── Step 10: Build order items array ─────────────────────────────────────
+    // -- Step 10: Build order items array -------------------------------------
     const parsedItems = typeof pending.items === 'string'
       ? JSON.parse(pending.items)
       : pending.items;
@@ -3012,7 +2855,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       type: item.type || item.productType || 'fastfood',
     }));
 
-    // ── Step 11: Generate order number (best-effort) ──────────────────────────
+    // -- Step 11: Generate order number (best-effort) --------------------------
     let orderNumber = null;
     if (pending.restaurant_id) {
       try {
@@ -3036,15 +2879,15 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       }
     }
 
-    // ── Step 12: Insert COD order into orders table ───────────────────────────
+    // -- Step 12: Insert COD order into orders table ---------------------------
     //
     // Field semantics:
-    //   payment_method     = 'cod'                — this is still a COD order
-    //   payment_id         = razorpay_payment_id  — proof of advance payment
+    //   payment_method     = 'cod'                � this is still a COD order
+    //   payment_id         = razorpay_payment_id  � proof of advance payment
     //   razorpay_order_id  = Razorpay order for advance
     //   total_amount       = cod_advance + room_delivery_charge (NIVA received online)
     //   food_amount        = full food order value (partner responsibility)
-    //   cod_advance        = amount already paid online — DO NOT collect again
+    //   cod_advance        = amount already paid online � DO NOT collect again
     //   cod_tax            = cod_advance (reuses existing analytics column)
     //   remaining_to_collect = food_amount  (partner collects FULL food value at door;
     //                           the advance is NIVA's fee, not a deduction)
@@ -3124,7 +2967,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
 
     console.log(`[VERIFY-COD-ADVANCE] COD order created: ${savedOrder.id} | food=Rs.${foodOrderValue} advance=Rs.${codAdvance} remaining=Rs.${remainingToCollect}`);
 
-    // ── Step 13: Mark pending_order as paid ──────────────────────────────────
+    // -- Step 13: Mark pending_order as paid ----------------------------------
     await supabase
       .from('pending_orders')
       .update({
@@ -3134,7 +2977,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       })
       .eq('razorpay_order_id', razorpay_order_id);
 
-    // ── Step 14: Record coupon redemption + bump usage (idempotent) ──────────
+    // -- Step 14: Record coupon redemption + bump usage (idempotent) ----------
     // recordRedemption writes an immutable coupon_redemptions ledger row and
     // atomically increments coupons.times_used exactly once per order+coupon,
     // so duplicate callbacks / retries can never double-count.
@@ -3143,7 +2986,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
         .catch(err => console.error('[VERIFY-COD-ADVANCE] recordRedemption failed (non-fatal):', err.message));
     }
 
-    // ── Step 15: Send customer confirmation email (non-blocking) ─────────────
+    // -- Step 15: Send customer confirmation email (non-blocking) -------------
     // payment_method = 'cod' so the email correctly identifies this as a COD order.
     // The email does NOT say the full amount was prepaid.
     sendEmailsToAll('orderPlaced', {
@@ -3159,7 +3002,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       console.error('[VERIFY-COD-ADVANCE] Customer email failed (non-fatal):', err.message);
     });
 
-    // ── Step 16: Notify restaurant + eligible partners ───────────────────────
+    // -- Step 16: Notify restaurant + eligible partners -----------------------
     // Uses the EXACT same notifier as prepaid NIVA Foods orders.
     // Restaurant app receives COD order tag unchanged.
     // Partner app shows food_amount and cod_advance via existing fields.
@@ -3193,7 +3036,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
 
 // Create Razorpay order - SECURE VERSION
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
-app.post('/api/payment/create-order', async (req, res) => {
+app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
   try {
     const {
       cartItems,
@@ -3218,7 +3061,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
 
     if (isRestaurantUUID) {
-      // Direct restaurant lookup — check is_active and restaurant_available
+      // Direct restaurant lookup � check is_active and restaurant_available
       const { data: restaurantRow } = await supabase
         .from('restaurants')
         .select('id, name, is_active, restaurant_available')
@@ -3241,7 +3084,7 @@ app.post('/api/payment/create-order', async (req, res) => {
         });
       }
 
-      // ── Coco and Crave: Instant Delivery is NOT allowed ──
+      // -- Coco and Crave: Instant Delivery is NOT allowed --
       // This restaurant only supports scheduled/slot delivery (arrives after 7 PM).
       // Reject any attempt to place an Instant Delivery order for this restaurant,
       // even if triggered via client-side manipulation.
@@ -3332,9 +3175,9 @@ app.post('/api/payment/create-order', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
 
-      // ── NIVA Foods Room Delivery fee: quantity + gender-based tiers (server-authoritative) ──
+      // -- NIVA Foods Room Delivery fee: quantity + gender-based tiers (server-authoritative) --
       // DO NOT trust the client-supplied roomDeliveryCharge.
-      // 1-2 items → ₹15 boys / ₹20 girls | 3-4 → ₹30 | 5-6 → ₹55 | 7-8 → ₹59 | 9+ → ₹69
+      // 1-2 items ? ?15 boys / ?20 girls | 3-4 ? ?30 | 5-6 ? ?55 | 7-8 ? ?59 | 9+ ? ?69
       const totalCartItems = Array.isArray(cartItems)
         ? cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0)
         : 1;
@@ -3346,11 +3189,11 @@ app.post('/api/payment/create-order', async (req, res) => {
       else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
       else                          serverRoomDeliveryCharge = 69;
 
-      console.log(`[CREATE-ORDER] Room delivery: ${totalCartItems} items, ${hostelType} → ₹${serverRoomDeliveryCharge} (client sent ₹${roomDeliveryCharge})`);
+      console.log(`[CREATE-ORDER] Room delivery: ${totalCartItems} items, ${hostelType} ? ?${serverRoomDeliveryCharge} (client sent ?${roomDeliveryCharge})`);
     }
 
     // ELIGIBILITY CHECK for room delivery: reject order if no eligible online partner matches gender
-    // This is a HARD REQUIREMENT — room delivery MUST have an eligible online partner.
+    // This is a HARD REQUIREMENT � room delivery MUST have an eligible online partner.
     // This check also covers Instant + Room Delivery (delivery_mode=instant, delivery_type=room).
     if (deliveryType === 'room') {
       const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
@@ -3578,7 +3421,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     // Validates: Requirements 10.3, 10.4, 10.5, 6.5
     // ========================================================================
     {
-      // Use the item UUIDs already resolved from the catalog — never match by name
+      // Use the item UUIDs already resolved from the catalog � never match by name
       // (matching by name across all restaurants could falsely block an item
       //  that is in-stock at the target restaurant but out-of-stock elsewhere)
       const verifiedItemIds = verifiedItems.map(item => item.id).filter(Boolean);
@@ -3634,7 +3477,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     }
 
     // ========================================================================
-    // APPLY COUPON (if any) — server-authoritative via shared couponEngine
+    // APPLY COUPON (if any) � server-authoritative via shared couponEngine
     // Supports food discounts AND Free Room Delivery with restaurant/cuisine/
     // min-order/usage eligibility. The client is never the authority.
     // ========================================================================
@@ -3655,7 +3498,7 @@ app.post('/api/payment/create-order', async (req, res) => {
     });
 
     if (couponResult.error) {
-      // Coupon supplied but invalid — reject so the customer is not charged the
+      // Coupon supplied but invalid � reject so the customer is not charged the
       // normal fee after a coupon was shown as applied.
       return res.status(400).json({
         success: false,
@@ -3821,7 +3664,7 @@ app.post('/api/payment/create-order', async (req, res) => {
 });
 
 /**
- * Payment verify (backup) — webhook is source of truth (lib/paymentVerifyHandler.js)
+ * Payment verify (backup) � webhook is source of truth (lib/paymentVerifyHandler.js)
  */
 app.post('/api/payment/verify', (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
@@ -3830,7 +3673,7 @@ app.post('/api/orders/verify-payment', (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
 );
 
-app.get('/api/payment/:paymentId', async (req, res) => {
+app.get('/api/payment/:paymentId', authenticateToken, async (req, res) => {
   try {
     const { paymentId } = req.params;
     const payment = await razorpay.payments.fetch(paymentId);
@@ -3850,18 +3693,18 @@ app.get('/api/payment/:paymentId', async (req, res) => {
  * Checks Razorpay API for actual payment status and creates the order if captured.
  * ============================================================================
  */
-app.post('/api/payment/recover', (req, res) =>
+app.post('/api/payment/recover', authenticateToken, (req, res) =>
   handlePaymentRecover(req, res, { razorpay })
 );
 
 /**
- * Razorpay webhook — source of truth (lib/paymentWebhookHandler.js)
+ * Razorpay webhook � source of truth (lib/paymentWebhookHandler.js)
  * On Vercel, vercel.json routes this path to api/payment/webhook.js instead.
  */
 app.post('/api/payment/webhook', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
 app.post('/api/webhook/razorpay', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
 
-// Create Order (backward-compatible fallback â€” primary flow now uses /api/payment/verify)
+// Create Order (backward-compatible fallback — primary flow now uses /api/payment/verify)
 // SECURITY: Protected - Only authenticated users can create orders
 app.post('/api/orders', authenticateToken, async (req, res) => {
   try {
@@ -3907,7 +3750,7 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
         .single();
 
       if (existingOrder) {
-        console.log(`â„¹ï¸ Order already exists for payment_id ${payment_id} â€” returning existing order`);
+        console.log(`ℹ️ Order already exists for payment_id ${payment_id} — returning existing order`);
         return res.json({ success: true, order: existingOrder, duplicate: true });
       }
     }
@@ -3990,12 +3833,12 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     // Also trigger targeted restaurant + partner notifications based on order type.
     // AWAITED so the FCM push completes before the serverless function returns.
     if (data.restaurant_id) {
-      // NIVA Foods order (Normal or Room Delivery) — notify restaurant owner + eligible partners
+      // NIVA Foods order (Normal or Room Delivery) � notify restaurant owner + eligible partners
       await notifyNivaFoodsOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
       });
     } else if (data.delivery_type === 'room') {
-      // NIVA Deliveries (external room delivery, no restaurant) — notify eligible partners
+      // NIVA Deliveries (external room delivery, no restaurant) � notify eligible partners
       await notifyNivaDeliveriesOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
@@ -4048,8 +3891,8 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
 
     // Parse JSON fields and add a normalized display label.
     // NIVA Foods Room Delivery introduces two additional customer-visible statuses:
-    //   - 'prepared'          → "Order Prepared"
-    //   - 'arrived_at_campus' → "Arrived at Campus"
+    //   - 'prepared'          ? "Order Prepared"
+    //   - 'arrived_at_campus' ? "Arrived at Campus"
     // For room-delivery orders, 'out_for_delivery' displays as
     // "Delivery Partner Took Order" (the customer never sees the words
     // "Out for Delivery" for room delivery).
@@ -4098,7 +3941,7 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       // Clean up the joined object from the response
       const { restaurants, ...orderWithoutJoin } = order;
 
-      // ── Partner Phone Visibility ──────────────────────────────────────
+      // -- Partner Phone Visibility --------------------------------------
       // The delivery partner's phone number is exposed to the customer as soon
       // as a partner is ASSIGNED to the order (partner_phone is only ever set
       // by the atomic accept/claim handler). The customer can then reach the
@@ -4263,7 +4106,7 @@ app.get('/api/products/by-category/:category', async (req, res) => {
   }
 });
 
-// ── Shared helper: build coupon column payload from the admin request body ──
+// -- Shared helper: build coupon column payload from the admin request body --
 // Only maps provided fields so PUT can do partial updates. All eligibility
 // fields default safely at the DB level (migration 017).
 function buildCouponPayload(body, { isCreate } = {}) {
@@ -4306,7 +4149,7 @@ function buildCouponPayload(body, { isCreate } = {}) {
   return payload;
 }
 
-// Get all coupons (Admin) — supports optional ?q= and ?status=active|inactive|expired|all
+// Get all coupons (Admin) � supports optional ?q= and ?status=active|inactive|expired|all
 // SECURITY: Protected - Only authenticated Admins can view coupons
 app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4337,7 +4180,7 @@ app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (re
   }
 });
 
-// Coupon meta (Admin) — active restaurants + distinct cuisines/categories for
+// Coupon meta (Admin) � active restaurants + distinct cuisines/categories for
 // the create/edit multi-selects. Fetched dynamically (never hardcoded).
 app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4355,7 +4198,7 @@ app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), asyn
   }
 });
 
-// Create coupon (Admin) — full field set incl. Free Room Delivery + eligibility
+// Create coupon (Admin) � full field set incl. Free Room Delivery + eligibility
 // SECURITY: Protected - Only authenticated Admins can create coupons
 app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4402,7 +4245,7 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
   }
 });
 
-// Update coupon (Admin) — supports full edit AND quick enable/disable toggle
+// Update coupon (Admin) � supports full edit AND quick enable/disable toggle
 // SECURITY: Protected - Only authenticated Admins can update coupons
 app.put('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4476,7 +4319,7 @@ app.get('/api/admin/coupons/:id/usage', authenticateToken, requireRole('admin'),
   }
 });
 
-// Delete coupon (Admin) — safe: if the coupon has been redeemed, it is disabled
+// Delete coupon (Admin) � safe: if the coupon has been redeemed, it is disabled
 // (not hard-deleted) so historical order records remain intact.
 // SECURITY: Protected - Only authenticated Admins can delete coupons
 app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
@@ -4514,7 +4357,7 @@ app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), as
 // Validate and apply fastfood coupon
 app.post('/api/coupon/validate', async (req, res) => {
   try {
-    // deliveryType/hostelType/customerId are optional — when provided we can
+    // deliveryType/hostelType/customerId are optional � when provided we can
     // preview the Free Room Delivery benefit exactly as it will be applied at
     // order creation. The backend remains the sole authority; this is a preview.
     const { couponCode, cartItems, deliveryType, hostelType, customerId } = req.body;
@@ -4526,7 +4369,7 @@ app.post('/api/coupon/validate', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Cart items are required' });
     }
 
-    // ── Re-price the cart from the DB (never trust frontend prices) ──────────
+    // -- Re-price the cart from the DB (never trust frontend prices) ----------
     const priced = await Promise.all(
       cartItems.map(async (item) => {
         const { data: product } = await supabase
@@ -4551,7 +4394,7 @@ app.post('/api/coupon/validate', async (req, res) => {
     const serverCalculatedTotal = priced.reduce((sum, it) => sum + it.total, 0);
     const resolvedRestaurantId = priced.find((p) => p.restaurant_id)?.restaurant_id || null;
 
-    // ── Preview room-delivery charge using the same server tiers ─────────────
+    // -- Preview room-delivery charge using the same server tiers -------------
     let previewRoomDeliveryCharge = 0;
     if (deliveryType === 'room') {
       const totalItems = priced.reduce((s, it) => s + (it.quantity || 1), 0);
@@ -4586,7 +4429,7 @@ app.post('/api/coupon/validate', async (req, res) => {
     const finalTotal = Math.max(0, serverCalculatedTotal - discountAmount);
 
     const savings = [];
-    if (discountAmount > 0) savings.push(`₹${discountAmount} off food`);
+    if (discountAmount > 0) savings.push(`?${discountAmount} off food`);
     if (roomDeliveryDiscount > 0) savings.push('free room delivery');
     if (result.waiveGst) savings.push('GST waived');
 
@@ -4623,51 +4466,42 @@ app.get('/health', (req, res) => {
   res.json({ status: 'OK', message: 'Server is running' });
 });
 
-// Root route - helps verify backend is accessible
+// Root route - minimal response, no route disclosure
 app.get('/', (req, res) => {
-  res.json({ 
-    status: 'OK', 
-    message: 'NIVA Backend API is running',
-    version: '1.0.0',
-    endpoints: {
-      health: '/health',
-      customers: '/api/customers/:id',
-      orders: '/api/customer/order'
-    }
-  });
+  res.status(200).json({ status: 'OK' });
 });
 
-// ─── Partner Management Router (new multi-partner system) ─────────────────
+// --- Partner Management Router (new multi-partner system) -----------------
 // Handles: profile, online-status, available-orders, my-orders, settlement, slot-control
 // Also handles PUT /api/partner/orders/:orderId/status (owner-scoped transitions)
 app.use('/api/partner', partnerManagementRouter);
 
-// ─── Legacy Partner Orders Router (restaurant-partner-portal state machine) ─
+// --- Legacy Partner Orders Router (restaurant-partner-portal state machine) -
 // NOTE: This router is now shadowed by partnerManagementRouter for PUT /orders/:orderId/status
 // because partnerManagementRouter is mounted first at /api/partner.
-// Kept to avoid removing files — effectively unreachable for partner status transitions.
+// Kept to avoid removing files � effectively unreachable for partner status transitions.
 // The management router handles all partner order status updates with ownership checks.
 app.use('/api/partner/orders', partnerOrdersRouter);
 
-// ─── Admin Partners Router ─────────────────────────────────────────────────
+// --- Admin Partners Router -------------------------------------------------
 app.use('/api/admin/partners', adminPartnersRouter);
 
-// ─── Restaurant Portal Router ──────────────────────────────────────────────
+// --- Restaurant Portal Router ----------------------------------------------
 app.use('/api/restaurant-portal', restaurantPortalRouter);
 
-// ─── Mobile App Router (FCM token management + version check) ──────────────
+// --- Mobile App Router (FCM token management + version check) --------------
 app.use('/api/mobile', mobileRouter);
 
-// ─── Admin Restaurants Router ──────────────────────────────────────────────
+// --- Admin Restaurants Router ----------------------------------------------
 app.use('/api/admin/restaurants', adminRestaurantsRouter);
 
-// ─── Admin Analytics Router ────────────────────────────────────────────────
+// --- Admin Analytics Router ------------------------------------------------
 app.use('/api/admin/analytics', adminAnalyticsRouter);
 
-// ─── Delivery Availability Router ──────────────────────────────────────────
+// --- Delivery Availability Router ------------------------------------------
 app.use('/api/delivery', deliveryAvailabilityRouter);
 
-// ─── Upload Router (Presigned URL + R2 Delete) ─────────────────────────────
+// --- Upload Router (Presigned URL + R2 Delete) -----------------------------
 app.use('/api/upload', uploadRouter);
 
 // Handle 404 - Return JSON instead of HTML for API routes
@@ -4683,7 +4517,7 @@ app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
 
-// â”€â”€â”€ Vercel serverless export â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Vercel serverless export ───────────────────────────────────────────
 // Required for @vercel/node builder to route requests to Express
 module.exports = app;
 // Category Constants & Validation (for use in other modules)

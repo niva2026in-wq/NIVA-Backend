@@ -14,6 +14,7 @@ const { validateEmailCredentials, getTransporter } = require('./lib/emailService
 const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
 const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
+const pricing = require('./lib/pricing');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
 const partnerManagementRouter = require('./routes/partnerManagement');
@@ -115,7 +116,7 @@ app.use(compression()); // Gzip compression - reduces response size by 60-80%
 app.use(securityHeaders);
 app.use(rateLimitMiddleware);
 
-// RAW BODY for Razorpay webhooks — MUST be before express.json()
+// RAW BODY for Razorpay webhooks ï¿½ MUST be before express.json()
 const WEBHOOK_PATHS = ['/api/payment/webhook', '/api/webhook/razorpay'];
 function isWebhookPath(url = '') {
   const path = url.split('?')[0];
@@ -193,7 +194,7 @@ function safeCompareHex(a, b) {
 // Handle favicon.ico requests
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-// Health check endpoint — minimal response, no internal details exposed
+// Health check endpoint ï¿½ minimal response, no internal details exposed
 app.get('/api/health', async (req, res) => {
   try {
     const { error } = await supabase.from('customers').select('count').limit(1);
@@ -246,7 +247,7 @@ const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
     return { valid: false, message: 'Cart is empty.' };
   }
 
-  // Instant Delivery has no time-window restriction — always valid if restaurant is online
+  // Instant Delivery has no time-window restriction ï¿½ always valid if restaurant is online
   if (deliverySlot === DELIVERY_SLOTS.INSTANT) {
     return { valid: true };
   }
@@ -260,13 +261,13 @@ const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
     const now = new Date();
     const currentHour = now.getHours() + now.getMinutes() / 60;
 
-    // 12:00 PM – 2:00 PM ? expires at 14:00 (2 PM)
+    // 12:00 PM ï¿½ 2:00 PM ? expires at 14:00 (2 PM)
     if (deliverySlot === DELIVERY_SLOTS.SLOT_12_2 && currentHour >= 14) {
-      return { valid: false, message: 'The 12:00 PM – 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
+      return { valid: false, message: 'The 12:00 PM ï¿½ 2:00 PM slot has already passed for today. Please pick the evening slot or a future date.' };
     }
-    // 6:30 PM – 9:00 PM ? expires at 21:00 (9 PM)
+    // 6:30 PM ï¿½ 9:00 PM ? expires at 21:00 (9 PM)
     if (deliverySlot === DELIVERY_SLOTS.SLOT_630_9 && currentHour >= 21) {
-      return { valid: false, message: 'The 6:30 PM – 9:00 PM slot has already passed for today. Please pick a future date.' };
+      return { valid: false, message: 'The 6:30 PM ï¿½ 9:00 PM slot has already passed for today. Please pick a future date.' };
     }
   }
 
@@ -346,7 +347,7 @@ const validateCategory = (category) => {
 // ========================================
 
 /**
- * Decode a Supabase JWT locally — no network call, no timeout.
+ * Decode a Supabase JWT locally ï¿½ no network call, no timeout.
  * If SUPABASE_JWT_SECRET is set in .env, verifies the HS256 signature.
  * Otherwise decodes without signature check but still enforces expiry.
  */
@@ -398,7 +399,7 @@ const authenticateToken = async (req, res, next) => {
 
     const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-    // Decode JWT locally — no Supabase auth network call needed
+    // Decode JWT locally ï¿½ no Supabase auth network call needed
     const { user, error } = decodeSupabaseJwt(token);
 
     if (error || !user || !user.id) {
@@ -534,11 +535,11 @@ try {
   console.error('WARNING: Email configuration issue:', error.message);
   console.error('  ? Check EMAIL_USER and EMAIL_PASS in .env');
   console.error('  ? Email notifications will not work until configured.');
-  // Do NOT exit — allow the server to run without email
+  // Do NOT exit ï¿½ allow the server to run without email
 }
 
 // Razorpay Instance
-// Always use the keys from .env — do NOT auto-swap to test keys based on hostname.
+// Always use the keys from .env ï¿½ do NOT auto-swap to test keys based on hostname.
 // Changing the key between order creation and checkout opening causes a 500 from Razorpay.
 const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
@@ -1321,7 +1322,7 @@ app.get('/api/customers/:id', authenticateToken, async (req, res) => {
 });
 
 // ============================================================
-// Saved Addresses — customer delivery addresses (saved_addresses)
+// Saved Addresses ï¿½ customer delivery addresses (saved_addresses)
 // Uses the existing saved_addresses table. Service key bypasses RLS.
 // ============================================================
 
@@ -1957,18 +1958,17 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
     // -- NIVA Deliveries charge tiers (server-authoritative, matches roomDeliveryUtils.js) --
     // Boys hostel: 1-2 packets ? ?15. Girls hostel: 1-2 packets ? ?20.
     // 3-4 ? ?30 (gender-neutral). 5-6 ? ?55. 7-8 ? ?59. 9+ ? ?69.
-    // DO NOT trust client-provided delivery charge — always recalculate here.
+    // DO NOT trust client-provided delivery charge ï¿½ always recalculate here.
     const hostelTypeNormalizedEarly = (hostelType === 'male' || hostelType === 'boys') ? 'boys' : 'girls';
-    const calculateCharge = (packets) => {
-      const count = parseInt(packets) || 0;
-      if (count <= 0) return 0;
-      if (count <= 2) return hostelTypeNormalizedEarly === 'girls' ? 20 : 15;
-      if (count <= 4) return 30;
-      if (count <= 6) return 55;
-      if (count <= 8) return 59;
-      return 69;
-    };
 
+    // -- NIVA Deliveries customer delivery charge: FLAT Rs.29, every hostel, every packet count --
+    // (was packet-count-tiered Rs.15/20/30/55/59/69). DO NOT trust client-supplied charge.
+    const serverCharge = pricing.getNivaDeliveriesCharge();
+
+    // -- Delivery partner earning: UNCHANGED tiered structure. ------------------
+    // Partner payouts are a separate business rule from the customer-facing
+    // delivery charge and are explicitly preserved as-is (packet-count-tiered),
+    // per the requirement not to alter partner payout calculations.
     const calculatePartnerEarning = (packets) => {
       const count = parseInt(packets) || 0;
       if (count <= 0) return 0;
@@ -1978,22 +1978,30 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       if (count <= 8) return 40;
       return 45;
     };
-
-    const serverCharge = calculateCharge(parseInt(numberOfPackets));
     const partnerAmount = calculatePartnerEarning(parseInt(numberOfPackets));
 
-    // -- COD calculation (NIVA Deliveries) --
+    // -- Legacy vendor cash-handling fee (UNCHANGED) -----------------------------
     // The customer does NOT pay the food/order amount to NIVA.
-    // NIVA only charges: delivery fee + 2% of the user-entered order amount.
-    // The food amount is what the customer pays directly to the partner on collection.
+    // This pre-existing 2% fee is unrelated to the new prepaid/COD platform
+    // charges below ï¿½ it covers the delivery partner handling cash on NIVA's
+    // behalf for an external vendor (Swiggy/Amazon/etc.) COD order.
     const penaltyFee = 0;
     const finalFoodAmount = (vendorOrderType === 'cod') ? (parseFloat(foodAmount) || 0) : 0;
-    // codTax = 2% of user-entered order amount only (not delivery charge)
     const codTax = (vendorOrderType === 'cod') ? Math.round(finalFoodAmount * 0.02) : 0;
 
-    // NIVA-payable amount: delivery charge + 2% service fee only.
-    // For COD: food amount is paid by customer to partner separately — NOT included in NIVA charge.
-    const finalTotalAmount = serverCharge + codTax + penaltyFee;
+    // -- NEW: prepaid / COD platform charges on the Rs.29 delivery base ---------
+    // paymentMethod describes how the CUSTOMER pays NIVA for the delivery
+    // service itself (independent of vendorOrderType, which describes the
+    // underlying external vendor order's own payment status).
+    const isPrepaidForNiva = paymentMethod === 'online';
+    const prepaidCharge = isPrepaidForNiva
+      ? pricing.calculatePrepaidCharge(serverCharge)
+      : { percentAmount: 0, platformFee: 0 };
+    const prepaidPercentCharge = prepaidCharge.percentAmount;
+    const platformFee = prepaidCharge.platformFee;
+    const codPercentCharge = isPrepaidForNiva ? 0 : pricing.calculateCodPercentCharge(serverCharge);
+
+    const finalTotalAmount = serverCharge + codTax + penaltyFee + prepaidPercentCharge + platformFee + codPercentCharge;
     const maintenanceAmount = serverCharge - partnerAmount;
 
     if (serverCharge <= 0) {
@@ -2022,7 +2030,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
     // ============================================================
     // ELIGIBILITY CHECK: At least one active+online+gender-matched partner must exist.
-    // If none, reject immediately — do not create an unassignable order.
+    // If none, reject immediately ï¿½ do not create an unassignable order.
     // ============================================================
     const requiredPartnerGender = hostelTypeNormalized === 'boys' ? 'male' : 'female';
     const { data: eligiblePartners } = await supabase
@@ -2112,6 +2120,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
+        prepaid_percent_charge: prepaidPercentCharge,
+        platform_fee: platformFee,
+        cod_percent_charge: codPercentCharge,
+        pricing_version: pricing.PRICING_VERSION,
         settlement_breakdown: pendingSettlement,
         status: 'pending',
         created_at: new Date().toISOString(),
@@ -2124,7 +2136,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(pendingWithNewCols, { onConflict: 'razorpay_order_id' }).select().single());
 
       if (pendingError && pendingError.code === 'PGRST204') {
-        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders — run migration');
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform missing in pending_orders ï¿½ run migration');
         ({ data: pending, error: pendingError } = await supabase.from('pending_orders').upsert(basePendingRecord, { onConflict: 'razorpay_order_id' }).select().single());
       }
 
@@ -2148,7 +2160,14 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         customerName: customer.name,
         customerEmail: customer.email,
         customerPhone: customer.phone,
-        customerCollege: customer.college
+        customerCollege: customer.college,
+        pricing: {
+          deliveryCharge: serverCharge,
+          prepaidPercentCharge,
+          platformFee,
+          vendorCodHandlingFee: codTax,
+          finalAmount: finalTotalAmount,
+        }
       });
 
     } else {
@@ -2195,6 +2214,10 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         partner_amount: partnerAmount,
         vendor_amount: 0,
         maintenance_amount: maintenanceAmount,
+        prepaid_percent_charge: prepaidPercentCharge,
+        platform_fee: platformFee,
+        cod_percent_charge: codPercentCharge,
+        pricing_version: pricing.PRICING_VERSION,
         settlement_breakdown: JSON.stringify(settlementBreakdown),
       };
 
@@ -2204,8 +2227,8 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
 
       if (orderError && orderError.code === 'PGRST204') {
-        // Columns don't exist yet — insert without them (data is in settlement_breakdown)
-        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing — run add_room_delivery_columns.sql migration');
+        // Columns don't exist yet ï¿½ insert without them (data is in settlement_breakdown)
+        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing ï¿½ run add_room_delivery_columns.sql migration');
         ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
       }
 
@@ -2234,7 +2257,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
       });
 
-      // 2. Eligible partner notifications — awaited so the FCM push completes
+      // 2. Eligible partner notifications ï¿½ awaited so the FCM push completes
       //    before the serverless function returns (COD room delivery).
       await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
         console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
@@ -2252,16 +2275,16 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 
 
 // ============================================================================
-// NIVA FOODS — COD ADVANCE: INITIATE (Step 1 of 2)
+// NIVA FOODS ï¿½ COD ADVANCE: INITIATE (Step 1 of 2)
 // ============================================================================
 // Validates the cart server-side, calculates the COD advance, and creates a
 // Razorpay order for ONLY the advance amount. The full food order is NOT yet
-// created — it is created only after advance payment is verified (Step 2).
+// created ï¿½ it is created only after advance payment is verified (Step 2).
 //
-// COD ADVANCE RULE (final — NIVA Foods specific):
+// COD ADVANCE RULE (final ï¿½ NIVA Foods specific):
 //   food_order_value <= 500  ->  advance = Rs.9  (flat)
 //   food_order_value >  500  ->  advance = 3% of food_order_value
-//   Calculation is based on food value ONLY — delivery fee is excluded.
+//   Calculation is based on food value ONLY ï¿½ delivery fee is excluded.
 //
 // Returns: { success, razorpayOrderId, amount (paise), key, codAdvance,
 //            foodOrderValue, roomDeliveryCharge, remainingToCollect }
@@ -2342,14 +2365,9 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       if (!hostelName || !hostelName.trim()) {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
-      // Existing NIVA Foods room delivery tier structure — unchanged
-      const totalCartItems = cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0);
-      const isGirlsHostel = hostelType === 'girls';
-      if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
-      else if (totalCartItems <= 4) serverRoomDeliveryCharge = 30;
-      else if (totalCartItems <= 6) serverRoomDeliveryCharge = 55;
-      else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
-      else                          serverRoomDeliveryCharge = 69;
+      // NIVA Foods Room Delivery fee: hostel-based (server-authoritative).
+      // Saraswathi / Brahmaputra -> Rs.29 | every other hostel -> Rs.19
+      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
 
       const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
       const { data: eligiblePartners } = await supabase
@@ -2438,7 +2456,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // -- Coupon validation (server-side, shared couponEngine) ----------------
     // Supports food discounts AND the new Free Room Delivery benefit, with
     // restaurant/cuisine/min-order/usage-limit eligibility. The backend is the
-    // sole authority — client-supplied totals are never trusted.
+    // sole authority ï¿½ client-supplied totals are never trusted.
     let discountAmount = 0;
     let appliedCoupon = null;
     const originalRoomDeliveryCharge = serverRoomDeliveryCharge;
@@ -2456,7 +2474,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     });
 
     if (couponResult.error) {
-      // Coupon was supplied but is invalid — reject rather than silently charging
+      // Coupon was supplied but is invalid ï¿½ reject rather than silently charging
       // the normal fee (Requirement: reject if invalid before order creation).
       return res.status(400).json({
         success: false,
@@ -2477,7 +2495,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     }
 
     // -- COD ADVANCE CALCULATION (server-authoritative) -----------------------
-    // Based on FOOD ORDER VALUE ONLY — delivery fee is excluded.
+    // Based on FOOD ORDER VALUE ONLY ï¿½ delivery fee is excluded.
     //
     //   food_order_value <= Rs.500  ->  cod_advance = Rs.9 (flat)
     //   food_order_value >  Rs.500  ->  cod_advance = 3% of food_order_value
@@ -2490,20 +2508,15 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       return res.status(400).json({ success: false, message: 'Invalid order amount.' });
     }
 
-    const foodOrderValuePaise = Math.round(foodOrderValue * 100);
-    let codAdvancePaise;
-    if (couponWaiveGst) {
-      // "Waive GST" coupon: flat Rs.9 COD advance regardless of order value
-      // (even a Rs.1000 order pays only Rs.9 online).
-      codAdvancePaise = 900;
-    } else if (foodOrderValuePaise <= 50000) {
-      // food_order_value <= Rs.500 — flat Rs.9
-      codAdvancePaise = 900;
-    } else {
-      // food_order_value > Rs.500 — 3% rounded to nearest paisa
-      codAdvancePaise = Math.round(foodOrderValuePaise * 0.03);
-    }
-    const codAdvance = codAdvancePaise / 100; // e.g. 9.00, 15.03, 18.00, 30.00
+    // COD advance = NIVA Foods specific rule, now via centralized pricing module:
+    //   food_order_value <= Rs.500 -> flat Rs.9 (unchanged tier)
+    //   food_order_value >  Rs.500 -> 4% of food_order_value (was 3%)
+    const codAdvance = pricing.calculateFoodsCodAdvance(foodOrderValue, { waiveGst: couponWaiveGst });
+    // Informational breakdown field: the percent-tier portion only (0 at/below the Rs.500 flat tier)
+    const foodOrderValuePaiseForBreakdown = Math.round(foodOrderValue * 100);
+    const codPercentCharge = (!couponWaiveGst && foodOrderValuePaiseForBreakdown > pricing.COD_FLAT_THRESHOLD_PAISE)
+      ? codAdvance
+      : 0;
 
     // Total Razorpay charge = COD advance + room delivery fee (if applicable)
     // Room delivery fee is part of what NIVA collects online for room delivery.
@@ -2511,7 +2524,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
     // The partner collects the FULL food order value at the door.
-    // The COD advance is NIVA's platform fee — it is separate from the food payment.
+    // The COD advance is NIVA's platform fee ï¿½ it is separate from the food payment.
     // Do NOT deduct the advance from what the partner collects.
     const remainingToCollect = foodOrderValue;
 
@@ -2585,6 +2598,8 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
         coupon_room_discount: couponRoomDiscount,
         original_room_delivery_charge: originalRoomDeliveryCharge,
         coupon_waive_gst: couponWaiveGst,
+        cod_percent_charge: codPercentCharge,
+        pricing_version: pricing.PRICING_VERSION,
         restaurant_id: resolvedRestaurantId || null,
         vendor_name: resolvedVendorName,
         payment_type: 'cod_advance',
@@ -2608,9 +2623,10 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       success: true,
       key: razorpayKeyId,
       razorpayOrderId: razorpayOrder.id,
-      amount: razorpayOrder.amount,              // paise — Razorpay uses this
+      amount: razorpayOrder.amount,              // paise ï¿½ Razorpay uses this
       amountInRupees: totalRazorpayAmountRupees, // for display
-      codAdvance,                                // advance only (Rs.9 or 3%)
+      codAdvance,                                // advance only (Rs.9 flat or 4%)
+      codPercentCharge,
       foodOrderValue,
       roomDeliveryCharge: serverRoomDeliveryCharge,
       remainingToCollect,
@@ -2623,7 +2639,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
 });
 
 // ============================================================================
-// NIVA FOODS — COD ADVANCE: VERIFY PAYMENT & CREATE ORDER (Step 2 of 2)
+// NIVA FOODS ï¿½ COD ADVANCE: VERIFY PAYMENT & CREATE ORDER (Step 2 of 2)
 // ============================================================================
 // Called after the customer successfully pays the COD advance via Razorpay.
 // Verifies the HMAC signature and confirms capture with Razorpay, then creates
@@ -2673,7 +2689,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid payment signature.' });
     }
 
-    // -- Step 2: Idempotency — return existing order if already created -------
+    // -- Step 2: Idempotency ï¿½ return existing order if already created -------
     const { data: existingOrder } = await supabase
       .from('orders')
       .select('*')
@@ -2681,11 +2697,11 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       .maybeSingle();
 
     if (existingOrder) {
-      console.log('[VERIFY-COD-ADVANCE] Duplicate callback — order already exists:', existingOrder.id);
+      console.log('[VERIFY-COD-ADVANCE] Duplicate callback ï¿½ order already exists:', existingOrder.id);
       // The Razorpay webhook (source of truth) most likely created this order
       // already. On serverless (Vercel) the webhook's own FCM push is unreliable
       // because the instance freezes right after responding. This verify call is
-      // the reliable, client-driven path, so re-fire the new-order push here —
+      // the reliable, client-driven path, so re-fire the new-order push here ï¿½
       // exactly like the prepaid /api/payment/verify "order already exists" branch.
       // Client-side alerting is idempotent per orderId, so a duplicate push
       // never causes a double siren.
@@ -2832,7 +2848,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
     const foodOrderValue = parseFloat(pending.food_amount) || 0;
     const codAdvance = parseFloat(pending.cod_tax) || 0;
     const serverRoomDeliveryCharge = parseFloat(pending.room_delivery_charge) || 0;
-    // Partner collects the FULL food order value — the advance is NIVA's fee, not a deduction.
+    // Partner collects the FULL food order value ï¿½ the advance is NIVA's fee, not a deduction.
     const remainingToCollect = foodOrderValue;
     const resolvedDeliveryType = pending.delivery_type || 'normal';
 
@@ -2882,12 +2898,12 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
     // -- Step 12: Insert COD order into orders table ---------------------------
     //
     // Field semantics:
-    //   payment_method     = 'cod'                — this is still a COD order
-    //   payment_id         = razorpay_payment_id  — proof of advance payment
+    //   payment_method     = 'cod'                ï¿½ this is still a COD order
+    //   payment_id         = razorpay_payment_id  ï¿½ proof of advance payment
     //   razorpay_order_id  = Razorpay order for advance
     //   total_amount       = cod_advance + room_delivery_charge (NIVA received online)
     //   food_amount        = full food order value (partner responsibility)
-    //   cod_advance        = amount already paid online — DO NOT collect again
+    //   cod_advance        = amount already paid online ï¿½ DO NOT collect again
     //   cod_tax            = cod_advance (reuses existing analytics column)
     //   remaining_to_collect = food_amount  (partner collects FULL food value at door;
     //                           the advance is NIVA's fee, not a deduction)
@@ -3061,7 +3077,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     const isRestaurantUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
 
     if (isRestaurantUUID) {
-      // Direct restaurant lookup — check is_active and restaurant_available
+      // Direct restaurant lookup ï¿½ check is_active and restaurant_available
       const { data: restaurantRow } = await supabase
         .from('restaurants')
         .select('id, name, is_active, restaurant_available')
@@ -3175,25 +3191,16 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
 
-      // -- NIVA Foods Room Delivery fee: quantity + gender-based tiers (server-authoritative) --
+      // -- NIVA Foods Room Delivery fee: hostel-based (server-authoritative) --
       // DO NOT trust the client-supplied roomDeliveryCharge.
-      // 1-2 items ? ?15 boys / ?20 girls | 3-4 ? ?30 | 5-6 ? ?55 | 7-8 ? ?59 | 9+ ? ?69
-      const totalCartItems = Array.isArray(cartItems)
-        ? cartItems.reduce((sum, item) => sum + (parseInt(item.quantity) || 1), 0)
-        : 1;
+      // Saraswathi / Brahmaputra -> Rs.29 | every other hostel -> Rs.19
+      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
 
-      const isGirlsHostel = hostelType === 'girls';
-      if (totalCartItems <= 2)      serverRoomDeliveryCharge = isGirlsHostel ? 20 : 15;
-      else if (totalCartItems <= 4) serverRoomDeliveryCharge = 30;
-      else if (totalCartItems <= 6) serverRoomDeliveryCharge = 55;
-      else if (totalCartItems <= 8) serverRoomDeliveryCharge = 59;
-      else                          serverRoomDeliveryCharge = 69;
-
-      console.log(`[CREATE-ORDER] Room delivery: ${totalCartItems} items, ${hostelType} ? ?${serverRoomDeliveryCharge} (client sent ?${roomDeliveryCharge})`);
+      console.log(`[CREATE-ORDER] Room delivery: hostel="${hostelName}" -> Rs.${serverRoomDeliveryCharge} (client sent Rs.${roomDeliveryCharge})`);
     }
 
     // ELIGIBILITY CHECK for room delivery: reject order if no eligible online partner matches gender
-    // This is a HARD REQUIREMENT — room delivery MUST have an eligible online partner.
+    // This is a HARD REQUIREMENT ï¿½ room delivery MUST have an eligible online partner.
     // This check also covers Instant + Room Delivery (delivery_mode=instant, delivery_type=room).
     if (deliveryType === 'room') {
       const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
@@ -3421,7 +3428,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // Validates: Requirements 10.3, 10.4, 10.5, 6.5
     // ========================================================================
     {
-      // Use the item UUIDs already resolved from the catalog — never match by name
+      // Use the item UUIDs already resolved from the catalog ï¿½ never match by name
       // (matching by name across all restaurants could falsely block an item
       //  that is in-stock at the target restaurant but out-of-stock elsewhere)
       const verifiedItemIds = verifiedItems.map(item => item.id).filter(Boolean);
@@ -3477,7 +3484,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     }
 
     // ========================================================================
-    // APPLY COUPON (if any) — server-authoritative via shared couponEngine
+    // APPLY COUPON (if any) ï¿½ server-authoritative via shared couponEngine
     // Supports food discounts AND Free Room Delivery with restaurant/cuisine/
     // min-order/usage eligibility. The client is never the authority.
     // ========================================================================
@@ -3498,7 +3505,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     });
 
     if (couponResult.error) {
-      // Coupon supplied but invalid — reject so the customer is not charged the
+      // Coupon supplied but invalid ï¿½ reject so the customer is not charged the
       // normal fee after a coupon was shown as applied.
       return res.status(400).json({
         success: false,
@@ -3522,9 +3529,12 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // CALCULATE FINAL AMOUNT - Server-side only (includes room delivery charge)
     // ========================================================================
     const foodSubtotal = Math.max(serverCalculatedTotal - discountAmount, 0);
-    // A "Waive GST" coupon removes the 2% GST entirely.
-    const gstAmount = couponWaiveGst ? 0 : Math.round(foodSubtotal * 0.02);
-    const finalAmount = foodSubtotal + serverRoomDeliveryCharge + gstAmount;
+    // Prepaid charge = 3% of food subtotal + flat Rs.9 platform fee.
+    // A "Waive GST" coupon removes BOTH components entirely.
+    const prepaidCharge = pricing.calculatePrepaidCharge(foodSubtotal, { waiveGst: couponWaiveGst });
+    const prepaidPercentCharge = prepaidCharge.percentAmount;
+    const platformFee = prepaidCharge.platformFee;
+    const finalAmount = foodSubtotal + serverRoomDeliveryCharge + prepaidPercentCharge + platformFee;
 
     if (finalAmount <= 0) {
       return res.status(400).json({ 
@@ -3609,6 +3619,9 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         coupon_room_discount: couponRoomDiscount,
         original_room_delivery_charge: originalRoomDeliveryCharge,
         coupon_waive_gst: couponWaiveGst,
+        prepaid_percent_charge: prepaidPercentCharge,
+        platform_fee: platformFee,
+        pricing_version: pricing.PRICING_VERSION,
         restaurant_id: resolvedRestaurantId || null,
         vendor_name: resolvedVendorName,
         status: 'pending',
@@ -3647,6 +3660,10 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       pricing: {
         originalTotal: serverCalculatedTotal,
         discount: discountAmount,
+        foodSubtotal,
+        roomDeliveryCharge: serverRoomDeliveryCharge,
+        prepaidPercentCharge,
+        platformFee,
         finalAmount: finalAmount,
         couponApplied: appliedCoupon?.code || null
       },
@@ -3664,7 +3681,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
 });
 
 /**
- * Payment verify (backup) — webhook is source of truth (lib/paymentVerifyHandler.js)
+ * Payment verify (backup) ï¿½ webhook is source of truth (lib/paymentVerifyHandler.js)
  */
 app.post('/api/payment/verify', (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
@@ -3698,7 +3715,7 @@ app.post('/api/payment/recover', authenticateToken, (req, res) =>
 );
 
 /**
- * Razorpay webhook — source of truth (lib/paymentWebhookHandler.js)
+ * Razorpay webhook ï¿½ source of truth (lib/paymentWebhookHandler.js)
  * On Vercel, vercel.json routes this path to api/payment/webhook.js instead.
  */
 app.post('/api/payment/webhook', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
@@ -3833,12 +3850,12 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     // Also trigger targeted restaurant + partner notifications based on order type.
     // AWAITED so the FCM push completes before the serverless function returns.
     if (data.restaurant_id) {
-      // NIVA Foods order (Normal or Room Delivery) — notify restaurant owner + eligible partners
+      // NIVA Foods order (Normal or Room Delivery) ï¿½ notify restaurant owner + eligible partners
       await notifyNivaFoodsOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaFoodsOrderPlaced failed (non-fatal):', err.message);
       });
     } else if (data.delivery_type === 'room') {
-      // NIVA Deliveries (external room delivery, no restaurant) — notify eligible partners
+      // NIVA Deliveries (external room delivery, no restaurant) ï¿½ notify eligible partners
       await notifyNivaDeliveriesOrderPlaced(data).catch(err => {
         console.error('[NOTIFY] legacy /api/orders notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
       });
@@ -4149,7 +4166,7 @@ function buildCouponPayload(body, { isCreate } = {}) {
   return payload;
 }
 
-// Get all coupons (Admin) — supports optional ?q= and ?status=active|inactive|expired|all
+// Get all coupons (Admin) ï¿½ supports optional ?q= and ?status=active|inactive|expired|all
 // SECURITY: Protected - Only authenticated Admins can view coupons
 app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4180,7 +4197,7 @@ app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (re
   }
 });
 
-// Coupon meta (Admin) — active restaurants + distinct cuisines/categories for
+// Coupon meta (Admin) ï¿½ active restaurants + distinct cuisines/categories for
 // the create/edit multi-selects. Fetched dynamically (never hardcoded).
 app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4198,7 +4215,7 @@ app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), asyn
   }
 });
 
-// Create coupon (Admin) — full field set incl. Free Room Delivery + eligibility
+// Create coupon (Admin) ï¿½ full field set incl. Free Room Delivery + eligibility
 // SECURITY: Protected - Only authenticated Admins can create coupons
 app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4245,7 +4262,7 @@ app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (r
   }
 });
 
-// Update coupon (Admin) — supports full edit AND quick enable/disable toggle
+// Update coupon (Admin) ï¿½ supports full edit AND quick enable/disable toggle
 // SECURITY: Protected - Only authenticated Admins can update coupons
 app.put('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
@@ -4319,7 +4336,7 @@ app.get('/api/admin/coupons/:id/usage', authenticateToken, requireRole('admin'),
   }
 });
 
-// Delete coupon (Admin) — safe: if the coupon has been redeemed, it is disabled
+// Delete coupon (Admin) ï¿½ safe: if the coupon has been redeemed, it is disabled
 // (not hard-deleted) so historical order records remain intact.
 // SECURITY: Protected - Only authenticated Admins can delete coupons
 app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req, res) => {
@@ -4357,10 +4374,10 @@ app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), as
 // Validate and apply fastfood coupon
 app.post('/api/coupon/validate', async (req, res) => {
   try {
-    // deliveryType/hostelType/customerId are optional — when provided we can
+    // deliveryType/hostelType/customerId are optional ï¿½ when provided we can
     // preview the Free Room Delivery benefit exactly as it will be applied at
     // order creation. The backend remains the sole authority; this is a preview.
-    const { couponCode, cartItems, deliveryType, hostelType, customerId } = req.body;
+    const { couponCode, cartItems, deliveryType, hostelType, hostelName, customerId } = req.body;
 
     if (!couponCode || typeof couponCode !== 'string') {
       return res.status(400).json({ success: false, message: 'Coupon code is required' });
@@ -4394,16 +4411,12 @@ app.post('/api/coupon/validate', async (req, res) => {
     const serverCalculatedTotal = priced.reduce((sum, it) => sum + it.total, 0);
     const resolvedRestaurantId = priced.find((p) => p.restaurant_id)?.restaurant_id || null;
 
-    // -- Preview room-delivery charge using the same server tiers -------------
+    // -- Preview room-delivery charge using the same server-authoritative rule --
+    // Hostel-based (Saraswathi/Brahmaputra -> Rs.29, else Rs.19). Matches the
+    // live create-order / foods-cod-initiate routes via lib/pricing.js.
     let previewRoomDeliveryCharge = 0;
     if (deliveryType === 'room') {
-      const totalItems = priced.reduce((s, it) => s + (it.quantity || 1), 0);
-      const isGirls = hostelType === 'girls';
-      if (totalItems <= 2) previewRoomDeliveryCharge = isGirls ? 20 : 15;
-      else if (totalItems <= 4) previewRoomDeliveryCharge = 30;
-      else if (totalItems <= 6) previewRoomDeliveryCharge = 55;
-      else if (totalItems <= 8) previewRoomDeliveryCharge = 59;
-      else previewRoomDeliveryCharge = 69;
+      previewRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
     }
 
     const result = await applyCouponServerSide(supabase, {
@@ -4479,7 +4492,7 @@ app.use('/api/partner', partnerManagementRouter);
 // --- Legacy Partner Orders Router (restaurant-partner-portal state machine) -
 // NOTE: This router is now shadowed by partnerManagementRouter for PUT /orders/:orderId/status
 // because partnerManagementRouter is mounted first at /api/partner.
-// Kept to avoid removing files — effectively unreachable for partner status transitions.
+// Kept to avoid removing files ï¿½ effectively unreachable for partner status transitions.
 // The management router handles all partner order status updates with ownership checks.
 app.use('/api/partner/orders', partnerOrdersRouter);
 

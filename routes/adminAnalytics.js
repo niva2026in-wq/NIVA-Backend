@@ -921,4 +921,239 @@ router.get('/orders-search', async (req, res) => {
   }
 });
 
+// ─── GET /settlement-report ─────────────────────────────────────────────────
+// Daily settlement report powering Admin → View Orders → Summary.
+//
+// Returns, for a selected date / date range (IST day boundaries):
+//   • restaurant-wise settlement table (+ totals)
+//   • delivery-partner-wise settlement table (+ totals)
+//   • total customer-paid amount
+//   • the final calculated amount (Customer Paid − Restaurant + Partner)
+//
+// Aggregation runs over ALL matching orders (paginated via fetchAllRows) so the
+// totals are never silently truncated by a page cap. All money is accumulated
+// in integer paise to avoid floating-point drift, then converted back to rupees.
+//
+// This is a NEW, read-only reporting endpoint. It does not modify any order,
+// settlement flag, or payout workflow, and does not duplicate /orders-search
+// (which is a paginated order LIST with a per-page aggregate).
+const PARTNER_SETTLEMENT_RATE = 20; // ₹20 per eligible accepted order (report rate)
+
+// Non-cancelled statuses that represent a real, settlement-eligible order.
+// Mirrors VALID_SETTLEMENT_STATUSES used by /settlements. Cancelled/rejected
+// (and never-created failed/abandoned payments) are excluded.
+const SETTLEMENT_VALID_STATUSES = new Set([
+  'placed', 'taken', 'preparing', 'prepared', 'arrived_at_campus',
+  'ready_for_pickup', 'picked_up', 'out_for_delivery', 'delivered',
+]);
+
+/**
+ * Resolve an inclusive [fromISO, toISO] window for the settlement report from
+ * named ranges or an explicit custom range. All boundaries are IST (UTC+5:30)
+ * day edges so "today"/dates match what the admin sees locally in India.
+ *   dateFilter: 'today' | 'yesterday' | 'last7days' | 'last30days' | 'thismonth'
+ *   dateFrom / dateTo: 'YYYY-MM-DD' (custom range, either end optional)
+ * Defaults to 'today' when nothing valid is provided.
+ */
+function resolveSettlementRange({ dateFilter, dateFrom, dateTo }) {
+  const DAY = 86400000;
+  const fmt = (ms) => new Date(ms).toISOString();
+  const isYmd = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+  // Explicit custom range takes precedence.
+  if (isYmd(dateFrom) || isYmd(dateTo)) {
+    const fromMs = isYmd(dateFrom) ? new Date(`${dateFrom}T00:00:00+05:30`).getTime() : null;
+    const toMs = isYmd(dateTo) ? new Date(`${dateTo}T23:59:59.999+05:30`).getTime() : null;
+    return {
+      fromISO: fromMs != null ? fmt(fromMs) : null,
+      toISO: toMs != null ? fmt(toMs) : null,
+      label: 'Custom range',
+      key: 'custom',
+    };
+  }
+
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const y = nowIst.getUTCFullYear();
+  const m = nowIst.getUTCMonth();
+  const d = nowIst.getUTCDate();
+  const todayStart = Date.UTC(y, m, d) - IST_OFFSET_MS; // 00:00 IST today, as UTC ms
+  const todayEnd = todayStart + DAY - 1;                // 23:59:59.999 IST today
+
+  switch (dateFilter) {
+    case 'yesterday':
+      return { fromISO: fmt(todayStart - DAY), toISO: fmt(todayStart - 1), label: 'Yesterday', key: 'yesterday' };
+    case 'last7days':
+      return { fromISO: fmt(todayStart - 6 * DAY), toISO: fmt(todayEnd), label: 'Last 7 days', key: 'last7days' };
+    case 'last30days':
+      return { fromISO: fmt(todayStart - 29 * DAY), toISO: fmt(todayEnd), label: 'Last 30 days', key: 'last30days' };
+    case 'thismonth':
+      return { fromISO: fmt(Date.UTC(y, m, 1) - IST_OFFSET_MS), toISO: fmt(todayEnd), label: 'This month', key: 'thismonth' };
+    case 'today':
+    default:
+      return { fromISO: fmt(todayStart), toISO: fmt(todayEnd), label: 'Today', key: 'today' };
+  }
+}
+
+router.get('/settlement-report', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { fromISO, toISO, label, key } = resolveSettlementRange(req.query);
+
+    // Pull every order in the window (not just one page) so totals are exact.
+    const selectCols = 'id, total_amount, food_amount, room_delivery_charge, cod_tax, cod_advance, remaining_to_collect, payment_method, payment_id, status, delivery_type, restaurant_id, assigned_partner_id, created_at, delivered_at';
+    const orders = await fetchAllRows((from, to) => {
+      let qb = supabase.from('orders').select(selectCols).order('created_at', { ascending: false }).range(from, to);
+      if (fromISO) qb = qb.gte('created_at', fromISO);
+      if (toISO) qb = qb.lte('created_at', toISO);
+      return qb;
+    });
+
+    // Reference data for display names.
+    const [restRes, partRes] = await Promise.all([
+      supabase.from('restaurants').select('id, name'),
+      supabase.from('partners').select('id, name, phone'),
+    ]);
+    const restaurantNames = {};
+    (restRes.data || []).forEach(r => { restaurantNames[r.id] = r.name; });
+    const partnerInfo = {};
+    (partRes.data || []).forEach(p => { partnerInfo[p.id] = { name: p.name, phone: p.phone }; });
+
+    // ── Integer-paise helpers (avoid float drift) ──
+    const toPaise = (x) => Math.round((parseFloat(x) || 0) * 100);
+    const foodPaise = (o) => Math.round(orderFoodValue(o) * 100); // food value, excl GST & delivery
+    // Room COD cash collected at the door = remaining_to_collect, falling back
+    // to the food value for older rows where it was not stored.
+    const roomCodPaise = (o) => {
+      const rem = parseFloat(o.remaining_to_collect);
+      return rem > 0 ? Math.round(rem * 100) : foodPaise(o);
+    };
+
+    const valid = orders.filter(o => SETTLEMENT_VALID_STATUSES.has(o.status));
+
+    // ── Restaurant-wise settlement (NIVA Foods only) ──────────────────────────
+    // Settlement = total food value − Normal COD food value.
+    // Room COD stays INCLUDED; only Normal COD is excluded.
+    const restAgg = {};
+    for (const o of valid) {
+      if (!o.restaurant_id) continue; // NIVA Deliveries (no restaurant) are not restaurant settlements
+      const r = restAgg[o.restaurant_id] || (restAgg[o.restaurant_id] = {
+        restaurantId: o.restaurant_id,
+        name: restaurantNames[o.restaurant_id] || 'Unknown Restaurant',
+        orderCount: 0, totalPaise: 0, normalCodPaise: 0,
+      });
+      r.orderCount += 1;
+      const fp = foodPaise(o);
+      r.totalPaise += fp;
+      if (o.delivery_type === 'normal' && o.payment_method === 'cod') {
+        r.normalCodPaise += fp; // Normal COD → excluded from settlement
+      }
+    }
+    const restaurants = Object.values(restAgg)
+      .map(r => ({
+        restaurantId: r.restaurantId,
+        name: r.name,
+        orderCount: r.orderCount,
+        totalOrderValue: Number((r.totalPaise / 100).toFixed(2)),
+        normalCodAmount: Number((r.normalCodPaise / 100).toFixed(2)),
+        settlement: Number(((r.totalPaise - r.normalCodPaise) / 100).toFixed(2)),
+      }))
+      .sort((a, b) => b.settlement - a.settlement);
+
+    const restTotalPaise = Object.values(restAgg).reduce((s, r) => s + r.totalPaise, 0);
+    const restNormalCodPaise = Object.values(restAgg).reduce((s, r) => s + r.normalCodPaise, 0);
+    const restSettlePaise = restTotalPaise - restNormalCodPaise;
+
+    // ── Delivery-partner-wise settlement ──────────────────────────────────────
+    // Only partners who actually ACCEPTED ≥1 eligible order (assigned_partner_id).
+    const partAgg = {};
+    for (const o of valid) {
+      if (!o.assigned_partner_id) continue; // only orders a partner actually claimed
+      const info = partnerInfo[o.assigned_partner_id] || {};
+      const p = partAgg[o.assigned_partner_id] || (partAgg[o.assigned_partner_id] = {
+        partnerId: o.assigned_partner_id,
+        name: info.name || 'Unknown Partner',
+        phone: info.phone || null,
+        ordersAccepted: 0, roomCodPaise: 0,
+      });
+      p.ordersAccepted += 1;
+      if (o.delivery_type === 'room' && o.payment_method === 'cod') {
+        p.roomCodPaise += roomCodPaise(o);
+      }
+    }
+    const partners = Object.values(partAgg)
+      .map(p => ({
+        partnerId: p.partnerId,
+        name: p.name,
+        phone: p.phone,
+        ordersAccepted: p.ordersAccepted,
+        ratePerOrder: PARTNER_SETTLEMENT_RATE,
+        settlement: Number((p.ordersAccepted * PARTNER_SETTLEMENT_RATE).toFixed(2)),
+        roomCodTotal: Number((p.roomCodPaise / 100).toFixed(2)),
+      }))
+      .sort((a, b) => b.settlement - a.settlement);
+
+    const partnerSettlePaise = partners.reduce((s, p) => s + toPaise(p.settlement), 0);
+    const partnerRoomCodPaise = Object.values(partAgg).reduce((s, p) => s + p.roomCodPaise, 0);
+    const partnerOrdersTotal = partners.reduce((s, p) => s + p.ordersAccepted, 0);
+
+    // ── Total customer paid ───────────────────────────────────────────────────
+    //   • Prepaid (non-COD): full online payment (total_amount) for orders with a
+    //     captured payment_id. Failed/abandoned payments never create an order row;
+    //     cancelled/rejected already excluded above.
+    //   • COD: the online advance (total_amount) is captured at order time; the
+    //     remaining cash is counted ONLY once the order is delivered (collection
+    //     recorded). Uncollected COD is NOT treated as money received.
+    // No refund ledger exists in the schema, so refunds cannot be netted here;
+    // cancelled orders (the common refund case) are already excluded.
+    let customerPaidPaise = 0;
+    for (const o of valid) {
+      if (o.payment_method === 'cod') {
+        customerPaidPaise += toPaise(o.total_amount); // online advance captured
+        if (o.status === 'delivered') {
+          const rem = parseFloat(o.remaining_to_collect);
+          if (rem > 0) customerPaidPaise += Math.round(rem * 100); // cash collected at door
+        }
+      } else if (o.payment_id) {
+        customerPaidPaise += toPaise(o.total_amount); // prepaid captured online
+      }
+    }
+
+    const totalCustomerPaid = Number((customerPaidPaise / 100).toFixed(2));
+    const totalRestaurantSettlements = Number((restSettlePaise / 100).toFixed(2));
+    const totalPartnerSettlements = Number((partnerSettlePaise / 100).toFixed(2));
+    // Final Amount = Customer Paid − Restaurant Settlements + Partner Settlements
+    const finalAmount = Number(((customerPaidPaise - restSettlePaise + partnerSettlePaise) / 100).toFixed(2));
+
+    return res.json({
+      success: true,
+      data: {
+        range: { fromISO, toISO, label, key },
+        orderCount: valid.length,
+        restaurants,
+        restaurantTotals: {
+          orderCount: restaurants.reduce((s, r) => s + r.orderCount, 0),
+          totalOrderValue: Number((restTotalPaise / 100).toFixed(2)),
+          normalCodAmount: Number((restNormalCodPaise / 100).toFixed(2)),
+          settlement: totalRestaurantSettlements,
+        },
+        partners,
+        partnerTotals: {
+          ordersAccepted: partnerOrdersTotal,
+          settlement: totalPartnerSettlements,
+          roomCodTotal: Number((partnerRoomCodPaise / 100).toFixed(2)),
+        },
+        totals: {
+          totalCustomerPaid,
+          totalRestaurantSettlements,
+          totalPartnerSettlements,
+          finalAmount,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('[Analytics] GET /settlement-report error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to build settlement report' });
+  }
+});
+
 module.exports = router;

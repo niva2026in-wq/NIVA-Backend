@@ -25,6 +25,9 @@ const adminRestaurantsRouter = require('./routes/adminRestaurants');
 const adminAnalyticsRouter = require('./routes/adminAnalytics');
 const deliveryAvailabilityRouter = require('./routes/deliveryAvailability');
 const uploadRouter = require('./routes/upload');
+const walletRouter = require('./routes/wallet');
+const adminWalletRouter = require('./routes/adminWallet');
+const walletService = require('./lib/walletService');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -2171,36 +2174,61 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       });
 
     } else {
-      // --- COD: Insert directly into orders ---
-      // settlement_breakdown always carries vendor_platform + number_of_packets so data is never lost
-      // even if the optional columns haven't been migrated yet in the DB.
-      const settlementBreakdown = {
+      // --- COD: collect NIVA's delivery service + COD charge ONLINE via Razorpay,
+      //     then create the order only after verification
+      //     (/api/payment/verify-external-room-delivery-cod). The external vendor
+      //     food bill stays cash-to-partner (remaining_to_collect). This mirrors
+      //     the NIVA Foods COD-advance flow, so an order is never placed unless
+      //     the online payment succeeds first.
+      const codRazorpayOptions = {
+        amount: Math.round(finalTotalAmount * 100),
+        currency: 'INR',
+        receipt: `ext_cod_${Date.now()}`,
+        notes: {
+          customer_id: customerId,
+          hostel: hostelName,
+          room: roomNumber || 'N/A',
+          platform: vendorPlatform,
+          packets: numberOfPackets,
+          type: 'external_cod',
+        },
+      };
+
+      let codRazorpayOrder;
+      try {
+        codRazorpayOrder = await razorpay.orders.create(codRazorpayOptions);
+      } catch (rzpError) {
+        console.error('Razorpay order creation error (external COD):', rzpError.message);
+        return res.status(500).json({ success: false, message: 'Payment gateway error. Please try again.' });
+      }
+
+      // settlement_breakdown carries everything needed to rebuild the order on
+      // verify, so no data is lost even if optional columns are not yet migrated.
+      const codSettlement = JSON.stringify({
         deliveryCharge: serverCharge,
         partnerAmount,
         websiteMaintenance: serverCharge - partnerAmount,
         penaltyFee,
         codTax,
         foodAmount: finalFoodAmount,
-        // Store here as fallback for partner dashboard until DB migration is applied
         vendor_platform: vendorPlatform,
         number_of_packets: parseInt(numberOfPackets),
-      };
+        recipient_name: orderRecipientName,
+        recipient_phone: orderRecipientPhone,
+        recipient_college: orderCollege,
+      });
 
-      const baseOrderRecord = {
+      const baseCodPending = {
+        razorpay_order_id: codRazorpayOrder.id,
         customer_id: customerId,
-        customer_name: orderRecipientName,
-        customer_email: customer.email || '',
-        customer_phone: orderRecipientPhone,
-        customer_college: orderCollege,
         items: JSON.stringify(orderItems),
-        total_amount: finalTotalAmount,
-        status: 'placed',
-        placed_at: new Date().toISOString(),
-        payment_method: 'cod',
+        original_amount: finalTotalAmount,
+        discount_amount: 0,
+        // final_amount = what Razorpay collects = NIVA delivery charge + COD charge.
+        final_amount: finalTotalAmount,
+        coupon_code: null,
         delivery_slot: 'External Room Delivery - ' + deliveryDesc,
         delivery_date: new Date().toISOString().split('T')[0],
-        is_subscription: false,
-        delivery_dates: '[]',
         delivery_type: 'room',
         hostel_type: hostelTypeNormalized,
         hostel_name: hostelName,
@@ -2218,57 +2246,268 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
         platform_fee: platformFee,
         cod_percent_charge: codPercentCharge,
         pricing_version: pricing.PRICING_VERSION,
-        settlement_breakdown: JSON.stringify(settlementBreakdown),
+        settlement_breakdown: codSettlement,
+        payment_type: 'external_cod',
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       };
 
-      // Try inserting with optional new columns; fall back without them if not yet migrated
-      let savedOrder, orderError;
-      const withNewCols = { ...baseOrderRecord, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
-      ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
+      let codPending, codPendingError;
+      const codPendingWithNewCols = { ...baseCodPending, number_of_packets: parseInt(numberOfPackets), vendor_platform: vendorPlatform };
+      ({ data: codPending, error: codPendingError } = await supabase.from('pending_orders').upsert(codPendingWithNewCols, { onConflict: 'razorpay_order_id' }).select().single());
 
-      if (orderError && orderError.code === 'PGRST204') {
-        // Columns don't exist yet � insert without them (data is in settlement_breakdown)
-        console.warn('[EXTERNAL-ORDER] number_of_packets/vendor_platform columns missing � run add_room_delivery_columns.sql migration');
-        ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
+      if (codPendingError && codPendingError.code === 'PGRST204') {
+        ({ data: codPending, error: codPendingError } = await supabase.from('pending_orders').upsert(baseCodPending, { onConflict: 'razorpay_order_id' }).select().single());
       }
 
-      if (orderError) {
-        console.error('COD order insert error:', orderError.message, '|', orderError.details, '|', orderError.hint);
-        return res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+      if (codPendingError) {
+        console.error('[EXTERNAL-COD] pending_orders failed:', codPendingError.message);
+        return res.status(500).json({ success: false, message: 'Could not prepare payment. Please try again.', error_code: 'PENDING_ORDER_FAILED' });
       }
 
-      console.log('COD room delivery order created:', savedOrder.id, '| amount:', finalTotalAmount);
+      console.log('[EXTERNAL-COD] pending created:', codRazorpayOrder.id, '| online charge:', finalTotalAmount, '| food cash at door:', finalFoodAmount);
 
-      // Trigger notifications for COD order (non-blocking)
-      // 1. Customer confirmation email
-      const codItems = typeof savedOrder.items === 'string'
-        ? (() => { try { return JSON.parse(savedOrder.items); } catch { return []; } })()
-        : (savedOrder.items || []);
-      sendEmailsToAll('orderPlaced', {
-        orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
-        customer_name: savedOrder.customer_name || 'Customer',
-        customer_email: savedOrder.customer_email || '',
-        customer_phone: savedOrder.customer_phone || '',
-        customer_college: savedOrder.customer_college || '',
-        total_amount: savedOrder.total_amount,
-        items: codItems,
-        payment_method: 'cod',
-      }).catch(err => {
-        console.error('[NOTIFY] COD customer email failed (non-fatal):', err.message);
+      return res.json({
+        success: true,
+        orderId: codPending?.id || null,
+        razorpayOrderId: codRazorpayOrder.id,
+        amount: codRazorpayOptions.amount,
+        key: razorpayKeyId,
+        customerName: customer.name,
+        customerEmail: customer.email,
+        customerPhone: customer.phone,
+        customerCollege: customer.college,
+        pricing: {
+          deliveryCharge: serverCharge,
+          codPercentCharge,
+          vendorCodHandlingFee: codTax,
+          finalAmount: finalTotalAmount,
+        },
       });
-
-      // 2. Eligible partner notifications � awaited so the FCM push completes
-      //    before the serverless function returns (COD room delivery).
-      await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err => {
-        console.error('[NOTIFY] COD notifyNivaDeliveriesOrderPlaced failed (non-fatal):', err.message);
-      });
-
-      return res.json({ success: true, orderId: savedOrder.id });
     }
 
   } catch (error) {
     console.error('Error creating external delivery order:', error.message);
     res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+  }
+});
+
+// ============================================================================
+// NIVA DELIVERIES COD: VERIFY ONLINE FEE & CREATE ORDER (Step 2 of 2)
+// ============================================================================
+// Called after the customer pays NIVA's delivery service + COD charge online via
+// Razorpay (initiated by the COD branch of /api/orders/external-room-delivery).
+// Verifies the signature + captured amount, then creates the room-delivery order
+// from the pending_orders snapshot, preserving every settlement field. The
+// external vendor's food bill stays cash-to-partner (remaining_to_collect).
+// Idempotent by payment_id.
+// ============================================================================
+app.post('/api/payment/verify-external-room-delivery-cod', async (req, res) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, message: 'Missing payment details.' });
+    }
+    if (!razorpayKeySecret) {
+      return res.status(500).json({ success: false, message: 'Payment verification not configured.' });
+    }
+
+    // -- Step 1: Verify Razorpay HMAC signature -------------------------------
+    const expectedSig = crypto
+      .createHmac('sha256', razorpayKeySecret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+    if (!safeCompareHex(expectedSig, razorpay_signature)) {
+      console.error('[VERIFY-EXT-COD] Invalid signature for', razorpay_payment_id);
+      return res.status(400).json({ success: false, message: 'Invalid payment signature.' });
+    }
+
+    // -- Step 2: Idempotency — return existing order if already created -------
+    const { data: existingOrder } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('payment_id', razorpay_payment_id)
+      .maybeSingle();
+    if (existingOrder) {
+      await notifyNivaDeliveriesOrderPlaced(existingOrder).catch(() => {});
+      return res.json({ success: true, message: 'Payment already verified', duplicate: true, orderId: existingOrder.id, order: existingOrder });
+    }
+
+    // -- Step 3: Confirm payment captured with Razorpay -----------------------
+    let payment;
+    try {
+      payment = await razorpay.payments.fetch(razorpay_payment_id);
+    } catch (e) {
+      console.error('[VERIFY-EXT-COD] Razorpay fetch failed:', e.message);
+      return res.status(500).json({ success: false, message: 'Could not verify payment with Razorpay.' });
+    }
+    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+      return res.status(400).json({ success: false, message: `Payment status: ${payment.status}. Please try again.`, status: payment.status });
+    }
+
+    // -- Step 4: Load pending_order (holds the full order snapshot) -----------
+    const { data: pending, error: pendingErr } = await supabase
+      .from('pending_orders')
+      .select('*')
+      .eq('razorpay_order_id', razorpay_order_id)
+      .maybeSingle();
+    if (pendingErr || !pending) {
+      console.error('[VERIFY-EXT-COD] No pending_order for', razorpay_order_id);
+      return res.status(404).json({ success: false, message: 'Order data not found. If money was deducted, please contact support.', payment_id: razorpay_payment_id });
+    }
+    if (pending.payment_type !== 'external_cod') {
+      return res.status(400).json({ success: false, message: 'This endpoint only handles NIVA Deliveries COD payments.' });
+    }
+
+    // -- Step 5: Amount integrity check ---------------------------------------
+    const expectedPaise = Math.round(Number(pending.final_amount) * 100);
+    if (payment.amount !== expectedPaise) {
+      console.error(`[VERIFY-EXT-COD] Amount mismatch: expected ${expectedPaise} got ${payment.amount}`);
+      await supabase
+        .from('pending_orders')
+        .update({ status: 'amount_mismatch', updated_at: new Date().toISOString() })
+        .eq('razorpay_order_id', razorpay_order_id);
+      return res.status(400).json({ success: false, message: 'Payment amount mismatch.', error_code: 'AMOUNT_MISMATCH' });
+    }
+
+    // -- Step 6: Race-condition idempotency re-check --------------------------
+    const { data: raceCheck } = await supabase
+      .from('orders')
+      .select('id')
+      .eq('payment_id', razorpay_payment_id)
+      .maybeSingle();
+    if (raceCheck) {
+      const { data: full } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
+      if (full) await notifyNivaDeliveriesOrderPlaced(full).catch(() => {});
+      return res.json({ success: true, message: 'Payment already verified', duplicate: true, orderId: full?.id, order: full });
+    }
+
+    // -- Step 7: Rebuild the order from the pending snapshot ------------------
+    let breakdown = {};
+    try {
+      breakdown = pending.settlement_breakdown
+        ? (typeof pending.settlement_breakdown === 'string' ? JSON.parse(pending.settlement_breakdown) : pending.settlement_breakdown)
+        : {};
+    } catch { breakdown = {}; }
+
+    let cust = {
+      customer_name: breakdown.recipient_name || 'Customer',
+      customer_email: '',
+      customer_phone: breakdown.recipient_phone || '',
+      customer_college: breakdown.recipient_college || '',
+    };
+    if (pending.customer_id) {
+      const { data: c } = await supabase
+        .from('customers')
+        .select('name, email, phone, college')
+        .eq('id', pending.customer_id)
+        .maybeSingle();
+      if (c) {
+        cust.customer_email = c.email || '';
+        if (!breakdown.recipient_name) cust.customer_name = c.name || 'Customer';
+        if (!breakdown.recipient_phone) cust.customer_phone = c.phone || '';
+        if (!breakdown.recipient_college) cust.customer_college = c.college || '';
+      }
+    }
+
+    const foodBill = parseFloat(pending.food_amount) || 0;
+
+    const baseOrderRecord = {
+      customer_id: pending.customer_id || null,
+      ...cust,
+      items: typeof pending.items === 'string' ? pending.items : JSON.stringify(pending.items),
+      // total_amount = NIVA's delivery service + COD charge (collected online now).
+      total_amount: pending.final_amount,
+      status: 'placed',
+      order_date: new Date().toISOString(),
+      placed_at: new Date().toISOString(),
+      payment_method: 'cod',
+      payment_id: razorpay_payment_id,
+      razorpay_order_id: razorpay_order_id,
+      webhook_verified: false,
+      delivery_slot: pending.delivery_slot || 'External Room Delivery',
+      delivery_date: pending.delivery_date || new Date().toISOString().split('T')[0],
+      delivery_type: 'room',
+      hostel_type: pending.hostel_type || null,
+      hostel_name: pending.hostel_name || null,
+      room_number: pending.room_number || null,
+      room_delivery_charge: pending.room_delivery_charge || 0,
+      food_amount: foodBill,
+      cod_tax: parseFloat(pending.cod_tax) || 0,
+      // COD-advance semantics: NIVA fee paid online, partner collects the vendor
+      // food bill in cash at the door.
+      cod_advance: pending.final_amount,
+      remaining_to_collect: foodBill,
+      penalty_fee: parseFloat(pending.penalty_fee) || 0,
+      partner_amount: parseFloat(pending.partner_amount) || 0,
+      vendor_amount: 0,
+      maintenance_amount: parseFloat(pending.maintenance_amount) || 0,
+      gate_confirmation: false,
+      prepaid_percent_charge: parseFloat(pending.prepaid_percent_charge) || 0,
+      platform_fee: parseFloat(pending.platform_fee) || 0,
+      cod_percent_charge: parseFloat(pending.cod_percent_charge) || 0,
+      pricing_version: pending.pricing_version || pricing.PRICING_VERSION,
+      settlement_breakdown: typeof pending.settlement_breakdown === 'string'
+        ? pending.settlement_breakdown
+        : JSON.stringify(pending.settlement_breakdown || {}),
+      is_subscription: false,
+      delivery_dates: '[]',
+    };
+
+    // Insert with optional new columns; fall back without them if not migrated.
+    let savedOrder, orderError;
+    const withNewCols = {
+      ...baseOrderRecord,
+      number_of_packets: pending.number_of_packets || breakdown.number_of_packets || null,
+      vendor_platform: pending.vendor_platform || breakdown.vendor_platform || null,
+    };
+    ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([withNewCols]).select().single());
+
+    if (orderError && orderError.code === 'PGRST204') {
+      ({ data: savedOrder, error: orderError } = await supabase.from('orders').insert([baseOrderRecord]).select().single());
+    }
+
+    if (orderError) {
+      if (orderError.code === '23505') {
+        const { data: dup } = await supabase.from('orders').select('*').eq('payment_id', razorpay_payment_id).maybeSingle();
+        if (dup) return res.json({ success: true, message: 'Payment verified', duplicate: true, orderId: dup.id, order: dup });
+      }
+      console.error('[VERIFY-EXT-COD] Order insert error:', orderError.message, '|', orderError.details);
+      return res.status(500).json({ success: false, message: 'Payment captured but order could not be saved. Please contact support.', payment_id: razorpay_payment_id });
+    }
+
+    await supabase
+      .from('pending_orders')
+      .update({ status: 'paid', payment_id: razorpay_payment_id, updated_at: new Date().toISOString() })
+      .eq('razorpay_order_id', razorpay_order_id);
+
+    console.log('[VERIFY-EXT-COD] COD delivery order created:', savedOrder.id, '| online:', pending.final_amount, '| food cash:', foodBill);
+
+    // Notifications (same as the previous direct-COD path)
+    const codItems = typeof savedOrder.items === 'string'
+      ? (() => { try { return JSON.parse(savedOrder.items); } catch { return []; } })()
+      : (savedOrder.items || []);
+    sendEmailsToAll('orderPlaced', {
+      orderId: String(savedOrder.id).slice(0, 8).toUpperCase(),
+      customer_name: savedOrder.customer_name || 'Customer',
+      customer_email: savedOrder.customer_email || '',
+      customer_phone: savedOrder.customer_phone || '',
+      customer_college: savedOrder.customer_college || '',
+      total_amount: savedOrder.total_amount,
+      items: codItems,
+      payment_method: 'cod',
+    }).catch(err => console.error('[NOTIFY] ext-cod customer email failed (non-fatal):', err.message));
+
+    await notifyNivaDeliveriesOrderPlaced(savedOrder).catch(err =>
+      console.error('[NOTIFY] ext-cod partner push failed (non-fatal):', err.message)
+    );
+
+    return res.json({ success: true, orderId: savedOrder.id, order: savedOrder });
+  } catch (error) {
+    console.error('[VERIFY-EXT-COD] Unexpected error:', error.message);
+    return res.status(500).json({ success: false, message: 'Failed to verify payment. Please try again.' });
   }
 });
 
@@ -2983,6 +3222,14 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
 
     console.log(`[VERIFY-COD-ADVANCE] COD order created: ${savedOrder.id} | food=Rs.${foodOrderValue} advance=Rs.${codAdvance} remaining=Rs.${remainingToCollect}`);
 
+    // Generate this order's scratch card so it is available immediately after
+    // placement. Credited only on delivery, voided if cancelled — safe for COD.
+    try {
+      await walletService.generateRewardForOrder(supabase, savedOrder);
+    } catch (rwErr) {
+      console.warn('[VERIFY-COD-ADVANCE] reward generation failed (non-fatal):', rwErr.message);
+    }
+
     // -- Step 13: Mark pending_order as paid ----------------------------------
     await supabase
       .from('pending_orders')
@@ -3068,6 +3315,8 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       roomDeliveryCharge,
       vendorId: bodyVendorId,
       vendor_id: bodyVendorIdSnake,
+      useWallet,          // boolean intent — customer chose to apply wallet
+      walletRedeem,       // requested rupees to redeem (server re-validates)
     } = req.body;
 
     const vendorId = bodyVendorId || bodyVendorIdSnake || vendorCatalog.DEFAULT_VENDOR_ID;
@@ -3558,12 +3807,44 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     }
 
     // ========================================================================
-    // CREATE RAZORPAY ORDER with server-calculated amount
+    // NIVA WALLET REDEMPTION (prepaid only) — server-authoritative
+    // ------------------------------------------------------------------------
+    // A 1:1 deduction applied AFTER all pricing above. Existing percentage
+    // charges, platform fee, delivery charges and coupon math are unchanged;
+    // only the online payable amount drops. food_amount (restaurant earning)
+    // and every settlement/payout column stay exactly the same, so restaurant
+    // and partner settlements are never affected.
+    //
+    // The actual balance is only DEBITED after the payment is captured and the
+    // order row exists (see lib/paymentService.js → wallet_settle_hold). Here we
+    // just place an atomic reservation so two concurrent checkouts can't spend
+    // the same money, and an abandoned/failed payment never deducts.
+    // ========================================================================
+    let walletRedeemRupees = 0;
+    let razorpayAmountPaise = Math.round(finalAmount * 100);
+
+    if (useWallet && customerId) {
+      const summary = await walletService.getWalletSummary(supabase, customerId);
+      const redemption = walletService.computeRedemption({
+        requestedRedeemRupees: walletRedeem,
+        finalAmountRupees: finalAmount,
+        summary,
+      });
+      if (redemption.redeemPaise > 0) {
+        walletRedeemRupees = redemption.redeemRupees;
+        razorpayAmountPaise = redemption.netAmountPaise;
+      }
+    }
+
+    const netFinalAmount = razorpayAmountPaise / 100;
+
+    // ========================================================================
+    // CREATE RAZORPAY ORDER with server-calculated amount (net of wallet)
     // ========================================================================
     const receiptId = `rcpt_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     
     const razorpayOptions = {
-      amount: Math.round(finalAmount * 100), // Convert to paise
+      amount: razorpayAmountPaise, // Convert to paise (already net of wallet)
       currency: 'INR',
       receipt: receiptId,
       payment_capture: 1, // Auto capture
@@ -3572,6 +3853,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         items_count: verifiedItems.length,
         original_total: serverCalculatedTotal,
         discount: discountAmount,
+        wallet_redeem: walletRedeemRupees,
         coupon_code: appliedCoupon?.code || '',
         delivery_type: deliveryType || 'normal',
         room_delivery_charge: serverRoomDeliveryCharge
@@ -3579,6 +3861,29 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     };
     
     const razorpayOrder = await razorpay.orders.create(razorpayOptions);
+
+    // ------------------------------------------------------------------------
+    // RESERVE the wallet amount against this Razorpay order (atomic + idempotent).
+    // If the balance changed concurrently (another tab/device already spent it),
+    // the reserve fails and we refuse to charge the reduced amount — the client
+    // refreshes and retries. The unpaid Razorpay order simply expires.
+    // ------------------------------------------------------------------------
+    if (walletRedeemRupees > 0) {
+      const reserveExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+      const reserveResult = await walletService.reserveForCheckout(supabase, {
+        customerId,
+        amountPaise: Math.round(walletRedeemRupees * 100),
+        razorpayOrderId: razorpayOrder.id,
+        expiresAt: reserveExpiry,
+      });
+      if (!reserveResult.ok) {
+        return res.status(409).json({
+          success: false,
+          message: 'Your wallet balance changed. Please review your wallet amount and try again.',
+          error_code: 'WALLET_CONFLICT',
+        });
+      }
+    }
 
     // ========================================================================
     // LOOK UP RESTAURANT NAME for vendor attribution in orders
@@ -3605,7 +3910,15 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         items: JSON.stringify(verifiedItems),
         original_amount: serverCalculatedTotal,
         discount_amount: discountAmount,
-        final_amount: finalAmount,
+        // final_amount = what Razorpay actually collects = full total minus the
+        // wallet redemption. The amount-integrity check compares the captured
+        // paise to THIS value, so it stays correct with wallet applied.
+        final_amount: netFinalAmount,
+        // Only reference the wallet_redeem column when it is actually used. A
+        // customer can only have a redeemable balance AFTER migration 021 (which
+        // adds this column), so the normal no-wallet path never touches it and
+        // keeps working even if 021 hasn't been applied yet.
+        ...(walletRedeemRupees > 0 ? { wallet_redeem: walletRedeemRupees } : {}),
         coupon_code: appliedCoupon?.code || null,
         delivery_slot: deliverySlot,
         delivery_date: deliveryDate,
@@ -3652,8 +3965,8 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       key: razorpayKeyId, // CRITICAL: frontend must use THIS key to open checkout
       order: {
         id: razorpayOrder.id,
-        amount: razorpayOrder.amount, // In paise
-        amountInRupees: finalAmount,  // For display
+        amount: razorpayOrder.amount, // In paise (net of wallet)
+        amountInRupees: netFinalAmount,  // For display (net of wallet)
         currency: razorpayOrder.currency,
         receipt: razorpayOrder.receipt
       },
@@ -3664,7 +3977,9 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         roomDeliveryCharge: serverRoomDeliveryCharge,
         prepaidPercentCharge,
         platformFee,
-        finalAmount: finalAmount,
+        grossAmount: finalAmount,            // total before wallet redemption
+        walletRedeem: walletRedeemRupees,    // wallet applied (server-authoritative)
+        finalAmount: netFinalAmount,         // payable after wallet redemption
         couponApplied: appliedCoupon?.code || null
       },
       verifiedItems: verifiedItems // Send back verified items for display
@@ -4516,6 +4831,12 @@ app.use('/api/delivery', deliveryAvailabilityRouter);
 
 // --- Upload Router (Presigned URL + R2 Delete) -----------------------------
 app.use('/api/upload', uploadRouter);
+
+// --- NIVA Wallet Router (customer: balance, ledger, scratch rewards) --------
+app.use('/api/wallet', walletRouter);
+
+// --- Admin Wallet Router (overview, per-customer, ledger, reward config) ----
+app.use('/api/admin/wallet', adminWalletRouter);
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

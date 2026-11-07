@@ -725,6 +725,26 @@ router.get('/settlements', async (req, res) => {
   }
 });
 
+// ─── GET /partners-list ─────────────────────────────────────────────────────
+// Returns the list of active delivery partners for the admin dropdown filter.
+// Using the backend (service-role key) bypasses the RLS policy that prevents
+// the admin's anon key from reading the partners table directly.
+router.get('/partners-list', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('partners')
+      .select('id, name, phone, gender, active, is_online')
+      .eq('active', true)
+      .order('name', { ascending: true });
+    if (error) throw error;
+    return res.json({ success: true, partners: data || [] });
+  } catch (err) {
+    console.error('[Analytics] GET /partners-list error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch partners list.' });
+  }
+});
+
 // ─── GET /orders-search ─────────────────────────────────────────────────────
 router.get('/orders-search', async (req, res) => {
   try {
@@ -847,6 +867,32 @@ router.get('/orders-search', async (req, res) => {
           order.restaurant_name = restMap[order.restaurant_id].name;
           order.restaurant_phone = restMap[order.restaurant_id].owner_phone;
           order.restaurant_location = restMap[order.restaurant_id].location;
+        }
+      });
+    }
+
+    // Enrich orders with partner name/phone/gender from the partners table,
+    // using assigned_partner_id. Fixes the order detail "Delivery Partner"
+    // section when the partner info wasn't snapshotted onto the order row.
+    const partnerIds = [...new Set(enrichedOrders
+      .filter(o => o.assigned_partner_id && !o.partner_name)
+      .map(o => o.assigned_partner_id))];
+
+    if (partnerIds.length > 0) {
+      const { data: partnerRows } = await supabase
+        .from('partners')
+        .select('id, name, phone, gender')
+        .in('id', partnerIds);
+
+      const partMap = {};
+      (partnerRows || []).forEach(p => { partMap[p.id] = p; });
+
+      enrichedOrders.forEach(order => {
+        if (order.assigned_partner_id && partMap[order.assigned_partner_id]) {
+          const p = partMap[order.assigned_partner_id];
+          if (!order.partner_name)  order.partner_name  = p.name  || null;
+          if (!order.partner_phone) order.partner_phone = p.phone || null;
+          if (!order.partner_gender) order.partner_gender = p.gender || null;
         }
       });
     }

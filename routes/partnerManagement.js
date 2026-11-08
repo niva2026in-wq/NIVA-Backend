@@ -19,6 +19,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { getSupabase } = require('../lib/supabase');
+const streakService = require('../lib/streakService');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
 
@@ -627,7 +628,7 @@ router.put(
       // Fetch order and verify ownership
       const { data: order, error: fetchErr } = await supabase
         .from('orders')
-        .select('id, status, delivery_type, assigned_partner_id, restaurant_id, qr_handover_verified')
+        .select('id, status, delivery_type, assigned_partner_id, restaurant_id, qr_handover_verified, customer_id')
         .eq('id', orderId)
         .single();
 
@@ -726,6 +727,14 @@ router.put(
       ).catch(e => {
         console.error('[PARTNER] Status email failed for order', orderId + ':', e.message);
       });
+
+      // NIVA Streak: a delivered order may complete the customer's streak and
+      // unlock a reward. Fire-and-forget; must never block the status update.
+      if (targetStatus === 'delivered' && order.customer_id) {
+        streakService.syncCustomerStreaks(supabase, order.customer_id).catch((e) => {
+          console.error('[PARTNER] streak sync failed (non-fatal):', e.message);
+        });
+      }
 
       return res.json({ success: true, order: updated });
     } catch (err) {

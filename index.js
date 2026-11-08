@@ -28,6 +28,10 @@ const uploadRouter = require('./routes/upload');
 const walletRouter = require('./routes/wallet');
 const adminWalletRouter = require('./routes/adminWallet');
 const walletService = require('./lib/walletService');
+const streakRouter = require('./routes/streak');
+const adminStreakRouter = require('./routes/adminStreak');
+const heroBannerRouter = require('./routes/heroBanner');
+const adminHeroBannerRouter = require('./routes/adminHeroBanner');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -4837,6 +4841,14 @@ app.use('/api/wallet', walletRouter);
 
 // --- Admin Wallet Router (overview, per-customer, ledger, reward config) ----
 app.use('/api/admin/wallet', adminWalletRouter);
+
+// --- NIVA Streak Routers (customer progress/rewards + admin campaigns) -------
+app.use('/api/streak', streakRouter);
+app.use('/api/admin/streaks', adminStreakRouter);
+
+// --- Hero Banner Routers (public customer read + admin management) -----------
+app.use('/api/hero-banners', heroBannerRouter);
+app.use('/api/admin/hero-banners', adminHeroBannerRouter);
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

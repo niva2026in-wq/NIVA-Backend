@@ -15,6 +15,7 @@ const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = 
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
 const { notifyRestaurantOrderAccepted, notifyRestaurantOrderPrepared, notifyArrivedAtCampus } = require('../lib/notificationService');
 const fcmService = require('../lib/fcmService');
+const streakService = require('../lib/streakService');
 
 /**
  * generateQrToken()
@@ -696,7 +697,7 @@ router.put(
         .update(updateObj)
         .eq('id', orderId)
         .eq('status', currentStatus)
-        .select('id, status, order_number, customer_name, customer_email, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at, delivered_at')
+        .select('id, status, order_number, customer_id, customer_name, customer_email, taken_at, prepared_at, arrived_at_campus_at, out_for_delivery_at, delivered_at')
         .single();
 
       if (updateError) {
@@ -740,6 +741,14 @@ router.put(
         notifyRestaurantOrderPrepared(fullOrder).catch(() => {});
       } else if (targetStatus === 'arrived_at_campus') {
         notifyArrivedAtCampus(fullOrder).catch(() => {});
+      }
+
+      // NIVA Streak: a delivered NIVA Foods order may complete a streak and
+      // unlock a reward. Fire-and-forget; never blocks the status response.
+      if (targetStatus === 'delivered' && updatedOrder.customer_id) {
+        streakService.syncCustomerStreaks(supabase, updatedOrder.customer_id).catch((e) => {
+          console.error('[RestaurantPortal] streak sync failed (non-fatal):', e.message);
+        });
       }
 
       return res.status(200).json({

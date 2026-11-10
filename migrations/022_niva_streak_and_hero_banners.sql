@@ -8,8 +8,8 @@
 -- FEATURE 1 — NIVA STREAK
 --   A campaign defines a fixed window [start_date, end_date] (duration = X days)
 --   and a required number of distinct ordering days (Y). A customer who places
---   eligible DELIVERED orders on Y distinct IST calendar dates inside the window
---   unlocks ONE reward coupon. The coupon definition lives in the existing
+--   eligible orders (any status except cancelled/rejected) on Y distinct IST
+--   calendar dates inside the window unlocks ONE reward coupon. The coupon definition lives in the existing
 --   `coupons` table (so the live coupon engine computes the discount), gated to
 --   the specific customer via the `streak_customer_coupons` entitlement table.
 --   Per-customer expiry is computed from the customer's own unlock timestamp and

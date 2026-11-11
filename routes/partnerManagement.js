@@ -337,6 +337,7 @@ router.get(
       const baseSelect =
         'id, order_number, customer_name, customer_phone, items, total_amount, status, ' +
         'delivery_type, hostel_type, hostel_name, room_number, ' +
+        'delivery_block, block_delivery_charge, ' +
         'number_of_packets, vendor_platform, room_delivery_charge, ' +
         'payment_method, food_amount, cod_tax, created_at, placed_at, ' +
         'taken_at, prepared_at, arrived_at_campus_at, ' +
@@ -366,13 +367,28 @@ router.get(
         .in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus'])
         .order('created_at', { ascending: false });
 
-      const [nivaDelRes, nivaFoodsRes] = await Promise.all([nivaDeliveriesPromise, nivaFoodsPromise]);
+      // Block Delivery (NIVA Foods to an academic block): NOT gender-restricted,
+      // so ANY active+online partner can see and claim it. Reuses the room
+      // claim/assignment mechanism; no hostel_type filter.
+      const nivaBlockPromise = supabase
+        .from('orders')
+        .select(baseSelect)
+        .eq('delivery_type', 'block')
+        .is('assigned_partner_id', null)
+        .in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus'])
+        .order('created_at', { ascending: false });
+
+      const [nivaDelRes, nivaFoodsRes, nivaBlockRes] = await Promise.all([
+        nivaDeliveriesPromise, nivaFoodsPromise, nivaBlockPromise,
+      ]);
       if (nivaDelRes.error) throw nivaDelRes.error;
       if (nivaFoodsRes.error) throw nivaFoodsRes.error;
+      if (nivaBlockRes.error) throw nivaBlockRes.error;
 
       const orders = [
         ...(nivaDelRes.data || []),
         ...(nivaFoodsRes.data || []),
+        ...(nivaBlockRes.data || []),
       ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
       const enriched = await enrichOrdersWithRestaurant(supabase, orders || []);
@@ -447,7 +463,10 @@ router.post(
         return res.status(409).json({ success: false, message: 'Order already accepted by another partner', error_code: 'ORDER_ALREADY_CLAIMED' });
       }
 
-      if (orderCheck.hostel_type !== requiredHostelType) {
+      // Block Delivery is NOT gender-restricted — any partner may claim it. The
+      // hostel-gender zone check applies only to Room Delivery orders.
+      const isBlockDelivery = orderCheck.delivery_type === 'block';
+      if (!isBlockDelivery && orderCheck.hostel_type !== requiredHostelType) {
         return res.status(403).json({ success: false, message: 'Order not eligible for your delivery zone' });
       }
 
@@ -658,10 +677,23 @@ router.put(
       //     - After QR scan: out_for_delivery → delivered.
       //     - The /scan-qr endpoint handles the taken → out_for_delivery transition.
       //     - Partners CANNOT manually set out_for_delivery for NIVA Foods Room orders.
-      const isNivaFoodsRoom = !!order.restaurant_id;
+      const isBlockDeliveryTx = order.delivery_type === 'block';
+      const isNivaFoodsRoom = !!order.restaurant_id && order.delivery_type === 'room';
 
       let allowed;
-      if (isNivaFoodsRoom) {
+      if (isBlockDeliveryTx) {
+        // Block Delivery: simple partner flow, NO QR handover. The partner can
+        // begin delivery once the restaurant has started the order, then mark
+        // it delivered. (The restaurant drives placed → taken → prepared.)
+        const blockTransitions = {
+          placed:            ['out_for_delivery'],
+          taken:             ['out_for_delivery'],
+          prepared:          ['out_for_delivery'],
+          arrived_at_campus: ['out_for_delivery'],
+          out_for_delivery:  ['delivered'],
+        };
+        allowed = blockTransitions[order.status];
+      } else if (isNivaFoodsRoom) {
         // QR ENFORCEMENT: For NIVA Foods Room Delivery, the only allowed manual
         // transition is out_for_delivery → delivered.
         // The taken → out_for_delivery transition MUST go through /scan-qr.

@@ -15,6 +15,7 @@ const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require(
 const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const pricing = require('./lib/pricing');
+const pricingConfig = require('./lib/pricingConfig');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
 const partnerManagementRouter = require('./routes/partnerManagement');
@@ -32,6 +33,8 @@ const streakRouter = require('./routes/streak');
 const adminStreakRouter = require('./routes/adminStreak');
 const heroBannerRouter = require('./routes/heroBanner');
 const adminHeroBannerRouter = require('./routes/adminHeroBanner');
+const adminBlockDeliveryRouter = require('./routes/adminBlockDelivery');
+const adminPricingRouter = require('./routes/adminPricing');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -1174,12 +1177,66 @@ registerOrderPlacedNotifier(async (order, meta = {}) => {
 
 // Routes
 
-// Create or update customer record (bypasses RLS using service key)
-app.post('/api/customers/upsert', authenticateToken, async (req, res) => {
+/**
+ * CRITICAL: Customer profile ownership guard.
+ * MUST run after authenticateToken (which attaches the verified req.user).
+ *
+ * - admin / partner roles may act on any customer (support / ops).
+ * - every other authenticated user may ONLY act on their OWN customer record.
+ *
+ * The target id is read from req.params.id or req.body.id, but the
+ * authenticated user id (req.user.id) is the single source of truth. A client
+ * supplied id is only ever used to REJECT mismatches, never to grant access.
+ */
+const requireCustomerOwnership = (req, res, next) => {
   try {
-    const { id, name, email, phone, college } = req.body;
-    
-    console.log('Customer upsert request:', { id, email, name, phone: phone ? 'provided' : 'empty' });
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized',
+        message: 'Authentication required'
+      });
+    }
+
+    const role = req.user.user_metadata?.role || req.user.app_metadata?.role || null;
+    if (role === 'admin' || role === 'partner') {
+      req.userRole = role;
+      return next();
+    }
+
+    const targetId = req.params.id || (req.body && req.body.id) || null;
+
+    // Routes without an explicit target id (e.g. upsert) derive the id from the
+    // token inside the handler, so an absent target is allowed here.
+    if (targetId && targetId !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden',
+        message: 'You can only access your own profile'
+      });
+    }
+
+    return next();
+  } catch (error) {
+    console.error('Customer ownership check failed:', error.message);
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden',
+      message: 'Access control failed'
+    });
+  }
+};
+
+// Create or update customer record (bypasses RLS using service key)
+app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, async (req, res) => {
+  try {
+    const { name, phone, college } = req.body;
+    // The authenticated user id (from the verified JWT) is the single source of
+    // truth — an id supplied in the request body is never trusted on its own.
+    const id = req.user.id;
+    const email = req.body.email || req.user.email;
+
+    console.log('[customers] upsert for authenticated user', id);
     
     if (!id || !email) {
       return res.status(400).json({ success: false, message: 'Missing required fields: id and email' });
@@ -1232,18 +1289,21 @@ app.post('/api/customers/upsert', authenticateToken, async (req, res) => {
       data = updateResult.data;
       error = updateResult.error;
     } else {
-      // Insert new record
+      // Insert new record. Upsert on the primary key makes this safe against
+      // duplicate concurrent first-login calls (React StrictMode double-invoke
+      // or a second browser tab) which would otherwise race into a duplicate
+      // key error and surface as a 500.
       const insertResult = await supabase
         .from('customers')
-        .insert([
-          { 
+        .upsert([
+          {
             id,
             name: name || email.split('@')[0],
             email,
             phone: phone || '',
             college: college || ''
           }
-        ])
+        ], { onConflict: 'id' })
         .select()
         .single();
       
@@ -1264,7 +1324,7 @@ app.post('/api/customers/upsert', authenticateToken, async (req, res) => {
 });
 
 // Update customer profile (bypasses RLS using service key)
-app.put('/api/customers/update/:id', authenticateToken, async (req, res) => {
+app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, phone, college } = req.body;
@@ -1302,7 +1362,7 @@ app.put('/api/customers/update/:id', authenticateToken, async (req, res) => {
 });
 
 // Get customer by ID (bypasses RLS using service key)
-app.get('/api/customers/:id', authenticateToken, async (req, res) => {
+app.get('/api/customers/:id', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1344,7 +1404,7 @@ function normalizeHostelType(value) {
 }
 
 // List all saved addresses for a customer (default first, newest first)
-app.get('/api/customers/:id/addresses', authenticateToken, async (req, res) => {
+app.get('/api/customers/:id/addresses', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
     if (!id) return res.status(400).json({ success: false, message: 'Missing customer ID' });
@@ -1369,7 +1429,7 @@ app.get('/api/customers/:id/addresses', authenticateToken, async (req, res) => {
 });
 
 // Create a new saved address (first address is always the default)
-app.post('/api/customers/:id/addresses', authenticateToken, async (req, res) => {
+app.post('/api/customers/:id/addresses', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
     const {
@@ -1440,7 +1500,7 @@ app.post('/api/customers/:id/addresses', authenticateToken, async (req, res) => 
 });
 
 // Update an existing saved address
-app.put('/api/customers/:id/addresses/:addressId', authenticateToken, async (req, res) => {
+app.put('/api/customers/:id/addresses/:addressId', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     const {
@@ -1489,7 +1549,7 @@ app.put('/api/customers/:id/addresses/:addressId', authenticateToken, async (req
 });
 
 // Set a saved address as the default
-app.put('/api/customers/:id/addresses/:addressId/default', authenticateToken, async (req, res) => {
+app.put('/api/customers/:id/addresses/:addressId/default', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     if (!id || !addressId) {
@@ -1525,7 +1585,7 @@ app.put('/api/customers/:id/addresses/:addressId/default', authenticateToken, as
 });
 
 // Delete a saved address
-app.delete('/api/customers/:id/addresses/:addressId', authenticateToken, async (req, res) => {
+app.delete('/api/customers/:id/addresses/:addressId', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id, addressId } = req.params;
     if (!id || !addressId) {
@@ -2545,6 +2605,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       hostelType,
       hostelName,
       roomNumber,
+      deliveryBlock,      // Block Delivery: selected block name (server re-validates)
       vendorId: bodyVendorId,
     } = req.body;
 
@@ -2608,9 +2669,8 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       if (!hostelName || !hostelName.trim()) {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
-      // NIVA Foods Room Delivery fee: hostel-based (server-authoritative).
-      // Saraswathi / Brahmaputra -> Rs.29 | every other hostel -> Rs.19
-      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
+      // Room delivery charge will be computed after item verification
+      // (quantity-based: ≤4 items → ₹19, >4 items → ₹29).
 
       const requiredPartnerGender = hostelType === 'girls' ? 'female' : 'male';
       const { data: eligiblePartners } = await supabase
@@ -2628,6 +2688,42 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
           message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
           error_code: 'NO_ROOM_DELIVERY_PARTNER',
           hostelType,
+        });
+      }
+    }
+
+    // -- Block Delivery validation (NEW) + load DB-driven charge config -------
+    // Same server-authoritative rules as the prepaid flow: block + fee come
+    // from delivery_blocks, any active+online partner can fulfil a block order.
+    const orderCollegeId = isRestaurantUUID
+      ? await pricingConfig.getCollegeIdForRestaurant(vendorId)
+      : pricingConfig.DEFAULT_COLLEGE_ID;
+    const chargeConfig = await pricingConfig.loadChargeConfig(orderCollegeId);
+    let selectedBlock = null;
+
+    if (deliveryType === 'block') {
+      if (!deliveryBlock || !String(deliveryBlock).trim()) {
+        return res.status(400).json({ success: false, message: 'Please select a delivery block.' });
+      }
+      selectedBlock = await pricingConfig.loadBlockByName(orderCollegeId, deliveryBlock);
+      if (!selectedBlock) {
+        return res.status(400).json({
+          success: false,
+          message: 'The selected block is not available. Please choose another.',
+          error_code: 'BLOCK_UNAVAILABLE',
+        });
+      }
+      const { data: blockPartners } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .limit(1);
+      if (!blockPartners || blockPartners.length === 0) {
+        return res.status(503).json({
+          success: false,
+          message: 'No delivery partners are available at this moment. Please try Normal Delivery.',
+          error_code: 'NO_BLOCK_DELIVERY_PARTNER',
         });
       }
     }
@@ -2696,6 +2792,13 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       }
     }
 
+    // -- Room delivery charge: quantity-based (server-authoritative) ----------
+    if (deliveryType === 'room') {
+      const totalItems = pricing.calculatePacketCount(verifiedItems);
+      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(totalItems);
+      console.log(`[FOODS-COD-INITIATE] Room delivery: ${totalItems} item(s) -> Rs.${serverRoomDeliveryCharge}`);
+    }
+
     // -- Coupon validation (server-side, shared couponEngine) ----------------
     // Supports food discounts AND the new Free Room Delivery benefit, with
     // restaurant/cuisine/min-order/usage-limit eligibility. The backend is the
@@ -2761,9 +2864,29 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       ? codAdvance
       : 0;
 
-    // Total Razorpay charge = COD advance + room delivery fee (if applicable)
-    // Room delivery fee is part of what NIVA collects online for room delivery.
-    const totalRazorpayAmountRupees = codAdvance + serverRoomDeliveryCharge;
+    // -- Block Delivery charge + GST + handling (server-authoritative) --------
+    // Block fee is computed from the packet count (sum of cart quantities) and
+    // the DB block row. GST + handling come from charge_config (default OFF).
+    const packetCount = pricing.calculatePacketCount(verifiedItems);
+    const blockDeliveryCharge = deliveryType === 'block'
+      ? pricing.calculateBlockDeliveryCharge(selectedBlock, packetCount)
+      : 0;
+    const gstBase = chargeConfig.gst_applies_to === 'food_plus_charges'
+      ? foodOrderValue + serverRoomDeliveryCharge + blockDeliveryCharge
+      : foodOrderValue;
+    const gstAmount = couponWaiveGst
+      ? 0
+      : pricing.calculateGst(gstBase, { enabled: chargeConfig.gst_enabled, percent: chargeConfig.gst_percent });
+    const handlingCharge = pricing.calculateHandlingCharge({
+      enabled: chargeConfig.handling_enabled,
+      amount: chargeConfig.handling_amount,
+    });
+
+    // Total Razorpay charge (COD) = COD advance + delivery fee (room OR block)
+    // + GST + handling. The partner still collects the full food value at the
+    // door; the advance is NIVA's fee, separate from the food payment.
+    const totalRazorpayAmountRupees = codAdvance + serverRoomDeliveryCharge
+      + blockDeliveryCharge + gstAmount + handlingCharge;
     const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
     // The partner collects the FULL food order value at the door.
@@ -2837,6 +2960,16 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
         hostel_name: deliveryType === 'room' ? hostelName : null,
         room_number: deliveryType === 'room' ? (roomNumber || null) : null,
         room_delivery_charge: serverRoomDeliveryCharge,
+        // Block Delivery snapshot (migration 023)
+        delivery_block: deliveryType === 'block' ? selectedBlock.name : null,
+        block_delivery_charge: blockDeliveryCharge,
+        number_of_packets: deliveryType === 'block' ? packetCount : null,
+        // GST + handling snapshot (config-driven)
+        gst_amount: gstAmount,
+        gst_percent: chargeConfig.gst_enabled ? chargeConfig.gst_percent : 0,
+        handling_charge: handlingCharge,
+        college_id: orderCollegeId,
+        charge_config_version: chargeConfig.version,
         coupon_free_room_delivery: couponFreeRoomDelivery,
         coupon_room_discount: couponRoomDiscount,
         original_room_delivery_charge: originalRoomDeliveryCharge,
@@ -2872,6 +3005,11 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       codPercentCharge,
       foodOrderValue,
       roomDeliveryCharge: serverRoomDeliveryCharge,
+      blockDeliveryCharge,                       // 0 unless Block Delivery
+      deliveryBlock: deliveryType === 'block' ? selectedBlock.name : null,
+      packetCount: deliveryType === 'block' ? packetCount : undefined,
+      gstAmount,                                 // 0 unless GST enabled
+      handlingCharge,                            // 0 unless handling enabled
       remainingToCollect,
     });
 
@@ -3174,6 +3312,15 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
       hostel_name: resolvedDeliveryType === 'room' ? (pending.hostel_name || null) : null,
       room_number: resolvedDeliveryType === 'room' ? (pending.room_number || null) : null,
       room_delivery_charge: serverRoomDeliveryCharge,
+      // Block Delivery + charge snapshot (migration 023) — carried from pending.
+      delivery_block: resolvedDeliveryType === 'block' ? (pending.delivery_block || null) : null,
+      block_delivery_charge: parseFloat(pending.block_delivery_charge) || 0,
+      number_of_packets: pending.number_of_packets || null,
+      gst_amount: parseFloat(pending.gst_amount) || 0,
+      gst_percent: parseFloat(pending.gst_percent) || 0,
+      handling_charge: parseFloat(pending.handling_charge) || 0,
+      college_id: pending.college_id || null,
+      charge_config_version: pending.charge_config_version != null ? parseInt(pending.charge_config_version, 10) : null,
       restaurant_id: pending.restaurant_id || null,
       order_number: orderNumber,
       food_amount: foodOrderValue,
@@ -3317,6 +3464,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       hostelName,
       roomNumber,
       roomDeliveryCharge,
+      deliveryBlock,      // Block Delivery: selected block name (server re-validates)
       vendorId: bodyVendorId,
       vendor_id: bodyVendorIdSnake,
       useWallet,          // boolean intent — customer chose to apply wallet
@@ -3444,12 +3592,9 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         return res.status(400).json({ success: false, message: 'Hostel name is required for room delivery.' });
       }
 
-      // -- NIVA Foods Room Delivery fee: hostel-based (server-authoritative) --
-      // DO NOT trust the client-supplied roomDeliveryCharge.
-      // Saraswathi / Brahmaputra -> Rs.29 | every other hostel -> Rs.19
-      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
-
-      console.log(`[CREATE-ORDER] Room delivery: hostel="${hostelName}" -> Rs.${serverRoomDeliveryCharge} (client sent Rs.${roomDeliveryCharge})`);
+      // Room delivery charge will be computed after item verification
+      // (quantity-based: ≤4 items → ₹19, >4 items → ₹29). DO NOT trust the
+      // client-supplied roomDeliveryCharge.
     }
 
     // ELIGIBILITY CHECK for room delivery: reject order if no eligible online partner matches gender
@@ -3475,6 +3620,47 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         });
       }
     }
+
+    // ========================================================================
+    // VALIDATION: Block Delivery (NEW) + load DB-driven charge config.
+    // The block + its fee are resolved from the delivery_blocks table (never
+    // from the client). Block delivery needs a partner, but — unlike Room —
+    // is NOT gender-restricted (a block is an academic location, not a hostel),
+    // so any active+online partner can fulfil it.
+    // ========================================================================
+    const orderCollegeId = isRestaurantUUID
+      ? await pricingConfig.getCollegeIdForRestaurant(vendorId)
+      : pricingConfig.DEFAULT_COLLEGE_ID;
+    const chargeConfig = await pricingConfig.loadChargeConfig(orderCollegeId);
+    let selectedBlock = null;
+
+    if (deliveryType === 'block') {
+      if (!deliveryBlock || !String(deliveryBlock).trim()) {
+        return res.status(400).json({ success: false, message: 'Please select a delivery block.' });
+      }
+      selectedBlock = await pricingConfig.loadBlockByName(orderCollegeId, deliveryBlock);
+      if (!selectedBlock) {
+        return res.status(400).json({
+          success: false,
+          message: 'The selected block is not available. Please choose another.',
+          error_code: 'BLOCK_UNAVAILABLE',
+        });
+      }
+      const { data: blockPartners } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .limit(1);
+      if (!blockPartners || blockPartners.length === 0) {
+        return res.status(503).json({
+          success: false,
+          message: 'No delivery partners are available at this moment. Please try Normal Delivery.',
+          error_code: 'NO_BLOCK_DELIVERY_PARTNER',
+        });
+      }
+    }
+
     // ========================================================================
     // VALIDATION: Slot active (vendor settings + NIVA uses partner pool)
     // ========================================================================
@@ -3736,6 +3922,13 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       }
     }
 
+    // -- Room delivery charge: quantity-based (server-authoritative) ----------
+    if (deliveryType === 'room') {
+      const totalItems = pricing.calculatePacketCount(verifiedItems);
+      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(totalItems);
+      console.log(`[CREATE-ORDER] Room delivery: ${totalItems} item(s) -> Rs.${serverRoomDeliveryCharge} (client sent Rs.${roomDeliveryCharge})`);
+    }
+
     // ========================================================================
     // APPLY COUPON (if any) � server-authoritative via shared couponEngine
     // Supports food discounts AND Free Room Delivery with restaurant/cuisine/
@@ -3782,12 +3975,38 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // CALCULATE FINAL AMOUNT - Server-side only (includes room delivery charge)
     // ========================================================================
     const foodSubtotal = Math.max(serverCalculatedTotal - discountAmount, 0);
-    // Prepaid charge = 3% of food subtotal + flat Rs.9 platform fee.
-    // A "Waive GST" coupon removes BOTH components entirely.
-    const prepaidCharge = pricing.calculatePrepaidCharge(foodSubtotal, { waiveGst: couponWaiveGst });
+    // Prepaid charge = prepaid% of food subtotal + flat platform fee (both now
+    // sourced from charge_config, defaulting to 3% + Rs.9). A "Waive GST" coupon
+    // removes BOTH components entirely.
+    const prepaidCharge = pricing.calculatePrepaidCharge(
+      foodSubtotal,
+      pricingConfig.toPrepaidOpts(chargeConfig, { waiveGst: couponWaiveGst })
+    );
     const prepaidPercentCharge = prepaidCharge.percentAmount;
     const platformFee = prepaidCharge.platformFee;
-    const finalAmount = foodSubtotal + serverRoomDeliveryCharge + prepaidPercentCharge + platformFee;
+
+    // -- Block Delivery charge: server-computed from packet count (sum of cart
+    //    quantities). Never trusts a client-supplied charge or packet count. ---
+    const packetCount = pricing.calculatePacketCount(verifiedItems);
+    const blockDeliveryCharge = deliveryType === 'block'
+      ? pricing.calculateBlockDeliveryCharge(selectedBlock, packetCount)
+      : 0;
+
+    // -- GST + Handling (config-driven; default OFF → 0, so no line appears
+    //    until an admin enables them). A Waive GST coupon also zeroes GST. ------
+    const gstBase = chargeConfig.gst_applies_to === 'food_plus_charges'
+      ? foodSubtotal + serverRoomDeliveryCharge + blockDeliveryCharge
+      : foodSubtotal;
+    const gstAmount = couponWaiveGst
+      ? 0
+      : pricing.calculateGst(gstBase, { enabled: chargeConfig.gst_enabled, percent: chargeConfig.gst_percent });
+    const handlingCharge = pricing.calculateHandlingCharge({
+      enabled: chargeConfig.handling_enabled,
+      amount: chargeConfig.handling_amount,
+    });
+
+    const finalAmount = foodSubtotal + serverRoomDeliveryCharge + blockDeliveryCharge
+      + prepaidPercentCharge + platformFee + gstAmount + handlingCharge;
 
     if (finalAmount <= 0) {
       return res.status(400).json({ 
@@ -3932,6 +4151,16 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         hostel_name: deliveryType === 'room' ? hostelName : null,
         room_number: deliveryType === 'room' ? (roomNumber || null) : null,
         room_delivery_charge: serverRoomDeliveryCharge,
+        // Block Delivery snapshot (migration 023)
+        delivery_block: deliveryType === 'block' ? selectedBlock.name : null,
+        block_delivery_charge: blockDeliveryCharge,
+        number_of_packets: deliveryType === 'block' ? packetCount : null,
+        // GST + handling snapshot (config-driven)
+        gst_amount: gstAmount,
+        gst_percent: chargeConfig.gst_enabled ? chargeConfig.gst_percent : 0,
+        handling_charge: handlingCharge,
+        college_id: orderCollegeId,
+        charge_config_version: chargeConfig.version,
         coupon_free_room_delivery: couponFreeRoomDelivery,
         coupon_room_discount: couponRoomDiscount,
         original_room_delivery_charge: originalRoomDeliveryCharge,
@@ -3979,6 +4208,12 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         discount: discountAmount,
         foodSubtotal,
         roomDeliveryCharge: serverRoomDeliveryCharge,
+        blockDeliveryCharge,                 // Block Delivery fee (0 unless block)
+        deliveryBlock: deliveryType === 'block' ? selectedBlock.name : null,
+        packetCount: deliveryType === 'block' ? packetCount : undefined,
+        gstAmount,                           // 0 unless GST enabled by admin
+        gstPercent: chargeConfig.gst_enabled ? chargeConfig.gst_percent : 0,
+        handlingCharge,                      // 0 unless handling enabled by admin
         prepaidPercentCharge,
         platformFee,
         grossAmount: finalAmount,            // total before wallet redemption
@@ -4731,11 +4966,11 @@ app.post('/api/coupon/validate', async (req, res) => {
     const resolvedRestaurantId = priced.find((p) => p.restaurant_id)?.restaurant_id || null;
 
     // -- Preview room-delivery charge using the same server-authoritative rule --
-    // Hostel-based (Saraswathi/Brahmaputra -> Rs.29, else Rs.19). Matches the
+    // Quantity-based (≤4 items → ₹19, >4 items → ₹29). Matches the
     // live create-order / foods-cod-initiate routes via lib/pricing.js.
     let previewRoomDeliveryCharge = 0;
     if (deliveryType === 'room') {
-      previewRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(hostelName);
+      previewRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(pricing.calculatePacketCount(priced));
     }
 
     const result = await applyCouponServerSide(supabase, {
@@ -4849,6 +5084,52 @@ app.use('/api/admin/streaks', adminStreakRouter);
 // --- Hero Banner Routers (public customer read + admin management) -----------
 app.use('/api/hero-banners', heroBannerRouter);
 app.use('/api/admin/hero-banners', adminHeroBannerRouter);
+
+// --- Admin Block Delivery + centralized Price Controller --------------------
+app.use('/api/admin/block-delivery', adminBlockDeliveryRouter);
+app.use('/api/admin/pricing', adminPricingRouter);
+
+// --- Public (customer) read endpoints for Block Delivery + charge display ---
+// The customer checkout reads these to render the block options and a live
+// price breakdown. They are READ-ONLY and expose only display-safe fields; the
+// final payable amount is always recomputed server-side at order creation.
+app.get('/api/delivery/blocks', async (req, res) => {
+  try {
+    const collegeId = req.query.collegeId || pricingConfig.DEFAULT_COLLEGE_ID;
+    const blocks = await pricingConfig.loadActiveBlocks(collegeId);
+    return res.json({ success: true, blocks });
+  } catch (e) {
+    console.error('[PUBLIC] GET /api/delivery/blocks:', e.message);
+    return res.json({ success: true, blocks: [] });
+  }
+});
+
+app.get('/api/pricing/public-config', async (req, res) => {
+  try {
+    const collegeId = req.query.collegeId || pricingConfig.DEFAULT_COLLEGE_ID;
+    const c = await pricingConfig.loadChargeConfig(collegeId);
+    // Only display-relevant fields — never expose anything sensitive.
+    return res.json({
+      success: true,
+      config: {
+        prepaid_percent: c.prepaid_percent,
+        platform_fee: c.platform_fee,
+        platform_fee_enabled: c.platform_fee_enabled,
+        cod_percent: c.cod_percent,
+        cod_flat_amount: c.cod_flat_amount,
+        cod_flat_threshold: c.cod_flat_threshold,
+        gst_enabled: c.gst_enabled,
+        gst_percent: c.gst_percent,
+        gst_applies_to: c.gst_applies_to,
+        handling_enabled: c.handling_enabled,
+        handling_amount: c.handling_amount,
+      },
+    });
+  } catch (e) {
+    console.error('[PUBLIC] GET /api/pricing/public-config:', e.message);
+    return res.status(500).json({ success: false });
+  }
+});
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

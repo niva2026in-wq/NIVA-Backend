@@ -616,6 +616,7 @@ router.put(
       }
 
       const isRoomDelivery = order.delivery_type === 'room';
+      const isBlockDelivery = order.delivery_type === 'block';
 
       // ─── Transition rules by delivery type ────────────────────────────────
       //
@@ -625,12 +626,24 @@ router.put(
       //   Partner    : arrived_at_campus → out_for_delivery → delivered
       //   Restaurant CANNOT mark the order as delivered — that's the partner's job.
       //
+      // BLOCK DELIVERY (NIVA Foods → academic block):
+      //   Restaurant : placed/pending → taken → prepared  (ends at 'prepared';
+      //                NO QR handover — block is a public location, not a hostel)
+      //   Partner    : prepared → out_for_delivery → delivered
+      //
       // NORMAL DELIVERY (NIVA Foods):
       //   Restaurant : placed/pending → taken → out_for_delivery → delivered
       //                (cancel allowed from placed/pending)
       //   Partner    : has no role in normal delivery
       //
-      const allowedTransitions = isRoomDelivery
+      const allowedTransitions = isBlockDelivery
+        ? {
+            pending:  ['taken', 'cancelled'],
+            placed:   ['taken', 'cancelled'],
+            taken:    ['prepared'],
+            // Restaurant workflow ends at 'prepared'; the partner delivers.
+          }
+        : isRoomDelivery
         ? {
             pending:  ['taken', 'cancelled'],
             placed:   ['taken', 'cancelled'],

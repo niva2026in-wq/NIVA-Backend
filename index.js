@@ -8,6 +8,8 @@ const Razorpay = require('razorpay');
 const { handleRazorpayWebhook } = require('./lib/paymentWebhookHandler');
 const { handlePaymentVerify } = require('./lib/paymentVerifyHandler');
 const { handlePaymentRecover } = require('./lib/paymentRecoverHandler');
+const { handleReconcileCron, reconcileSingle } = require('./lib/paymentReconcileHandler');
+const { recordPaymentIssue } = require('./lib/paymentAudit');
 const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
 const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
@@ -1446,6 +1448,31 @@ app.post('/api/customers/:id/addresses', authenticateToken, requireCustomerOwner
       return res.status(400).json({ success: false, message: 'Room number is required' });
     }
 
+    // ── Ensure the parent customers row exists ───────────────────────────────
+    // saved_addresses.customer_id has a FK to customers(id). A user who signed
+    // in via Supabase Auth but whose customers row was never created (e.g. the
+    // login-time /api/customers/upsert didn't run or failed) would otherwise hit
+    // a foreign-key violation (Postgres 23503) here and get a 500. Create a
+    // minimal row if it's missing — ON CONFLICT DO NOTHING so an existing
+    // customer's name/phone/college is never overwritten.
+    if (req.user?.email) {
+      const { error: ensureErr } = await supabase
+        .from('customers')
+        .upsert(
+          [{
+            id,
+            name: req.user.email.split('@')[0],
+            email: req.user.email,
+            phone: '',
+            college: (college || '').trim() || '',
+          }],
+          { onConflict: 'id', ignoreDuplicates: true }
+        );
+      if (ensureErr) {
+        console.warn('[addresses] ensure-customer upsert failed (continuing):', ensureErr.message);
+      }
+    }
+
     // First address for this customer is always made the default
     const { count, error: countError } = await supabase
       .from('saved_addresses')
@@ -1489,6 +1516,24 @@ app.post('/api/customers/:id/addresses', authenticateToken, requireCustomerOwner
 
     if (error) {
       console.error('Error creating saved address:', error);
+      // Foreign-key violation: the customers row still doesn't exist (e.g. the
+      // ensure step above couldn't create it). Return a clear, actionable error
+      // instead of a raw 500 so the client can prompt a profile/login refresh.
+      if (error.code === '23503') {
+        return res.status(409).json({
+          success: false,
+          message: 'Your account setup is incomplete. Please reopen the app (or update your profile) and try adding the address again.',
+          error_code: 'CUSTOMER_PROFILE_MISSING',
+        });
+      }
+      // CHECK constraint (e.g. unexpected hostel_type / address_type value).
+      if (error.code === '23514') {
+        return res.status(400).json({
+          success: false,
+          message: 'Some address details are invalid. Please re-check hostel type and try again.',
+          error_code: 'ADDRESS_INVALID',
+        });
+      }
       return res.status(500).json({ success: false, message: error.message });
     }
 
@@ -4244,6 +4289,23 @@ app.post('/api/orders/verify-payment', (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
 );
 
+/**
+ * ============================================================================
+ * PAYMENT RECONCILIATION — browser-independent safety net
+ * ----------------------------------------------------------------------------
+ * Scheduled trigger (Vercel Cron in vercel.json, or any external scheduler).
+ * Finds captured Razorpay payments whose NIVA order was never created and
+ * replays the idempotent order creator. Secured by a shared secret
+ * (CRON_SECRET / RECONCILE_CRON_SECRET) inside the handler — never anonymous.
+ * Vercel Cron issues GET; POST is accepted for manual/external schedulers.
+ *
+ * NOTE: declared BEFORE '/api/payment/:paymentId' so the literal 'reconcile'
+ * path is not swallowed by that parameterised route.
+ * ============================================================================
+ */
+app.get('/api/payment/reconcile', (req, res) => handleReconcileCron(req, res, { razorpay }));
+app.post('/api/payment/reconcile', (req, res) => handleReconcileCron(req, res, { razorpay }));
+
 app.get('/api/payment/:paymentId', authenticateToken, async (req, res) => {
   try {
     const { paymentId } = req.params;
@@ -4271,9 +4333,90 @@ app.post('/api/payment/recover', authenticateToken, (req, res) =>
 /**
  * Razorpay webhook � source of truth (lib/paymentWebhookHandler.js)
  * On Vercel, vercel.json routes this path to api/payment/webhook.js instead.
+ * Locally (and if that route is removed) this Express handler serves it, with
+ * express.raw({ type: 'application/json' }) applied to the webhook paths BEFORE
+ * express.json() (see the WEBHOOK_PATHS middleware near the top of this file) so
+ * the handler verifies the signature against the exact raw bytes Razorpay signed.
  */
 app.post('/api/payment/webhook', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
 app.post('/api/webhook/razorpay', (req, res) => handleRazorpayWebhook(req, res, { razorpay }));
+
+/**
+ * Admin reconciliation dashboard data (read-only). Lists payment intents and
+ * their order state from the payment_reconciliation view, newest first. Supports
+ * ?state=paid_no_order|amount_mismatch|awaiting_or_stuck|order_created and
+ * ?limit=. Admin-authenticated only.
+ */
+app.get('/api/admin/payments/reconciliation', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { state } = req.query;
+    const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
+
+    let query = supabase
+      .from('payment_reconciliation')
+      .select('*')
+      .order('intent_created_at', { ascending: false })
+      .limit(limit);
+
+    if (state) query = query.eq('reconciliation_state', state);
+
+    const { data, error } = await query;
+    if (error) {
+      // View missing (migration 025 not applied yet) → clear, actionable message.
+      if (error.code === '42P01') {
+        return res.status(503).json({
+          success: false,
+          message: 'Reconciliation view not found. Apply migration 025_payment_reliability_idempotency.sql.',
+        });
+      }
+      console.error('[ADMIN-RECON] query failed:', error.message);
+      return res.status(500).json({ success: false, message: 'Could not load reconciliation data.' });
+    }
+
+    const rows = data || [];
+    const counts = rows.reduce((acc, r) => {
+      acc[r.reconciliation_state] = (acc[r.reconciliation_state] || 0) + 1;
+      return acc;
+    }, {});
+
+    return res.json({ success: true, counts, count: rows.length, rows });
+  } catch (e) {
+    console.error('[ADMIN-RECON] unhandled:', e.message);
+    return res.status(500).json({ success: false, message: 'Could not load reconciliation data.' });
+  }
+});
+
+/**
+ * Admin-initiated safe retry of order finalization for ONE Razorpay order.
+ * Idempotent: verifies the real capture status with Razorpay and replays the
+ * shared creator (returns the existing order if one already exists). Never marks
+ * a payment paid without Razorpay confirmation; amount mismatches and dedicated
+ * flows are flagged, not forced. Every attempt is audited in payment_issues.
+ */
+app.post('/api/admin/payments/:razorpayOrderId/retry', authenticateToken, requireRole('admin'), async (req, res) => {
+  const { razorpayOrderId } = req.params;
+  try {
+    if (!razorpayOrderId) {
+      return res.status(400).json({ success: false, message: 'razorpayOrderId is required' });
+    }
+
+    const result = await reconcileSingle({ razorpay, razorpayOrderId, source: 'admin_retry' });
+
+    // Audit trail: who retried what, and the outcome.
+    await recordPaymentIssue({
+      paymentId: result.paymentId || null,
+      razorpayOrderId,
+      issueType: 'admin_retry',
+      detail: { admin_id: req.user?.id || null, action: result.action, order_id: result.orderId || null },
+    });
+
+    const ok = result.action === 'recovered' || result.action === 'already_ordered';
+    return res.status(ok ? 200 : 202).json({ success: ok, result });
+  } catch (e) {
+    console.error('[ADMIN-RETRY] unhandled:', e.message);
+    return res.status(500).json({ success: false, message: 'Retry failed', error: e.message });
+  }
+});
 
 // Create Order (backward-compatible fallback — primary flow now uses /api/payment/verify)
 // SECURITY: Protected - Only authenticated users can create orders

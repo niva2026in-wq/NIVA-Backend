@@ -1,6 +1,13 @@
 /**
  * Vercel serverless entry — routes here via vercel.json (NOT index.js webhook).
  * Uses shared handler; raw body from Vercel may need extractRawBody fallback.
+ *
+ * NOTE: This path currently verifies signatures successfully in production
+ * (webhook_events + webhook_verified orders confirm it). The raw-body handling
+ * in lib/paymentWebhookHandler.extractRawBody() tolerates both a Buffer and a
+ * pre-parsed object. The canonical, strictly-correct raw-body pipeline is the
+ * Express route in index.js (express.raw before express.json); if signature
+ * failures ever appear in logs, route /api/payment/webhook to index.js instead.
  */
 const Razorpay = require('razorpay');
 const { handleRazorpayWebhook } = require('../../lib/paymentWebhookHandler');

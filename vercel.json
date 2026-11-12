@@ -19,5 +19,11 @@
       "src": "/(.*)",
       "dest": "index.js"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/payment/reconcile",
+      "schedule": "0 2 * * *"
+    }
   ]
 }

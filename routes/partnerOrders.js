@@ -87,17 +87,20 @@ router.put(
       // Normal delivery: restaurant owner handles the full chain
       //
       const isRoomDelivery = order.delivery_type === 'room';
+      const isBlockDelivery = order.delivery_type === 'block';
       const isNivaFoodsRoom = isRoomDelivery && !!order.restaurant_id;
 
-      if (!isRoomDelivery) {
+      if (!isRoomDelivery && !isBlockDelivery) {
         return res.status(403).json({
           success: false,
           error: 'Forbidden',
-          message: 'Delivery partners can only update room delivery orders'
+          message: 'Delivery partners can only update room or block delivery orders'
         });
       }
 
-      // For NIVA Foods Room: block manual out_for_delivery if QR not verified
+      // For NIVA Foods Room: block manual out_for_delivery if QR not verified.
+      // Block Delivery is a public academic-block drop-off (not a hostel room),
+      // so it has NO QR handover step — the partner delivers directly.
       if (isNivaFoodsRoom && targetStatus === 'out_for_delivery' && !order.qr_handover_verified) {
         return res.status(403).json({
           success: false,
@@ -106,11 +109,20 @@ router.put(
         });
       }
 
-      // Define allowed transitions for delivery partner (room delivery only)
-      const allowedTransitions = {
-        taken:            ['out_for_delivery'],
-        out_for_delivery: ['delivered'],
-      };
+      // Define allowed transitions for the delivery partner.
+      //   Room  : restaurant ends at arrived_at_campus; partner continues
+      //           taken/arrived → out_for_delivery → delivered (QR gated above).
+      //   Block : restaurant ends at 'prepared'; the partner then drives
+      //           prepared → out_for_delivery → delivered (no QR).
+      const allowedTransitions = isBlockDelivery
+        ? {
+            prepared:         ['out_for_delivery'],
+            out_for_delivery: ['delivered'],
+          }
+        : {
+            taken:            ['out_for_delivery'],
+            out_for_delivery: ['delivered'],
+          };
 
       const currentStatus = order.status;
       const allowedTargets = allowedTransitions[currentStatus];

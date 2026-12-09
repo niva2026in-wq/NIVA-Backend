@@ -4,18 +4,22 @@
  * Mounted at /api/upload
  *
  * Endpoints:
- *   POST /generate-url   — Generate a presigned PUT URL for direct browser→R2 upload
+ *   POST /generate-url   — Generate a presigned PUT URL for direct client→R2 upload
  *   DELETE /delete-object — Delete an object from R2 by file key
  *
  * Security:
- *   - All endpoints require admin role (authenticateToken + requireRole('admin'))
- *   - R2 credentials are NEVER exposed to the browser
- *   - Image data NEVER passes through Express (uploads go direct browser→R2)
+ *   - Requires an authenticated 'admin' OR 'restaurant_owner' (authenticateToken
+ *     + requireRole('admin', 'restaurant_owner')).
+ *   - A restaurant_owner is restricted to the 'menus' folder ONLY (least
+ *     privilege — they manage their own menu item photos, nothing else).
+ *   - R2 credentials are NEVER exposed to the client.
+ *   - Image data NEVER passes through Express (uploads go direct client→R2).
  *
  * Folder structure in R2:
- *   restaurants/   — restaurant cover images
- *   menus/         — menu item images
- *   banners/       — banner images
+ *   restaurants/   — restaurant cover images (admin only)
+ *   menus/         — menu item images (admin + restaurant_owner)
+ *   banners/       — banner images (admin only)
+ *   badges/        — badge images (admin only)
  */
 
 const express = require('express');
@@ -27,7 +31,24 @@ const { authenticateToken, requireRole } = require('../middleware/auth');
 const router = express.Router();
 
 // Valid upload folders — enforced server-side to prevent arbitrary paths
-const VALID_FOLDERS = ['restaurants', 'menus', 'banners', 'badges'];
+const VALID_FOLDERS = ['restaurants', 'menus', 'banners', 'badges', 'logos'];
+
+// Folders a restaurant_owner (as opposed to admin) may upload/delete within.
+//   menus/ — their own menu item photos
+//   logos/ — their own restaurant logo (stored on restaurants.badge_url)
+const RESTAURANT_OWNER_FOLDERS = ['menus', 'logos'];
+
+// Accepted image content types for upload → file extension mapping. The
+// client (web admin or mobile restaurant app) tells us what it is sending —
+// the web admin panel converts to webp client-side; the mobile app sends
+// JPEG after resizing/compressing with expo-image-manipulator. Defaults to
+// webp to preserve the existing web admin behaviour when omitted.
+const CONTENT_TYPE_EXTENSIONS = {
+  'image/webp': 'webp',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+};
+const DEFAULT_CONTENT_TYPE = 'image/webp';
 
 // Presigned URL expiry: 5 minutes
 const PRESIGNED_URL_EXPIRY_SECONDS = 300;
@@ -52,28 +73,52 @@ function getR2Client() {
   });
 }
 
-// All routes require admin authentication
-router.use(authenticateToken, requireRole('admin'));
+// All routes require an authenticated admin or restaurant owner.
+router.use(authenticateToken, requireRole('admin', 'restaurant_owner'));
+
+/**
+ * Enforce the least-privilege folder restriction for non-admin callers.
+ * Returns a response (and stops the chain) if the caller is a restaurant
+ * owner requesting a folder outside their allowed set; otherwise calls next().
+ */
+function restrictRestaurantOwnerFolder(req, res, next) {
+  if (req.userRole === 'restaurant_owner') {
+    const folder = req.body?.folder;
+    if (!RESTAURANT_OWNER_FOLDERS.includes(folder)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden',
+        message: `Restaurant owners may only upload to: ${RESTAURANT_OWNER_FOLDERS.join(', ')}`,
+      });
+    }
+  }
+  next();
+}
 
 // ─── POST /generate-url ───────────────────────────────────────────────────────
 
 /**
  * POST /generate-url
- * Generates a presigned PUT URL for a direct browser-to-R2 upload.
+ * Generates a presigned PUT URL for a direct client-to-R2 upload.
  *
  * Body:
- *   folder  {string} — one of: restaurants | menus | banners
+ *   folder       {string} — one of: restaurants | menus | banners | badges
+ *                           (restaurant_owner callers are restricted to 'menus')
+ *   contentType  {string} — optional, one of image/webp | image/jpeg | image/png
+ *                           (default image/webp, preserving the existing web
+ *                           admin behaviour which always converts to webp)
  *
  * Returns:
  *   { uploadUrl, fileKey, publicUrl }
  *
  *   uploadUrl  — Presigned PUT URL (expires in 5 minutes)
- *   fileKey    — The R2 object key (e.g. "menus/uuid.webp")
+ *   fileKey    — The R2 object key (e.g. "menus/uuid.jpg")
  *   publicUrl  — The public CDN URL to store in Supabase after successful upload
  */
-router.post('/generate-url', async (req, res) => {
+router.post('/generate-url', restrictRestaurantOwnerFolder, async (req, res) => {
   try {
     const { folder } = req.body;
+    const contentType = req.body?.contentType || DEFAULT_CONTENT_TYPE;
 
     // Validate folder
     if (!folder || !VALID_FOLDERS.includes(folder)) {
@@ -81,6 +126,16 @@ router.post('/generate-url', async (req, res) => {
         success: false,
         error: 'Bad Request',
         message: `folder must be one of: ${VALID_FOLDERS.join(', ')}`,
+      });
+    }
+
+    // Validate content type — only known-safe image types are accepted.
+    const extension = CONTENT_TYPE_EXTENSIONS[contentType];
+    if (!extension) {
+      return res.status(400).json({
+        success: false,
+        error: 'Bad Request',
+        message: `contentType must be one of: ${Object.keys(CONTENT_TYPE_EXTENSIONS).join(', ')}`,
       });
     }
 
@@ -121,16 +176,16 @@ router.post('/generate-url', async (req, res) => {
       });
     }
 
-    // Generate UUID-based filename — always .webp (browser compresses to webp before upload)
+    // Generate a UUID-based filename with the extension matching contentType.
     const uuid = crypto.randomUUID();
-    const fileKey = `${folder}/${uuid}.webp`;
+    const fileKey = `${folder}/${uuid}.${extension}`;
 
     // Build presigned PUT command
     const client = getR2Client();
     const command = new PutObjectCommand({
       Bucket: bucket,
       Key: fileKey,
-      ContentType: 'image/webp',
+      ContentType: contentType,
     });
 
     const uploadUrl = await getSignedUrl(client, command, {
@@ -141,7 +196,7 @@ router.post('/generate-url', async (req, res) => {
     const base = resolvedPublicBase.replace(/\/$/, '');
     const publicUrl = `${base}/${fileKey}`;
 
-    console.log(`[Upload] Generated presigned URL for ${fileKey}`);
+    console.log(`[Upload] Generated presigned URL for ${fileKey} (${req.userRole})`);
 
     return res.status(200).json({
       success: true,
@@ -203,6 +258,19 @@ router.delete('/delete-object', async (req, res) => {
       });
     }
 
+    // Least privilege: a restaurant owner may only delete objects under the
+    // folders they're allowed to upload to (menus/, logos/).
+    if (req.userRole === 'restaurant_owner') {
+      const allowed = RESTAURANT_OWNER_FOLDERS.some((f) => fileKey.startsWith(`${f}/`));
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: `Restaurant owners may only delete objects under: ${RESTAURANT_OWNER_FOLDERS.join(', ')}`,
+        });
+      }
+    }
+
     const bucket = process.env.R2_BUCKET_NAME;
     if (!bucket) {
       return res.status(500).json({
@@ -255,3 +323,6 @@ function extractKeyFromUrl(url) {
 }
 
 module.exports = router;
+// Exposed ONLY for unit testing the pure folder/content-type rules without
+// needing real R2/AWS credentials or a full HTTP server.
+module.exports._test = { restrictRestaurantOwnerFolder, CONTENT_TYPE_EXTENSIONS, RESTAURANT_OWNER_FOLDERS, VALID_FOLDERS };

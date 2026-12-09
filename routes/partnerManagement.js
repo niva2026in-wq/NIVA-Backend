@@ -20,8 +20,10 @@ const express = require('express');
 const crypto = require('crypto');
 const { getSupabase } = require('../lib/supabase');
 const streakService = require('../lib/streakService');
+const deliveryOtpService = require('../lib/deliveryOtpService');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
+const { sanitizeSearchTerm, buildOrderSearchOrFilter } = require('../lib/orderSearch');
 
 // FCM — used to send stop-siren messages to other partners when an order is claimed
 let fcmService;
@@ -614,6 +616,171 @@ router.get(
   }
 );
 
+// ─── GET /api/partner/orders/search ────────────────────────────────────────
+/**
+ * Backend-powered order search, scoped to the authenticated partner.
+ *
+ * It REUSES the exact eligibility/ownership filters of the matching list so a
+ * partner can never find an order they are not allowed to see:
+ *   scope=available → the SAME three eligibility groups as GET /available-orders
+ *                     (online + gender + unassigned + status/type rules).
+ *   scope=active    → assigned to THIS partner, not yet delivered
+ *                     (identical to GET /my-orders?status=active).
+ *   scope=completed → assigned to THIS partner, delivered
+ *                     (identical to GET /my-orders?status=completed).
+ *
+ * The free-text match (case-insensitive substring) runs in Postgres across
+ * order_number, customer_name, customer_phone, hostel_name, room_number,
+ * delivery_block and vendor_name, plus restaurant NAME (resolved to ids).
+ * Results are capped by `limit` (default 25, max 50) so the partner never
+ * downloads a large set just to search.
+ *
+ * Query params: q (required), scope (default 'available'), limit (optional).
+ */
+router.get(
+  '/orders/search',
+  authenticateToken,
+  requireRole('partner', 'admin'),
+  async (req, res) => {
+    try {
+      const partner = await resolvePartner(req.user);
+      if (!partner) {
+        return res.status(404).json({ success: false, message: 'Partner not found' });
+      }
+
+      // Empty / syntax-only query → empty result. NEVER fall through to an
+      // unfiltered dump (that is what makes a "search" accidentally leak lists).
+      const term = sanitizeSearchTerm(req.query.q);
+      if (!term) return res.json({ success: true, orders: [] });
+
+      const scope = ['available', 'active', 'completed'].includes(req.query.scope)
+        ? req.query.scope
+        : 'available';
+
+      const parsedLimit = parseInt(req.query.limit, 10);
+      const limit = Math.min(
+        Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 25,
+        50
+      );
+
+      const supabase = getSupabase();
+
+      // Resolve restaurant-NAME matches to ids so "search by restaurant" works
+      // even when an order row's vendor_name column was never populated.
+      let restaurantIds = [];
+      {
+        const { data: rests } = await supabase
+          .from('restaurants')
+          .select('id')
+          .ilike('name', `%${term}%`)
+          .limit(20);
+        restaurantIds = (rests || []).map((r) => r.id);
+      }
+
+      const orFilter = buildOrderSearchOrFilter(term, restaurantIds);
+
+      // Column lists copied verbatim from the list routes above so a searched
+      // order carries exactly the same fields the list would have returned.
+      const myOrdersSelect =
+        'id, order_number, customer_name, customer_phone, customer_email, items, total_amount, ' +
+        'status, delivery_type, hostel_type, hostel_name, room_number, ' +
+        'number_of_packets, vendor_platform, room_delivery_charge, partner_amount, ' +
+        'payment_method, food_amount, created_at, placed_at, taken_at, ' +
+        'prepared_at, arrived_at_campus_at, ' +
+        'out_for_delivery_at, delivered_at, delivery_slot, delivery_date, ' +
+        'delivery_mode, order_date, updated_at, cod_tax, settlement_breakdown, ' +
+        'restaurant_id, vendor_name';
+      const availableSelect =
+        'id, order_number, customer_name, customer_phone, items, total_amount, status, ' +
+        'delivery_type, hostel_type, hostel_name, room_number, ' +
+        'delivery_block, block_delivery_charge, ' +
+        'number_of_packets, vendor_platform, room_delivery_charge, ' +
+        'payment_method, food_amount, cod_tax, created_at, placed_at, ' +
+        'taken_at, prepared_at, arrived_at_campus_at, ' +
+        'delivery_slot, delivery_date, delivery_mode, order_date, ' +
+        'vendor_name, restaurant_id';
+
+      let orders = [];
+
+      if (scope === 'active' || scope === 'completed') {
+        // Owner-scoped — a partner only ever searches their own orders.
+        let query = supabase
+          .from('orders')
+          .select(myOrdersSelect)
+          .eq('assigned_partner_id', partner.id)
+          .or(orFilter)
+          .order('created_at', { ascending: false })
+          .limit(limit);
+
+        query = scope === 'active'
+          ? query.in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus', 'out_for_delivery'])
+          : query.eq('status', 'delivered');
+
+        const { data, error } = await query;
+        if (error) throw error;
+        orders = data || [];
+      } else {
+        // available — must honour the SAME gating as GET /available-orders.
+        if (!partner.is_online) {
+          return res.json({ success: true, orders: [], reason: 'offline' });
+        }
+        if (!partner.gender) {
+          return res.json({ success: true, orders: [], reason: 'gender_not_set' });
+        }
+        const requiredHostelType = partner.gender === 'male' ? 'boys' : 'girls';
+        const base = () =>
+          supabase.from('orders').select(availableSelect).or(orFilter);
+
+        const nivaDeliveriesPromise = base()
+          .eq('delivery_type', 'room')
+          .eq('hostel_type', requiredHostelType)
+          .is('assigned_partner_id', null)
+          .is('restaurant_id', null)
+          .eq('status', 'placed')
+          .order('created_at', { ascending: false })
+          .limit(limit);
+
+        const nivaFoodsPromise = base()
+          .eq('delivery_type', 'room')
+          .eq('hostel_type', requiredHostelType)
+          .is('assigned_partner_id', null)
+          .not('restaurant_id', 'is', null)
+          .in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus'])
+          .order('created_at', { ascending: false })
+          .limit(limit);
+
+        const nivaBlockPromise = base()
+          .eq('delivery_type', 'block')
+          .is('assigned_partner_id', null)
+          .in('status', ['placed', 'taken', 'prepared', 'arrived_at_campus'])
+          .order('created_at', { ascending: false })
+          .limit(limit);
+
+        const [nivaDelRes, nivaFoodsRes, nivaBlockRes] = await Promise.all([
+          nivaDeliveriesPromise, nivaFoodsPromise, nivaBlockPromise,
+        ]);
+        if (nivaDelRes.error) throw nivaDelRes.error;
+        if (nivaFoodsRes.error) throw nivaFoodsRes.error;
+        if (nivaBlockRes.error) throw nivaBlockRes.error;
+
+        orders = [
+          ...(nivaDelRes.data || []),
+          ...(nivaFoodsRes.data || []),
+          ...(nivaBlockRes.data || []),
+        ]
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+          .slice(0, limit);
+      }
+
+      const enriched = await enrichOrdersWithRestaurant(supabase, orders);
+      return res.json({ success: true, orders: enriched });
+    } catch (err) {
+      console.error('[PARTNER] GET /orders/search error:', err.message);
+      return res.status(500).json({ success: false, message: 'Failed to search orders' });
+    }
+  }
+);
+
 // ─── PUT /api/partner/orders/:orderId/status ───────────────────────────────
 /**
  * Advance an order through the delivery lifecycle.
@@ -772,6 +939,129 @@ router.put(
     } catch (err) {
       console.error('[PARTNER] PUT /orders/:orderId/status error:', err.message);
       return res.status(500).json({ success: false, message: 'Failed to update order status' });
+    }
+  }
+);
+
+// ─── POST /api/partner/orders/:orderId/verify-delivery-otp ───────────────────
+/**
+ * Verify the customer's 4-digit Delivery OTP and mark the order delivered.
+ *
+ * This is the INDEPENDENT delivery-confirmation path for Room & Block delivery.
+ * It does NOT require the restaurant QR to have been scanned, nor does it
+ * require the order to be out_for_delivery first — the correct OTP is by itself
+ * sufficient proof of delivery from ANY active state. (QR scanning remains an
+ * optional pickup-confirmation step that moves NIVA Foods Room orders to
+ * out_for_delivery; it is never a prerequisite here.)
+ *
+ * Security (all server-side — nothing trusted from the request body except the
+ * submitted code):
+ *   1. Authenticated partner identity via resolvePartner(req.user) (JWT).
+ *   2. Partner must be assigned to THIS order (assigned_partner_id).
+ *   3. Order must be Room or Block delivery.
+ *   4. Order must be in a legitimate active (non-terminal) state.
+ *   5. OTP verified in constant time against a service-role-only hash.
+ *   6. Brute-force limited with a soft, auto-clearing lock.
+ *   7. Consumption + delivered transition are atomic and exactly-once, so
+ *      earnings / scratch rewards / streak / settlement are never double-applied.
+ *
+ * Body: { otp: "0427" }
+ */
+router.post(
+  '/orders/:orderId/verify-delivery-otp',
+  authenticateToken,
+  requireRole('partner'),
+  async (req, res) => {
+    try {
+      const { orderId } = req.params;
+      const rawOtp = req.body ? req.body.otp : undefined;
+
+      if (!orderId) {
+        return res.status(400).json({ success: false, message: 'orderId is required' });
+      }
+
+      // Normalise + validate shape: exactly 4 numeric digits (leading zeros ok).
+      const otp = rawOtp == null ? '' : String(rawOtp).trim();
+      if (!deliveryOtpService.isValidOtpFormat(otp)) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_OTP_FORMAT',
+          message: 'Enter the 4-digit OTP shown on the customer\u2019s screen.',
+        });
+      }
+
+      const partner = await resolvePartner(req.user);
+      if (!partner) {
+        return res.status(403).json({ success: false, message: 'Partner not found or not active' });
+      }
+
+      const supabase = getSupabase();
+
+      // Read the order with the service-role client (bypasses RLS).
+      const { data: order, error: fetchErr } = await supabase
+        .from('orders')
+        .select(
+          'id, status, delivery_type, assigned_partner_id, restaurant_id, ' +
+          'customer_id, customer_email, customer_name, order_number, delivered_at'
+        )
+        .eq('id', orderId)
+        .single();
+
+      if (fetchErr || !order) {
+        return res.status(404).json({ success: false, message: 'Order not found' });
+      }
+
+      const result = await deliveryOtpService.verifyAndDeliver(supabase, {
+        order,
+        partner,
+        submittedOtp: otp,
+      });
+
+      if (!result.ok) {
+        const payload = { success: false, error: result.code, message: result.message };
+        if (result.retryAfter != null) {
+          res.set('Retry-After', String(result.retryAfter));
+          payload.retryAfter = result.retryAfter;
+        }
+        return res.status(result.status || 400).json(payload);
+      }
+
+      // Fire the existing delivered-order side effects EXACTLY ONCE — only when
+      // this request is the one that performed the placed→delivered transition.
+      // These are the identical effects the normal status endpoint runs, so no
+      // separate completion path is created and nothing double-processes.
+      if (result.firedSideEffects) {
+        const delivered = result.order || order;
+        sendStatusUpdateEmail(
+          { id: order.id, customer_name: delivered.customer_name ?? order.customer_name, customer_email: delivered.customer_email ?? order.customer_email },
+          'delivered'
+        ).catch((e) => {
+          console.error('[PARTNER] OTP delivered email failed for order', order.id + ':', e.message);
+        });
+
+        const customerId = delivered.customer_id ?? order.customer_id;
+        if (customerId) {
+          streakService.syncCustomerStreaks(supabase, customerId).catch((e) => {
+            console.error('[PARTNER] OTP streak sync failed (non-fatal):', e.message);
+          });
+        }
+        console.log(`[PARTNER] Delivery OTP verified \u2192 order ${order.id} delivered by partner ${partner.id} (${partner.name})`);
+      }
+
+      const out = result.order || order;
+      return res.status(200).json({
+        success: true,
+        message: 'Delivery confirmed.',
+        order: {
+          id: out.id,
+          status: 'delivered',
+          delivered_at: out.delivered_at || new Date().toISOString(),
+          order_number: out.order_number ?? order.order_number,
+        },
+      });
+    } catch (err) {
+      console.error('[PARTNER] POST /orders/:orderId/verify-delivery-otp error:', err.message);
+      return res.status(500).json({ success: false, message: 'Failed to verify delivery OTP' });
     }
   }
 );

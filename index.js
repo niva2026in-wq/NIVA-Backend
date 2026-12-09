@@ -18,6 +18,8 @@ const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const pricing = require('./lib/pricing');
 const pricingConfig = require('./lib/pricingConfig');
+const collegeAllocation = require('./lib/collegeAllocation');
+const collegeMenu = require('./lib/collegeMenu');
 const { createVendorRouter } = require('./routes/vendorRoutes');
 const partnerOrdersRouter = require('./routes/partnerOrders');
 const partnerManagementRouter = require('./routes/partnerManagement');
@@ -25,18 +27,24 @@ const adminPartnersRouter = require('./routes/adminPartners');
 const restaurantPortalRouter = require('./routes/restaurantPortal');
 const mobileRouter = require('./routes/mobile');
 const adminRestaurantsRouter = require('./routes/adminRestaurants');
+const adminCollegesRouter = require('./routes/adminColleges');
 const adminAnalyticsRouter = require('./routes/adminAnalytics');
 const deliveryAvailabilityRouter = require('./routes/deliveryAvailability');
 const uploadRouter = require('./routes/upload');
 const walletRouter = require('./routes/wallet');
 const adminWalletRouter = require('./routes/adminWallet');
 const walletService = require('./lib/walletService');
+const deliveryOtpService = require('./lib/deliveryOtpService');
 const streakRouter = require('./routes/streak');
 const adminStreakRouter = require('./routes/adminStreak');
 const heroBannerRouter = require('./routes/heroBanner');
 const adminHeroBannerRouter = require('./routes/adminHeroBanner');
 const adminBlockDeliveryRouter = require('./routes/adminBlockDelivery');
 const adminPricingRouter = require('./routes/adminPricing');
+const adminSlotsRouter = require('./routes/adminSlots');
+const partnerSlotsRouter = require('./routes/partnerSlots');
+const restaurantSlotsRouter = require('./routes/restaurantSlots');
+const customerSlotsRouter = require('./routes/customerSlots');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
@@ -227,6 +235,42 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_KEY
 );
 
+/**
+ * Resolve the college an order belongs to, enforcing restaurant↔college
+ * allocation server-side (never trusting the client blindly).
+ *
+ *   • NIVA Deliveries (no restaurant)         → the default campus (unchanged).
+ *   • NIVA Foods, no collegeId supplied       → the restaurant's "home" college
+ *     (lib/pricingConfig.getCollegeIdForRestaurant) — fully back-compatible with
+ *     clients that predate college selection.
+ *   • NIVA Foods, collegeId supplied          → MUST be an active allocation of
+ *     this restaurant, else the order is rejected. This is what prevents a
+ *     customer from ordering a restaurant that is not allocated to their college,
+ *     and blocks new orders once an allocation is removed.
+ *
+ * Returns { ok:true, collegeId } or { ok:false, error, code }.
+ */
+async function resolveOrderCollegeId({ isRestaurantUUID, vendorId, requestedCollegeId }) {
+  if (!isRestaurantUUID) {
+    return { ok: true, collegeId: pricingConfig.DEFAULT_COLLEGE_ID };
+  }
+  const requested = requestedCollegeId && String(requestedCollegeId).trim()
+    ? String(requestedCollegeId).trim()
+    : null;
+  if (!requested) {
+    return { ok: true, collegeId: await pricingConfig.getCollegeIdForRestaurant(vendorId) };
+  }
+  const allowed = await collegeAllocation.isRestaurantAllocatedToCollege(supabase, vendorId, requested);
+  if (!allowed) {
+    return {
+      ok: false,
+      error: 'This restaurant is not available for the selected college.',
+      code: 'RESTAURANT_NOT_IN_COLLEGE',
+    };
+  }
+  return { ok: true, collegeId: requested };
+}
+
 // ========================================
 // DEBUG: Order verification endpoint (protected by secret)
 // ========================================
@@ -241,7 +285,11 @@ const DELIVERY_SLOTS = {
   INSTANT: 'Instant Delivery'
 };
 
-const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9, DELIVERY_SLOTS.INSTANT];
+// The customer web/app sends 'Available Now' for instant delivery (current slot
+// system); 'Instant Delivery' is the legacy label. Both mean "instant" and have
+// no time-window restriction.
+const INSTANT_SLOT_ALIASES = [DELIVERY_SLOTS.INSTANT, 'Available Now'];
+const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_9, DELIVERY_SLOTS.INSTANT, 'Available Now'];
 
 /**
  * Validate delivery slot.
@@ -250,7 +298,22 @@ const VALID_DELIVERY_SLOTS = [DELIVERY_SLOTS.SLOT_12_2, DELIVERY_SLOTS.SLOT_630_
  *
  * Returns { valid: true } or { valid: false, message: '...' }
  */
-const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
+const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate, orderMode, slotInstanceId) => {
+  // Scheduled college-slot orders carry a DYNAMIC, admin-defined slot label
+  // (e.g. "12:00 PM – 1:00 PM"), NOT one of the two legacy labels. Their
+  // validity — existence, active/enabled state, not-started, and capacity — is
+  // enforced authoritatively by the DB trigger trg_orders_slot_guard via the
+  // slot_instance_id. We defer to that trigger here instead of rejecting the
+  // dynamic label with the legacy two-label check. (Fixes scheduled ordering
+  // for both the website and the mobile app; the trigger remains the final
+  // authority and rejects a disabled/started/full slot at the orders insert.)
+  if (orderMode === 'scheduled' && slotInstanceId) {
+    if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
+      return { valid: false, message: 'Cart is empty.' };
+    }
+    return { valid: true };
+  }
+
   if (!deliverySlot || !VALID_DELIVERY_SLOTS.includes(deliverySlot)) {
     return { valid: false, message: 'Invalid delivery slot. Please select a valid slot.' };
   }
@@ -259,8 +322,9 @@ const validateDeliverySlot = (deliverySlot, cartItems, deliveryDate) => {
     return { valid: false, message: 'Cart is empty.' };
   }
 
-  // Instant Delivery has no time-window restriction � always valid if restaurant is online
-  if (deliverySlot === DELIVERY_SLOTS.INSTANT) {
+  // Instant Delivery / Available Now has no time-window restriction — always
+  // valid if the restaurant is online.
+  if (INSTANT_SLOT_ALIASES.includes(deliverySlot)) {
     return { valid: true };
   }
 
@@ -1229,6 +1293,37 @@ const requireCustomerOwnership = (req, res, next) => {
   }
 };
 
+/**
+ * Resolve the structured college_id from a customer-supplied college NAME or
+ * explicit college_id, so customers.college_id becomes the authoritative,
+ * machine-usable selection (the apps key all college-specific reads off it).
+ *
+ *  - An explicit, valid, ACTIVE college_id wins and also canonicalises the name.
+ *  - Otherwise a name is matched case-insensitively to colleges.name; on a match
+ *    we set college_id and store the canonical name; on NO match we keep the raw
+ *    name and DO NOT touch college_id (so a stray value never clears a good id).
+ *
+ * Returns a patch object with any of { college, college_id } to merge in.
+ */
+async function resolveCollegeFields({ college, college_id } = {}) {
+  const patch = {};
+  if (college_id) {
+    const { data } = await supabase
+      .from('colleges').select('id, name, is_active').eq('id', college_id).maybeSingle();
+    if (data && data.is_active) { patch.college_id = data.id; patch.college = data.name; return patch; }
+  }
+  if (college !== undefined) {
+    patch.college = college; // keep what the client sent by default
+    const name = String(college || '').trim();
+    if (name) {
+      const { data } = await supabase
+        .from('colleges').select('id, name').ilike('name', name).maybeSingle();
+      if (data) { patch.college = data.name; patch.college_id = data.id; }
+    }
+  }
+  return patch;
+}
+
 // Create or update customer record (bypasses RLS using service key)
 app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
@@ -1276,9 +1371,12 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
         updateData.phone = phone;
       }
       
-      // Only update college if a non-empty value is provided
-      if (college && college.trim() !== '') {
-        updateData.college = college;
+      // Only update college if a non-empty value is provided. Resolve + persist
+      // the structured college_id so the apps have an authoritative selection.
+      if ((college && college.trim() !== '') || req.body.college_id) {
+        const resolved = await resolveCollegeFields({ college, college_id: req.body.college_id });
+        if (resolved.college !== undefined) updateData.college = resolved.college;
+        if (resolved.college_id !== undefined) updateData.college_id = resolved.college_id;
       }
       
       const updateResult = await supabase
@@ -1295,6 +1393,9 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
       // duplicate concurrent first-login calls (React StrictMode double-invoke
       // or a second browser tab) which would otherwise race into a duplicate
       // key error and surface as a 500.
+      const resolvedNew = ((college && college.trim() !== '') || req.body.college_id)
+        ? await resolveCollegeFields({ college, college_id: req.body.college_id })
+        : {};
       const insertResult = await supabase
         .from('customers')
         .upsert([
@@ -1303,7 +1404,8 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
             name: name || email.split('@')[0],
             email,
             phone: phone || '',
-            college: college || ''
+            college: resolvedNew.college !== undefined ? resolvedNew.college : (college || ''),
+            ...(resolvedNew.college_id !== undefined ? { college_id: resolvedNew.college_id } : {}),
           }
         ], { onConflict: 'id' })
         .select()
@@ -1329,7 +1431,7 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
 app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, phone, college } = req.body;
+    const { name, phone, college, college_id } = req.body;
     
     if (!id) {
       return res.status(400).json({ success: false, message: 'Missing customer ID' });
@@ -1338,7 +1440,12 @@ app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership
     const updateData = {};
     if (name !== undefined) updateData.name = name;
     if (phone !== undefined) updateData.phone = phone;
-    if (college !== undefined) updateData.college = college;
+    // Resolve + persist the structured college_id so it is authoritative.
+    if (college !== undefined || college_id !== undefined) {
+      const resolved = await resolveCollegeFields({ college, college_id });
+      if (resolved.college !== undefined) updateData.college = resolved.college;
+      if (resolved.college_id !== undefined) updateData.college_id = resolved.college_id;
+    }
     
     const { data, error } = await supabase
       .from('customers')
@@ -2652,6 +2759,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       roomNumber,
       deliveryBlock,      // Block Delivery: selected block name (server re-validates)
       vendorId: bodyVendorId,
+      collegeId: bodyCollegeId,   // customer's selected college (validated vs allocation)
     } = req.body;
 
     // -- Basic validation ----------------------------------------------------
@@ -2690,7 +2798,11 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     }
 
     // -- Delivery slot validation ---------------------------------------------
-    const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
+    const slotValidation = validateDeliverySlot(
+      deliverySlot, cartItems, deliveryDate,
+      req.body.orderMode || req.body.order_mode,
+      req.body.slotInstanceId || req.body.slot_instance_id
+    );
     if (!slotValidation.valid) {
       return res.status(400).json({
         success: false,
@@ -2740,9 +2852,29 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // -- Block Delivery validation (NEW) + load DB-driven charge config -------
     // Same server-authoritative rules as the prepaid flow: block + fee come
     // from delivery_blocks, any active+online partner can fulfil a block order.
-    const orderCollegeId = isRestaurantUUID
-      ? await pricingConfig.getCollegeIdForRestaurant(vendorId)
-      : pricingConfig.DEFAULT_COLLEGE_ID;
+    // The order's college is resolved + validated against the restaurant's
+    // allocation here (see resolveOrderCollegeId); the charge config is loaded
+    // for that specific college.
+    const collegeResolution = await resolveOrderCollegeId({
+      isRestaurantUUID,
+      vendorId,
+      requestedCollegeId: bodyCollegeId,
+    });
+    if (!collegeResolution.ok) {
+      return res.status(400).json({ success: false, message: collegeResolution.error, error_code: collegeResolution.code });
+    }
+    const orderCollegeId = collegeResolution.collegeId;
+    // Enforce the restaurant's per-college Open/Closed status (owner toggle).
+    // Gates NEW orders only — already-confirmed orders are never affected.
+    if (isRestaurantUUID) {
+      const openForCollege = await collegeAllocation.isRestaurantOpenForCollege(supabase, vendorId, orderCollegeId);
+      if (!openForCollege) {
+        return res.status(409).json({
+          success: false, error: 'Conflict', error_code: 'RESTAURANT_CLOSED_FOR_COLLEGE',
+          message: 'This restaurant is currently closed for the selected college. Please try again later.',
+        });
+      }
+    }
     const chargeConfig = await pricingConfig.loadChargeConfig(orderCollegeId);
     let selectedBlock = null;
 
@@ -2819,21 +2951,20 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       });
     }
 
-    // -- In-stock check -------------------------------------------------------
-    const verifiedItemIds = verifiedItems.map(i => i.id).filter(Boolean);
-    if (verifiedItemIds.length > 0) {
-      const { data: dbMenuItems, error: menuLookupError } = await supabase
-        .from('menu_items')
-        .select('id, name, in_stock')
-        .in('id', verifiedItemIds);
-      if (!menuLookupError && dbMenuItems) {
-        const outOfStock = dbMenuItems.filter(mi => mi.in_stock === false).map(mi => mi.name);
-        if (outOfStock.length > 0) {
-          return res.status(409).json({
-            success: false,
-            message: `Items unavailable: ${outOfStock.join(', ')}`,
-          });
-        }
+    // -- College-specific pricing + availability ------------------------------
+    // Replace base prices with the SELECTED COLLEGE's effective prices and
+    // reject items unavailable in that college (override.is_available, else
+    // base in_stock). ONE shared menu; overrides in menu_item_college_overrides.
+    {
+      const college = await collegeMenu.applyCollegePricing(supabase, verifiedItems, orderCollegeId);
+      verifiedItems.length = 0;
+      verifiedItems.push(...college.items);
+      serverCalculatedTotal = college.total;
+      if (college.unavailable.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Items unavailable: ${college.unavailable.join(', ')}`,
+        });
       }
     }
 
@@ -3000,6 +3131,9 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
         delivery_slot: deliverySlot,
         delivery_date: deliveryDate,
         delivery_mode: deliveryMode || null,
+        // Slot delivery (additive; null for Available-Now/legacy)
+        order_mode: req.body.orderMode || req.body.order_mode || null,
+        slot_instance_id: req.body.slotInstanceId || req.body.slot_instance_id || null,
         delivery_type: deliveryType || 'normal',
         hostel_type: deliveryType === 'room' ? hostelType : null,
         hostel_name: deliveryType === 'room' ? hostelName : null,
@@ -3352,6 +3486,9 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
         : (pending.delivery_slot || 'Instant Delivery'),
       delivery_date: pending.delivery_date || new Date().toISOString().split('T')[0],
       delivery_mode: pending.delivery_mode || 'instant',
+      // Slot delivery (additive; DB trigger reserves capacity + fills snapshot)
+      order_mode: pending.order_mode || null,
+      slot_instance_id: pending.slot_instance_id || null,
       delivery_type: finalDeliveryType || resolvedDeliveryType,
       hostel_type: resolvedDeliveryType === 'room' ? pending.hostel_type : null,
       hostel_name: resolvedDeliveryType === 'room' ? (pending.hostel_name || null) : null,
@@ -3512,6 +3649,8 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       deliveryBlock,      // Block Delivery: selected block name (server re-validates)
       vendorId: bodyVendorId,
       vendor_id: bodyVendorIdSnake,
+      collegeId: bodyCollegeId,       // customer's selected college (validated vs allocation)
+      college_id: bodyCollegeIdSnake, // snake_case alias
       useWallet,          // boolean intent — customer chose to apply wallet
       walletRedeem,       // requested rupees to redeem (server re-validates)
     } = req.body;
@@ -3604,7 +3743,11 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // ========================================================================
     // VALIDATION: Delivery slot is required and must be valid for cart items
     // ========================================================================
-    const slotValidation = validateDeliverySlot(deliverySlot, cartItems, deliveryDate);
+    const slotValidation = validateDeliverySlot(
+      deliverySlot, cartItems, deliveryDate,
+      req.body.orderMode || req.body.order_mode,
+      req.body.slotInstanceId || req.body.slot_instance_id
+    );
     if (!slotValidation.valid) {
       console.error('[CREATE-ORDER] Slot validation failed:', deliverySlot, '|', slotValidation.message);
       return res.status(400).json({
@@ -3672,10 +3815,29 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // from the client). Block delivery needs a partner, but — unlike Room —
     // is NOT gender-restricted (a block is an academic location, not a hostel),
     // so any active+online partner can fulfil it.
+    // The order's college is resolved + validated against the restaurant's
+    // allocation here (see resolveOrderCollegeId); charge config is per-college.
     // ========================================================================
-    const orderCollegeId = isRestaurantUUID
-      ? await pricingConfig.getCollegeIdForRestaurant(vendorId)
-      : pricingConfig.DEFAULT_COLLEGE_ID;
+    const collegeResolution = await resolveOrderCollegeId({
+      isRestaurantUUID,
+      vendorId,
+      requestedCollegeId: bodyCollegeId || bodyCollegeIdSnake,
+    });
+    if (!collegeResolution.ok) {
+      return res.status(400).json({ success: false, message: collegeResolution.error, error_code: collegeResolution.code });
+    }
+    const orderCollegeId = collegeResolution.collegeId;
+    // Enforce the restaurant's per-college Open/Closed status (owner toggle).
+    // Gates NEW orders only — already-confirmed orders are never affected.
+    if (isRestaurantUUID) {
+      const openForCollege = await collegeAllocation.isRestaurantOpenForCollege(supabase, vendorId, orderCollegeId);
+      if (!openForCollege) {
+        return res.status(409).json({
+          success: false, error: 'Conflict', error_code: 'RESTAURANT_CLOSED_FOR_COLLEGE',
+          message: 'This restaurant is currently closed for the selected college. Please try again later.',
+        });
+      }
+    }
     const chargeConfig = await pricingConfig.loadChargeConfig(orderCollegeId);
     let selectedBlock = null;
 
@@ -3920,24 +4082,19 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       if (verifiedItemIds.length > 0) {
         const { data: dbMenuItems, error: menuLookupError } = await supabase
           .from('menu_items')
-          .select('id, name, restaurant_id, in_stock')
+          .select('id, restaurant_id')
           .in('id', verifiedItemIds);
 
         // Only enforce gating if menu_items exist in the new restaurants system
         if (!menuLookupError && dbMenuItems && dbMenuItems.length > 0) {
-          // Determine the restaurant_id from items
+          // Determine the restaurant_id from items → check restaurant open/closed
           const restaurantIds = [...new Set(dbMenuItems.map(mi => mi.restaurant_id).filter(Boolean))];
-
           if (restaurantIds.length === 1) {
-            const restaurantId = restaurantIds[0];
-
-            // Check restaurant availability
             const { data: restaurant, error: restError } = await supabase
               .from('restaurants')
               .select('id, restaurant_available')
-              .eq('id', restaurantId)
+              .eq('id', restaurantIds[0])
               .single();
-
             if (!restError && restaurant && restaurant.restaurant_available === false) {
               return res.status(409).json({
                 success: false,
@@ -3946,24 +4103,22 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
               });
             }
           }
-
-          // Check in_stock for each line item
-          const outOfStockItems = [];
-          for (const verifiedItem of verifiedItems) {
-            const dbItem = dbMenuItems.find(mi => mi.id === verifiedItem.id);
-            if (dbItem && dbItem.in_stock === false) {
-              outOfStockItems.push(dbItem.name);
-            }
-          }
-
-          if (outOfStockItems.length > 0) {
-            return res.status(409).json({
-              success: false,
-              error: 'Conflict',
-              message: `Items unavailable: ${outOfStockItems.join(', ')}`
-            });
-          }
         }
+      }
+
+      // College-specific pricing + availability (override else base in_stock).
+      // Applies the selected college's effective prices to every line item and
+      // rejects any item unavailable in that college. ONE shared menu.
+      const college = await collegeMenu.applyCollegePricing(supabase, verifiedItems, orderCollegeId);
+      verifiedItems.length = 0;
+      verifiedItems.push(...college.items);
+      serverCalculatedTotal = college.total;
+      if (college.unavailable.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'Conflict',
+          message: `Items unavailable: ${college.unavailable.join(', ')}`
+        });
       }
     }
 
@@ -4191,6 +4346,9 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         delivery_slot: deliverySlot,
         delivery_date: deliveryDate,
         delivery_mode: deliveryMode || null,
+        // Slot delivery (additive; null for Available-Now/legacy)
+        order_mode: req.body.orderMode || req.body.order_mode || null,
+        slot_instance_id: req.body.slotInstanceId || req.body.slot_instance_id || null,
         delivery_type: deliveryType || 'normal',
         hostel_type: deliveryType === 'room' ? hostelType : null,
         hostel_name: deliveryType === 'room' ? hostelName : null,
@@ -4512,6 +4670,12 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
         delivery_date: delivery_date || null,
         delivery_type: resolvedDeliveryType,
         restaurant_id: resolvedRestaurantId || null,
+        // Slot delivery (additive; null for Available-Now / legacy orders). When
+        // order_mode='scheduled' + slot_instance_id is set, the DB trigger
+        // trg_orders_slot_guard atomically reserves capacity and fills the slot
+        // snapshot, rejecting the insert if the slot is full/started/inactive.
+        order_mode: req.body.order_mode || req.body.orderMode || null,
+        slot_instance_id: req.body.slot_instance_id || req.body.slotInstanceId || null,
       }])
       .select()
       .single();
@@ -4671,10 +4835,108 @@ app.get('/api/orders/customer/:customerId', authenticateToken, requireOwnOrder, 
       };
     });
 
+    // ── Delivery OTP (Room & Block only) ──────────────────────────────────
+    // Generate (idempotently) and attach the 4-digit Delivery OTP ONLY for the
+    // owning customer and ONLY while the order is active. Partner/admin callers
+    // of this shared endpoint NEVER receive the code. Normal Delivery and
+    // delivered/cancelled orders carry no OTP (hidden after completion).
+    try {
+      if (req.userRole === 'customer') {
+        const otpMap = await deliveryOtpService.ensureOtpsForOrders(supabase, parsedOrders);
+        for (const o of parsedOrders) {
+          const code = otpMap.get(o.id);
+          if (code) o.delivery_otp = code;
+        }
+      }
+    } catch (otpErr) {
+      // Never let OTP enrichment break the orders listing.
+      console.warn('[OTP] attach to customer orders failed (non-fatal):', otpErr.message);
+    }
+
     res.json({ success: true, data: parsedOrders });
   } catch (error) {
     console.error('Error fetching customer orders:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch orders', error: error.message });
+  }
+});
+
+// ── Delivery OTP (Room & Block) ───────────────────────────────────────────
+// SECURITY: Only the authenticated customer who OWNS the order can retrieve the
+// 4-digit Delivery OTP. The OTP is stored in a service-role-only table so it is
+// never exposed to the partner, to public APIs, logs, or realtime payloads.
+// The OTP is generated idempotently on first read and stays available across
+// refreshes/re-logins while the order is active; it is hidden once delivered.
+app.get('/api/orders/:orderId/delivery-otp', authenticateToken, async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const userId = req.user.id;
+
+    const { data: order, error } = await supabase
+      .from('orders')
+      .select('id, customer_id, status, delivery_type')
+      .eq('id', orderId)
+      .single();
+
+    if (error || !order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    // Strict ownership — the owning customer only (partners/admins are denied here).
+    const isOwner = String(order.customer_id || '').toLowerCase() === String(userId).toLowerCase();
+    if (!isOwner) {
+      return res.status(403).json({ success: false, error: 'Forbidden', message: 'You can only view the OTP for your own order.' });
+    }
+
+    if (!deliveryOtpService.isOtpEligible(order)) {
+      return res.status(400).json({ success: false, error: 'NOT_ELIGIBLE', message: 'This order type does not use a delivery OTP.' });
+    }
+
+    // Hidden once the order is no longer active (delivered / cancelled).
+    if (!deliveryOtpService.isActiveStatus(order.status)) {
+      return res.json({ success: true, delivery_otp: null, active: false });
+    }
+
+    const code = await deliveryOtpService.ensureDeliveryOtp(supabase, order);
+    if (!code) {
+      return res.status(500).json({ success: false, message: 'OTP unavailable. Please try again.' });
+    }
+    return res.json({ success: true, delivery_otp: code, active: true });
+  } catch (e) {
+    console.error('[OTP] GET /api/orders/:orderId/delivery-otp error:', e.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch delivery OTP' });
+  }
+});
+
+// Admin-only recovery: rotate the Delivery OTP for an active Room/Block order
+// (e.g. if a code becomes unusable). Clears any brute-force lock. Admins are
+// trusted operators and may read the new code to relay it to the customer.
+app.post('/api/admin/orders/:orderId/reset-delivery-otp', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { data: order, error } = await supabase
+      .from('orders')
+      .select('id, status, delivery_type')
+      .eq('id', orderId)
+      .single();
+
+    if (error || !order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    if (!deliveryOtpService.isOtpEligible(order)) {
+      return res.status(400).json({ success: false, message: 'This order type does not use a delivery OTP.' });
+    }
+    if (!deliveryOtpService.isActiveStatus(order.status)) {
+      return res.status(409).json({ success: false, message: 'Order is not active; OTP cannot be reset.' });
+    }
+
+    const code = await deliveryOtpService.regenerateDeliveryOtp(supabase, order);
+    if (!code) {
+      return res.status(500).json({ success: false, message: 'Failed to reset OTP' });
+    }
+    return res.json({ success: true, delivery_otp: code });
+  } catch (e) {
+    console.error('[OTP] POST /api/admin/orders/:orderId/reset-delivery-otp error:', e.message);
+    return res.status(500).json({ success: false, message: 'Failed to reset delivery OTP' });
   }
 });
 
@@ -5184,6 +5446,10 @@ app.get('/', (req, res) => {
 // --- Partner Management Router (new multi-partner system) -----------------
 // Handles: profile, online-status, available-orders, my-orders, settlement, slot-control
 // Also handles PUT /api/partner/orders/:orderId/status (owner-scoped transitions)
+// --- Partner Slot Registration Router (mounted BEFORE /api/partner so the
+//     more specific /api/partner/slots path is matched first) ---------------
+app.use('/api/partner/slots', partnerSlotsRouter);
+
 app.use('/api/partner', partnerManagementRouter);
 
 // --- Legacy Partner Orders Router (restaurant-partner-portal state machine) -
@@ -5196,6 +5462,9 @@ app.use('/api/partner/orders', partnerOrdersRouter);
 // --- Admin Partners Router -------------------------------------------------
 app.use('/api/admin/partners', adminPartnersRouter);
 
+// --- Restaurant Slot Router (mounted BEFORE /api/restaurant-portal) ---------
+app.use('/api/restaurant-portal/slots', restaurantSlotsRouter);
+
 // --- Restaurant Portal Router ----------------------------------------------
 app.use('/api/restaurant-portal', restaurantPortalRouter);
 
@@ -5204,6 +5473,9 @@ app.use('/api/mobile', mobileRouter);
 
 // --- Admin Restaurants Router ----------------------------------------------
 app.use('/api/admin/restaurants', adminRestaurantsRouter);
+
+// --- Admin Colleges + Restaurant Allocation Router -------------------------
+app.use('/api/admin/colleges', adminCollegesRouter);
 
 // --- Admin Analytics Router ------------------------------------------------
 app.use('/api/admin/analytics', adminAnalyticsRouter);
@@ -5231,6 +5503,30 @@ app.use('/api/admin/hero-banners', adminHeroBannerRouter);
 // --- Admin Block Delivery + centralized Price Controller --------------------
 app.use('/api/admin/block-delivery', adminBlockDeliveryRouter);
 app.use('/api/admin/pricing', adminPricingRouter);
+
+// --- Slot Delivery System routers -------------------------------------------
+// Admin slot management, and the public customer slot-availability endpoint.
+app.use('/api/admin/slots', adminSlotsRouter);
+app.use('/api/slots', customerSlotsRouter);
+
+// --- Public (customer) college list ----------------------------------------
+// Lets the customer app present the list of colleges to choose from (college
+// names are admin-configured in the DB, never hardcoded in the client). Only
+// ACTIVE colleges are returned. READ-ONLY.
+app.get('/api/colleges', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('colleges')
+      .select('id, name, code')
+      .eq('is_active', true)
+      .order('name');
+    if (error) throw error;
+    return res.json({ success: true, colleges: data || [] });
+  } catch (e) {
+    console.error('[PUBLIC] GET /api/colleges:', e.message);
+    return res.json({ success: true, colleges: [] });
+  }
+});
 
 // --- Public (customer) read endpoints for Block Delivery + charge display ---
 // The customer checkout reads these to render the block options and a live

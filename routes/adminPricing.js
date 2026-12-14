@@ -102,6 +102,10 @@ router.put('/charge-config', async (req, res) => {
       gstEnabled, gstPercent, gstAppliesTo,
       handlingEnabled, handlingAmount,
       compareMarkupAmount,
+      // ── Delivery fee fields (migration 035) ─────────────────────────────
+      normalDeliveryFee, roomDeliveryFeeStandard, roomDeliveryFeePremium,
+      codAdvanceEnabled,
+      platformFeeRef, codAdvanceRef, normalDeliveryFeeRef, roomDeliveryFeeRef,
       reason,
     } = req.body;
     const college = collegeId || DEFAULT_COLLEGE_ID;
@@ -110,22 +114,68 @@ router.put('/charge-config', async (req, res) => {
     const { data: existing } = await supabase
       .from('charge_config').select('*').eq('college_id', college).maybeSingle();
 
-    const patch = { updated_at: new Date().toISOString(), updated_by: req.user?.id || null };
+    // ── Base patch (pre-migration-035 columns — always safe) ──────────────
+    const basePatch = { updated_at: new Date().toISOString(), updated_by: req.user?.id || null };
 
-    if (prepaidPercent != null) { const v = fraction(prepaidPercent); if (v === null) return res.status(400).json({ success: false, message: 'prepaidPercent must be a fraction 0–1 (e.g. 0.03 for 3%)' }); patch.prepaid_percent = v; }
-    if (platformFee != null) { const v = nonNegNum(platformFee); if (v === null) return res.status(400).json({ success: false, message: 'platformFee must be ≥ 0' }); patch.platform_fee = r2(v); }
-    if (platformFeeEnabled != null) patch.platform_fee_enabled = platformFeeEnabled === true;
-    if (codPercent != null) { const v = fraction(codPercent); if (v === null) return res.status(400).json({ success: false, message: 'codPercent must be a fraction 0–1' }); patch.cod_percent = v; }
-    if (codFlatAmount != null) { const v = nonNegNum(codFlatAmount); if (v === null) return res.status(400).json({ success: false, message: 'codFlatAmount must be ≥ 0' }); patch.cod_flat_amount = r2(v); }
-    if (codFlatThreshold != null) { const v = nonNegNum(codFlatThreshold); if (v === null) return res.status(400).json({ success: false, message: 'codFlatThreshold must be ≥ 0' }); patch.cod_flat_threshold = r2(v); }
-    if (gstEnabled != null) patch.gst_enabled = gstEnabled === true;
-    if (gstPercent != null) { const v = fraction(gstPercent); if (v === null) return res.status(400).json({ success: false, message: 'gstPercent must be a fraction 0–1 (e.g. 0.05 for 5%)' }); patch.gst_percent = v; }
-    if (gstAppliesTo != null) { if (!['food_subtotal', 'food_plus_charges'].includes(gstAppliesTo)) return res.status(400).json({ success: false, message: 'Invalid gstAppliesTo' }); patch.gst_applies_to = gstAppliesTo; }
-    if (handlingEnabled != null) patch.handling_enabled = handlingEnabled === true;
-    if (handlingAmount != null) { const v = nonNegNum(handlingAmount); if (v === null) return res.status(400).json({ success: false, message: 'handlingAmount must be ≥ 0' }); patch.handling_amount = r2(v); }
-    if (compareMarkupAmount != null) { const v = nonNegNum(compareMarkupAmount); if (v === null) return res.status(400).json({ success: false, message: 'compareMarkupAmount must be ≥ 0' }); patch.compare_markup_amount = r2(v); }
+    if (prepaidPercent != null) { const v = fraction(prepaidPercent); if (v === null) return res.status(400).json({ success: false, message: 'prepaidPercent must be a fraction 0–1 (e.g. 0.03 for 3%)' }); basePatch.prepaid_percent = v; }
+    if (platformFee != null) { const v = nonNegNum(platformFee); if (v === null) return res.status(400).json({ success: false, message: 'platformFee must be ≥ 0' }); basePatch.platform_fee = r2(v); }
+    if (platformFeeEnabled != null) basePatch.platform_fee_enabled = platformFeeEnabled === true;
+    if (codPercent != null) { const v = fraction(codPercent); if (v === null) return res.status(400).json({ success: false, message: 'codPercent must be a fraction 0–1' }); basePatch.cod_percent = v; }
+    if (codFlatAmount != null) { const v = nonNegNum(codFlatAmount); if (v === null) return res.status(400).json({ success: false, message: 'codFlatAmount must be ≥ 0' }); basePatch.cod_flat_amount = r2(v); }
+    if (codFlatThreshold != null) { const v = nonNegNum(codFlatThreshold); if (v === null) return res.status(400).json({ success: false, message: 'codFlatThreshold must be ≥ 0' }); basePatch.cod_flat_threshold = r2(v); }
+    if (gstEnabled != null) basePatch.gst_enabled = gstEnabled === true;
+    if (gstPercent != null) { const v = fraction(gstPercent); if (v === null) return res.status(400).json({ success: false, message: 'gstPercent must be a fraction 0–1 (e.g. 0.05 for 5%)' }); basePatch.gst_percent = v; }
+    if (gstAppliesTo != null) { if (!['food_subtotal', 'food_plus_charges'].includes(gstAppliesTo)) return res.status(400).json({ success: false, message: 'Invalid gstAppliesTo' }); basePatch.gst_applies_to = gstAppliesTo; }
+    if (handlingEnabled != null) basePatch.handling_enabled = handlingEnabled === true;
+    if (handlingAmount != null) { const v = nonNegNum(handlingAmount); if (v === null) return res.status(400).json({ success: false, message: 'handlingAmount must be ≥ 0' }); basePatch.handling_amount = r2(v); }
+    if (compareMarkupAmount != null) { const v = nonNegNum(compareMarkupAmount); if (v === null) return res.status(400).json({ success: false, message: 'compareMarkupAmount must be ≥ 0' }); basePatch.compare_markup_amount = r2(v); }
 
-    patch.version = (parseInt(existing?.version, 10) || 1) + 1;
+    // ── Migration-035 patch (only included when columns are confirmed present)
+    // Detection: if `existing` has the column in its returned row, the migration
+    // has been applied; otherwise we gracefully skip those fields and warn.
+    // For INSERT (no existing row): probe via information_schema below.
+    const m035Columns = ['normal_delivery_fee', 'room_delivery_fee_standard', 'room_delivery_fee_premium',
+                         'cod_advance_enabled', 'platform_fee_ref', 'cod_advance_ref',
+                         'normal_delivery_fee_ref', 'room_delivery_fee_ref'];
+    const migration035Applied = existing
+      ? m035Columns.some((col) => col in existing)   // at least one new column present in row
+      : await (async () => {                          // insert path: check schema via RPC
+          try {
+            // Query the existing row from any college to detect column presence.
+            const { data: anyRow } = await supabase
+              .from('charge_config')
+              .select('normal_delivery_fee')
+              .limit(1);
+            // If the query succeeds (even with empty results), the column exists.
+            return Array.isArray(anyRow);
+          } catch { return false; }
+        })();
+
+    const m035Patch = {};
+    if (migration035Applied) {
+      if (normalDeliveryFee != null)       { const v = nonNegNum(normalDeliveryFee);       if (v === null) return res.status(400).json({ success: false, message: 'normalDeliveryFee must be ≥ 0' });       m035Patch.normal_delivery_fee = r2(v); }
+      if (roomDeliveryFeeStandard != null) { const v = nonNegNum(roomDeliveryFeeStandard); if (v === null) return res.status(400).json({ success: false, message: 'roomDeliveryFeeStandard must be ≥ 0' }); m035Patch.room_delivery_fee_standard = r2(v); }
+      if (roomDeliveryFeePremium != null)  { const v = nonNegNum(roomDeliveryFeePremium);  if (v === null) return res.status(400).json({ success: false, message: 'roomDeliveryFeePremium must be ≥ 0' });  m035Patch.room_delivery_fee_premium = r2(v); }
+      if (codAdvanceEnabled != null)       m035Patch.cod_advance_enabled = codAdvanceEnabled === true;
+      if (platformFeeRef != null)        { const v = nonNegNum(platformFeeRef);        if (v === null) return res.status(400).json({ success: false, message: 'platformFeeRef must be ≥ 0' });        m035Patch.platform_fee_ref = r2(v); }
+      if (codAdvanceRef != null)         { const v = nonNegNum(codAdvanceRef);         if (v === null) return res.status(400).json({ success: false, message: 'codAdvanceRef must be ≥ 0' });         m035Patch.cod_advance_ref = r2(v); }
+      if (normalDeliveryFeeRef != null)  { const v = nonNegNum(normalDeliveryFeeRef);  if (v === null) return res.status(400).json({ success: false, message: 'normalDeliveryFeeRef must be ≥ 0' });  m035Patch.normal_delivery_fee_ref = r2(v); }
+      if (roomDeliveryFeeRef != null)    { const v = nonNegNum(roomDeliveryFeeRef);    if (v === null) return res.status(400).json({ success: false, message: 'roomDeliveryFeeRef must be ≥ 0' });    m035Patch.room_delivery_fee_ref = r2(v); }
+    }
+
+    const patch = {
+      ...basePatch,
+      ...m035Patch,
+      version: (parseInt(existing?.version, 10) || 1) + 1,
+    };
+
+    // Migration-035 not yet applied — warn the admin but still save the base fields.
+    const migration035Warning = !migration035Applied
+      ? 'Delivery fee and reference-amount columns are not in the database yet. Run migration 035 to unlock them. All other pricing fields were saved successfully.'
+      : null;
+    if (migration035Warning) {
+      console.warn('[ADMIN-PRICING] PUT /charge-config: migration 035 not applied, skipping delivery-fee columns.');
+    }
 
     let saved;
     if (existing) {
@@ -155,6 +205,9 @@ router.put('/charge-config', async (req, res) => {
       'cod_percent', 'cod_flat_amount', 'cod_flat_threshold',
       'gst_enabled', 'gst_percent', 'gst_applies_to',
       'handling_enabled', 'handling_amount',
+      'normal_delivery_fee', 'room_delivery_fee_standard', 'room_delivery_fee_premium',
+      'cod_advance_enabled',
+      'platform_fee_ref', 'cod_advance_ref', 'normal_delivery_fee_ref', 'room_delivery_fee_ref',
     ]);
     // Explicit, clearly-named audit rows for the sensitive GST/handling toggles.
     if (existing && existing.gst_enabled !== saved.gst_enabled) {
@@ -164,7 +217,7 @@ router.put('/charge-config', async (req, res) => {
       await logPricingChange(supabase, { ...auditBase(req, college), entity: 'handling', field: 'handling_enabled', operation: saved.handling_enabled ? 'enable' : 'disable', previousValue: existing.handling_enabled, newValue: saved.handling_enabled, reason });
     }
 
-    return res.json({ success: true, config: saved, comparisonSynced });
+    return res.json({ success: true, config: saved, comparisonSynced, migration035Warning });
   } catch (e) {
     console.error('[ADMIN-PRICING] PUT /charge-config:', e.message);
     return res.status(500).json({ success: false, message: 'Failed to update charge config' });

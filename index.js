@@ -1327,7 +1327,7 @@ async function resolveCollegeFields({ college, college_id } = {}) {
 // Create or update customer record (bypasses RLS using service key)
 app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
-    const { name, phone, college } = req.body;
+    const { name, phone, college, gender } = req.body;
     // The authenticated user id (from the verified JWT) is the single source of
     // truth — an id supplied in the request body is never trusted on its own.
     const id = req.user.id;
@@ -1344,17 +1344,41 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
       console.error('Supabase client not initialized');
       return res.status(500).json({ success: false, message: 'Database connection not available' });
     }
+
+    // Validate gender if provided
+    const VALID_GENDERS = ['male', 'female', 'other', 'prefer_not_to_say'];
+    if (gender !== undefined && gender !== null && !VALID_GENDERS.includes(gender)) {
+      return res.status(400).json({ success: false, message: 'Invalid gender value.' });
+    }
+
+    // Duplicate phone check (soft — no DB constraint, but prevents conflicts)
+    if (phone && phone.trim() !== '') {
+      const { data: phoneOwner } = await supabase
+        .from('customers').select('id').eq('phone', phone.trim()).neq('id', id).maybeSingle();
+      if (phoneOwner) {
+        return res.status(409).json({ success: false, message: 'This phone number is already registered to another account.' });
+      }
+    }
     
-    // First check if a record exists with this ID or email
-    const { data: existing, error: fetchError } = await supabase
-      .from('customers')
-      .select('*')
-      .or(`id.eq.${id},email.eq.${email}`)
-      .maybeSingle();
-    
-    if (fetchError) {
-      console.error('Error fetching existing customer:', fetchError);
-      return res.status(500).json({ success: false, message: 'Database query failed: ' + fetchError.message });
+    // ── Customer lookup: id first (PK — no duplicates), then email with LIMIT 1
+    // ── NEVER use OR + maybeSingle() together: if two rows match the OR clause
+    // ── (duplicate email under different UIDs from OAuth) Supabase throws
+    // ── "Cannot coerce the result to a single JSON object" (PGRST116).
+    let existing = null;
+    {
+      const { data, error: idErr } = await supabase
+        .from('customers').select('*').eq('id', id).maybeSingle();
+      if (idErr) {
+        console.error('Error fetching customer by id:', idErr);
+        return res.status(500).json({ success: false, message: 'Database query failed: ' + idErr.message });
+      }
+      existing = data ?? null;
+    }
+    // Not found by id → try by email, capped at 1 row to prevent multi-row ambiguity
+    if (!existing && email) {
+      const { data } = await supabase
+        .from('customers').select('*').eq('email', email).limit(1).maybeSingle();
+      existing = data ?? null;
     }
     
     let data, error;
@@ -1378,16 +1402,27 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
         if (resolved.college !== undefined) updateData.college = resolved.college;
         if (resolved.college_id !== undefined) updateData.college_id = resolved.college_id;
       }
+
+      // Only update gender if a valid value is provided
+      if (gender !== undefined && gender !== null && VALID_GENDERS.includes(gender)) {
+        updateData.gender = gender;
+      }
       
       const updateResult = await supabase
         .from('customers')
         .update(updateData)
         .eq('id', existing.id)
         .select()
-        .single();
+        .maybeSingle();   // .single() throws PGRST116 on 0 rows; maybeSingle never does
       
       data = updateResult.data;
       error = updateResult.error;
+      // If maybeSingle returns null data without an error, the row just wasn't
+      // found — treat it as a no-data upsert (this would be very unusual since
+      // existing.id was just looked up above, but guard anyway).
+      if (!error && !data) {
+        error = { message: 'Customer record not found after update.' };
+      }
     } else {
       // Insert new record. Upsert on the primary key makes this safe against
       // duplicate concurrent first-login calls (React StrictMode double-invoke
@@ -1396,23 +1431,33 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
       const resolvedNew = ((college && college.trim() !== '') || req.body.college_id)
         ? await resolveCollegeFields({ college, college_id: req.body.college_id })
         : {};
+      const insertPayload = {
+        id,
+        name: name || email.split('@')[0],
+        email,
+        phone: phone || '',
+        college: resolvedNew.college !== undefined ? resolvedNew.college : (college || ''),
+        ...(resolvedNew.college_id !== undefined ? { college_id: resolvedNew.college_id } : {}),
+      };
+      if (gender !== undefined && gender !== null && VALID_GENDERS.includes(gender)) {
+        insertPayload.gender = gender;
+      }
       const insertResult = await supabase
         .from('customers')
-        .upsert([
-          {
-            id,
-            name: name || email.split('@')[0],
-            email,
-            phone: phone || '',
-            college: resolvedNew.college !== undefined ? resolvedNew.college : (college || ''),
-            ...(resolvedNew.college_id !== undefined ? { college_id: resolvedNew.college_id } : {}),
-          }
-        ], { onConflict: 'id' })
+        .upsert([insertPayload], { onConflict: 'id' })
         .select()
-        .single();
+        .maybeSingle();   // safe even if upsert returns 0 rows (DO NOTHING edge case)
       
       data = insertResult.data;
       error = insertResult.error;
+      // Edge case: upsert with onConflict DO NOTHING can return 0 rows.
+      // Fall back to a direct SELECT so we always return a real row.
+      if (!error && !data) {
+        const { data: fallback, error: selErr } = await supabase
+          .from('customers').select('*').eq('id', id).maybeSingle();
+        data = fallback;
+        error = selErr ?? null;
+      }
     }
     
     if (error) {
@@ -1431,15 +1476,33 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
 app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, phone, college, college_id } = req.body;
+    const { name, phone, college, college_id, gender } = req.body;
     
     if (!id) {
       return res.status(400).json({ success: false, message: 'Missing customer ID' });
+    }
+
+    // Validate gender if provided
+    const VALID_GENDERS = ['male', 'female', 'other', 'prefer_not_to_say'];
+    if (gender !== undefined && gender !== null && !VALID_GENDERS.includes(gender)) {
+      return res.status(400).json({ success: false, message: 'Invalid gender value.' });
+    }
+
+    // Duplicate phone check
+    if (phone !== undefined && phone !== null && phone.trim() !== '') {
+      const { data: phoneOwner } = await supabase
+        .from('customers').select('id').eq('phone', phone.trim()).neq('id', id).maybeSingle();
+      if (phoneOwner) {
+        return res.status(409).json({ success: false, message: 'This phone number is already registered to another account.' });
+      }
     }
     
     const updateData = {};
     if (name !== undefined) updateData.name = name;
     if (phone !== undefined) updateData.phone = phone;
+    if (gender !== undefined && gender !== null && VALID_GENDERS.includes(gender)) {
+      updateData.gender = gender;
+    }
     // Resolve + persist the structured college_id so it is authoritative.
     if (college !== undefined || college_id !== undefined) {
       const resolved = await resolveCollegeFields({ college, college_id });
@@ -1452,7 +1515,7 @@ app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership
       .update(updateData)
       .eq('id', id)
       .select()
-      .single();
+      .maybeSingle();   // was .single() — throws PGRST116 on 0 rows (column missing, row gone, etc.)
     
     if (error) {
       console.error('Error updating customer:', error);
@@ -1460,7 +1523,14 @@ app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership
     }
     
     if (!data) {
-      return res.status(404).json({ success: false, message: 'Customer not found' });
+      // The WHERE clause matched 0 rows. Either the row doesn't exist, or the
+      // UPDATE was blocked (e.g. a column in updateData doesn't exist in the DB
+      // because migration 034 hasn't been run). Return a clear 404 so the client
+      // can show a helpful message rather than the raw PostgREST error.
+      return res.status(404).json({
+        success: false,
+        message: 'Customer record not found, or the update could not be applied. If you are saving gender, ensure migration 034 has been applied to your Supabase database.',
+      });
     }
     
     res.json({ success: true, data });
@@ -2971,7 +3041,12 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // -- Room delivery charge: quantity-based (server-authoritative) ----------
     if (deliveryType === 'room') {
       const totalItems = pricing.calculatePacketCount(verifiedItems);
-      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(totalItems);
+      // Use DB-configured fees (migration 035) when present; fall back to hardcoded constants.
+      const roomStd = Number(chargeConfig.room_delivery_fee_standard);
+      const roomPrm = Number(chargeConfig.room_delivery_fee_premium);
+      serverRoomDeliveryCharge = totalItems <= pricing.NIVA_FOODS_QUANTITY_THRESHOLD
+        ? (Number.isFinite(roomStd) ? roomStd : pricing.getNivaFoodsRoomDeliveryCharge(totalItems))
+        : (Number.isFinite(roomPrm) ? roomPrm : pricing.getNivaFoodsRoomDeliveryCharge(totalItems));
       console.log(`[FOODS-COD-INITIATE] Room delivery: ${totalItems} item(s) -> Rs.${serverRoomDeliveryCharge}`);
     }
 
@@ -3033,10 +3108,19 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // COD advance = NIVA Foods specific rule, now via centralized pricing module:
     //   food_order_value <= Rs.500 -> flat Rs.9 (unchanged tier)
     //   food_order_value >  Rs.500 -> 4% of food_order_value (was 3%)
-    const codAdvance = pricing.calculateFoodsCodAdvance(foodOrderValue, { waiveGst: couponWaiveGst });
+    // If cod_advance_enabled = false for this college, the advance is forced to 0.
+    const codAdvanceAllowed = chargeConfig.cod_advance_enabled !== false;
+    // ── Diagnostic: log chargeConfig so you can see exactly what was loaded ──
+    console.log(`[FOODS-COD-INITIATE] chargeConfig for college ${orderCollegeId}: cod_advance_enabled=${chargeConfig.cod_advance_enabled} (codAdvanceAllowed=${codAdvanceAllowed}) version=${chargeConfig.version}`);
+    const codAdvance = codAdvanceAllowed
+      ? pricing.calculateFoodsCodAdvance(
+          foodOrderValue,
+          pricingConfig.toCodOpts(chargeConfig, { waiveGst: couponWaiveGst }),
+        )
+      : 0;
     // Informational breakdown field: the percent-tier portion only (0 at/below the Rs.500 flat tier)
     const foodOrderValuePaiseForBreakdown = Math.round(foodOrderValue * 100);
-    const codPercentCharge = (!couponWaiveGst && foodOrderValuePaiseForBreakdown > pricing.COD_FLAT_THRESHOLD_PAISE)
+    const codPercentCharge = (!couponWaiveGst && codAdvanceAllowed && foodOrderValuePaiseForBreakdown > pricing.COD_FLAT_THRESHOLD_PAISE)
       ? codAdvance
       : 0;
 
@@ -3089,6 +3173,119 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     }
 
     // -- Create Razorpay order for advance amount only ------------------------
+    // Guard: skip Razorpay entirely in TWO cases:
+    //   1. Admin has disabled COD advance for this college (cod_advance_enabled = false).
+    //      This is the authoritative backend check — the frontend toggle is display-only.
+    //      Even if room/block delivery fees are non-zero, we do NOT open Razorpay: the
+    //      admin's intent is "no upfront payment whatsoever" for this campus.
+    //   2. The calculated total Razorpay charge happens to be ₹0 (e.g. all fees are 0).
+    //      Razorpay rejects orders with amount = 0 (min ₹1), so bypass regardless.
+    //
+    // In both cases we create the COD order directly in the orders table, skip
+    // pending_orders entirely, and return { success: true, freeAdvance: true, orderId }.
+    if (!codAdvanceAllowed || totalRazorpayPaise === 0) {
+      console.log(`[FOODS-COD-INITIATE] Direct COD order → codAdvanceEnabled=${codAdvanceAllowed} totalRazorpayPaise=${totalRazorpayPaise}`);
+
+      const { status: resolvedStatus, deliveryType: finalDeliveryType } =
+        resolveOrderStatusAndDeliveryType(deliveryType);
+
+      const orderItems = verifiedItems.map((item) => ({
+        id: item.id, name: item.name, price: item.price, quantity: item.quantity,
+        total: item.price * item.quantity, type: item.type || item.productType || 'fastfood',
+      }));
+
+      // Best-effort order number
+      let orderNumber = null;
+      if (resolvedRestaurantId) {
+        try {
+          const { data: r } = await supabase.from('restaurants')
+            .select('id, name, restaurant_code').eq('id', resolvedRestaurantId).maybeSingle();
+          if (r) {
+            const { generateOrderNumber } = require('./lib/orderNumberService');
+            orderNumber = await generateOrderNumber(supabase, { restaurant: r, deliveryType: finalDeliveryType });
+          }
+        } catch {}
+      }
+
+      const freeOrderRecord = {
+        vendor_id: vendorId,
+        vendor_name: resolvedVendorName || null,
+        customer_id: customerId || null,
+        customer_name: customer?.name || 'Customer',
+        customer_email: customer?.email || '',
+        customer_phone: customer?.phone || '',
+        customer_college: customer?.college || '',
+        items: JSON.stringify(orderItems),
+        total_amount: 0,
+        status: resolvedStatus || 'placed',
+        order_date: new Date().toISOString(),
+        placed_at: new Date().toISOString(),
+        payment_method: 'cod',
+        payment_id: null,
+        razorpay_order_id: null,
+        webhook_verified: false,
+        delivery_slot: deliveryMode === 'instant' ? 'Instant Delivery' : (deliverySlot || 'Instant Delivery'),
+        delivery_date: deliveryDate || new Date().toISOString().split('T')[0],
+        delivery_mode: deliveryMode || 'instant',
+        order_mode: req.body.orderMode || req.body.order_mode || null,
+        slot_instance_id: req.body.slotInstanceId || req.body.slot_instance_id || null,
+        delivery_type: finalDeliveryType || deliveryType,
+        hostel_type: deliveryType === 'room' ? hostelType : null,
+        hostel_name: deliveryType === 'room' ? (hostelName || null) : null,
+        room_number: deliveryType === 'room' ? (roomNumber || null) : null,
+        room_delivery_charge: serverRoomDeliveryCharge,
+        delivery_block: deliveryType === 'block' ? (selectedBlock?.name || deliveryBlock) : null,
+        block_delivery_charge: blockDeliveryCharge,
+        number_of_packets: deliveryType === 'block' ? packetCount : null,
+        gst_amount: gstAmount,
+        gst_percent: chargeConfig.gst_enabled ? chargeConfig.gst_percent : 0,
+        handling_charge: handlingCharge,
+        college_id: orderCollegeId,
+        charge_config_version: chargeConfig.version || null,
+        restaurant_id: resolvedRestaurantId || null,
+        order_number: orderNumber,
+        food_amount: foodOrderValue,
+        cod_advance: 0,
+        cod_tax: 0,
+        // When COD advance is disabled the partner collects the full order value
+        // (food + any delivery fees) in cash at the door — nothing was charged
+        // online. When advance was simply ₹0 (normal delivery, no fees), it's
+        // just the food amount.
+        remaining_to_collect: codAdvanceAllowed
+          ? foodOrderValue
+          : Math.round((foodOrderValue + serverRoomDeliveryCharge + blockDeliveryCharge + gstAmount + handlingCharge) * 100) / 100,
+        coupon_code: appliedCoupon?.code || null,
+        coupon_discount: discountAmount,
+        coupon_free_room_delivery: couponFreeRoomDelivery,
+        coupon_room_discount: couponRoomDiscount,
+        original_room_delivery_charge: originalRoomDeliveryCharge,
+        coupon_waive_gst: couponWaiveGst,
+        penalty_fee: 0, partner_amount: 0, vendor_amount: 0, maintenance_amount: 0,
+        gate_confirmation: false, is_subscription: false, delivery_dates: '[]',
+      };
+
+      const { data: freeOrder, error: freeOrderErr } = await supabase
+        .from('orders').insert([freeOrderRecord]).select().single();
+
+      if (freeOrderErr) {
+        console.error('[FOODS-COD-INITIATE] Free-advance order creation failed:', freeOrderErr.message);
+        return res.status(500).json({ success: false, message: 'Failed to create order. Please try again.' });
+      }
+
+      await notifyNivaFoodsOrderPlaced(freeOrder).catch((err) =>
+        console.error('[FOODS-COD-INITIATE] notify failed (non-fatal):', err.message)
+      );
+
+      return res.json({
+        success: true,
+        freeAdvance: true,
+        orderId: freeOrder.id,
+        codAdvance: 0,
+        remainingToCollect: freeOrderRecord.remaining_to_collect,
+        message: 'Order placed. No advance required.',
+      });
+    }
+
     const razorpayOrder = await razorpay.orders.create({
       amount: totalRazorpayPaise,
       currency: 'INR',
@@ -4125,7 +4322,13 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
     // -- Room delivery charge: quantity-based (server-authoritative) ----------
     if (deliveryType === 'room') {
       const totalItems = pricing.calculatePacketCount(verifiedItems);
-      serverRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(totalItems);
+      // Use DB-configured fees when available (migration 035); fall back to
+      // the hardcoded pricing.js constants for backward compatibility.
+      const roomStd = Number(chargeConfig.room_delivery_fee_standard);
+      const roomPrm = Number(chargeConfig.room_delivery_fee_premium);
+      serverRoomDeliveryCharge = totalItems <= pricing.NIVA_FOODS_QUANTITY_THRESHOLD
+        ? (Number.isFinite(roomStd) ? roomStd : pricing.getNivaFoodsRoomDeliveryCharge(totalItems))
+        : (Number.isFinite(roomPrm) ? roomPrm : pricing.getNivaFoodsRoomDeliveryCharge(totalItems));
       console.log(`[CREATE-ORDER] Room delivery: ${totalItems} item(s) -> Rs.${serverRoomDeliveryCharge} (client sent Rs.${roomDeliveryCharge})`);
     }
 
@@ -5562,6 +5765,19 @@ app.get('/api/pricing/public-config', async (req, res) => {
         gst_applies_to: c.gst_applies_to,
         handling_enabled: c.handling_enabled,
         handling_amount: c.handling_amount,
+        // ── Delivery fees (migration 035) ────────────────────────────────
+        normal_delivery_fee:        c.normal_delivery_fee,
+        room_delivery_fee_standard: c.room_delivery_fee_standard,
+        room_delivery_fee_premium:  c.room_delivery_fee_premium,
+        cod_advance_enabled:        c.cod_advance_enabled,
+        // Reference amounts for FREE strikethrough display
+        platform_fee_ref:        c.platform_fee_ref,
+        cod_advance_ref:         c.cod_advance_ref,
+        normal_delivery_fee_ref: c.normal_delivery_fee_ref,
+        room_delivery_fee_ref:   c.room_delivery_fee_ref,
+        // ── Debug field (not shown in UI, helps verify which config row was used) ──
+        _config_version: c.version,
+        _college_id: c.college_id,
       },
     });
   } catch (e) {
@@ -5579,8 +5795,26 @@ app.use('/api/*', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`Server is running on port ${PORT}`);
+  // ── Startup diagnostic: check migration 035 ─────────────────────────────
+  // Migration 035 adds cod_advance_enabled, delivery fee fields, and reference
+  // amounts to charge_config. If this column is missing, COD advance cannot be
+  // disabled per-college from the admin panel.
+  try {
+    const { data: colCheck, error: colErr } = await supabase
+      .from('charge_config')
+      .select('cod_advance_enabled')
+      .limit(1);
+    if (colErr && colErr.message && colErr.message.includes('cod_advance_enabled')) {
+      console.warn('[STARTUP] ⚠️  Migration 035 NOT applied — cod_advance_enabled column missing.');
+      console.warn('[STARTUP]    Run NIVA-Backend/migrations/035_campus_delivery_fees.sql in Supabase SQL Editor to fix COD advance per-college toggle.');
+    } else {
+      console.log('[STARTUP] ✅ Migration 035 applied — cod_advance_enabled column exists.');
+    }
+  } catch (e) {
+    console.warn('[STARTUP] Could not verify migration 035:', e.message);
+  }
 });
 
 // ─── Vercel serverless export ───────────────────────────────────────────

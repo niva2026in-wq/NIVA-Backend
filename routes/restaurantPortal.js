@@ -662,6 +662,75 @@ router.get('/restaurants/:restaurantId/menu', async (req, res) => {
   }
 });
 
+// ─── Public bestsellers endpoint ─────────────────────────────────────────────
+
+/**
+ * GET /restaurants/:restaurantId/bestsellers
+ *
+ * Public (no auth). Returns up to `limit` menu-item IDs ranked by total
+ * quantity sold across completed/delivered orders for the restaurant.
+ * Only completed orders are counted; cancelled and rejected orders are
+ * excluded. No customer data is exposed — only aggregated item counts.
+ *
+ * Response: { success: true, item_ids: string[] }
+ */
+router.get('/restaurants/:restaurantId/bestsellers', async (req, res) => {
+  try {
+    const { restaurantId } = req.params;
+    const limit = Math.min(parseInt(req.query.limit, 10) || 8, 20);
+
+    if (!restaurantId) {
+      return res.status(400).json({ success: false, error: 'restaurantId is required' });
+    }
+
+    const supabase = getSupabase();
+
+    // Fetch only completed/delivered orders to count popularity.
+    // Bounded to the most recent 2000 such orders: popularity for "Top Picks"
+    // is well-represented by recent sales, and this keeps the query (and the
+    // in-memory tally below) from growing unbounded with a restaurant's
+    // lifetime order history — which otherwise slows the public menu open.
+    const VALID_STATUSES = ['delivered', 'completed', 'picked_up', 'ready_for_pickup'];
+    const { data: orders, error } = await supabase
+      .from('orders')
+      .select('items')
+      .eq('restaurant_id', restaurantId)
+      .in('status', VALID_STATUSES)
+      .order('created_at', { ascending: false })
+      .limit(2000);
+
+    if (error) throw error;
+
+    // Aggregate item_id → total quantity sold
+    const counts = {};
+    for (const order of orders || []) {
+      let items = order.items;
+      if (typeof items === 'string') {
+        try { items = JSON.parse(items); } catch { continue; }
+      }
+      if (!Array.isArray(items)) continue;
+
+      for (const item of items) {
+        const itemId = String(item.id || item.item_id || '').trim();
+        if (!itemId) continue;
+        const qty = Number(item.quantity) || 1;
+        counts[itemId] = (counts[itemId] || 0) + qty;
+      }
+    }
+
+    // Sort by total quantity descending and return item IDs only
+    const item_ids = Object.entries(counts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([id]) => id);
+
+    return res.json({ success: true, item_ids });
+  } catch (err) {
+    console.error('[RestaurantPortal] bestsellers error:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to load bestsellers' });
+  }
+});
+
 // ─── Menu item create / edit (restaurant owner) ──────────────────────────────
 
 /** Shared field validators for create/edit. Returns { ok, value|message }. */
@@ -1450,9 +1519,9 @@ router.get('/analytics', authenticateToken, requireRole('restaurant_owner'), ext
  * GET /rankings
  * Requires restaurant_owner role. READ-ONLY.
  * College-wise rank of THIS restaurant vs other restaurants allocated to the
- * SAME college, by delivered (eligible) order count. One block per allocated
- * college. Period applies to the ranking list; "your" counts are returned for
- * all three periods.
+ * SAME college, by TOTAL VALID ORDERS RECEIVED (every status counts; it is NOT
+ * the delivered count). One block per allocated college. Period applies to the
+ * ranking list; "your" counts are returned for all three periods.
  *
  * Query: ?period=7d|30d|overall (default overall)
  *
@@ -1475,11 +1544,12 @@ router.get('/rankings', authenticateToken, requireRole('restaurant_owner'), extr
       if (ids.size === 0) continue;
       const idList = [...ids];
 
-      const [{ data: rests }, { data: dels }] = await Promise.all([
+      const [{ data: rests }, { data: collegeOrders }] = await Promise.all([
         supabase.from('restaurants').select('id, name, badge_url').in('id', idList),
+        // ALL orders for this college across the compared restaurants — the
+        // ranking metric is TOTAL VALID ORDERS RECEIVED, not delivered count.
         supabase.from('orders')
-          .select('restaurant_id, delivered_at, created_at')
-          .eq('status', 'delivered')
+          .select('restaurant_id, status, created_at')
           .eq('college_id', col.college_id)
           .in('restaurant_id', idList),
       ]);
@@ -1488,13 +1558,20 @@ router.get('/rankings', authenticateToken, requireRole('restaurant_owner'), extr
       const logoById = {};
       (rests || []).forEach(r => { nameById[r.id] = r.name; logoById[r.id] = r.badge_url || null; });
 
-      // Count delivered orders per restaurant per period (college-specific).
+      // Count TOTAL VALID ORDERS RECEIVED per restaurant per period, bucketed by
+      // the time the order was received (created_at). Every status counts as a
+      // received order — pending, accepted/taken, preparing, out-for-delivery,
+      // delivered, AND cancelled/rejected — because each is a genuine order the
+      // restaurant received. Abandoned checkouts and failed-payment attempts
+      // never become rows in `orders`, so they are naturally excluded (no
+      // double-counting: one row per order, no joins). created_at gives a
+      // consistent IST-boundary bucket via the same from7/from30 thresholds.
       const counts = {};
       idList.forEach(id => { counts[id] = { d7: 0, d30: 0, overall: 0 }; });
-      for (const o of dels || []) {
+      for (const o of collegeOrders || []) {
         const c = counts[o.restaurant_id];
         if (!c) continue;
-        const ts = o.delivered_at || o.created_at;
+        const ts = o.created_at;
         c.overall += 1;
         if (from30 && ts >= from30) c.d30 += 1;
         if (from7 && ts >= from7) c.d7 += 1;

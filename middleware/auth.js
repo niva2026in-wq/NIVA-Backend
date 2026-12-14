@@ -212,15 +212,44 @@ const extractRestaurantId = async (req, res, next) => {
       });
     }
 
-    // Look up the restaurant by owner_phone
     const supabase = getSupabase();
-    const { data: restaurant, error } = await supabase
-      .from('restaurants')
-      .select('id')
-      .eq('owner_phone', phone)
-      .single();
 
-    if (error || !restaurant) {
+    // 1. PREFER the restaurant the owner actually authenticated AS. The login
+    //    flow records the selected restaurant in the JWT (app_metadata /
+    //    user_metadata .restaurantId). This is authoritative for multi-outlet
+    //    owners whose single owner_phone maps to SEVERAL restaurants — the old
+    //    `.eq('owner_phone', phone).single()` lookup hard-errored on that case
+    //    (PGRST116: multiple rows) and returned 403 for EVERY protected call,
+    //    so orders arrived over realtime and the siren rang but GET /orders and
+    //    the accept call failed and the order never updated. (Vilasa Cafe.)
+    //
+    //    We still verify the token's restaurant genuinely belongs to this
+    //    owner_phone, so a stale or tampered token can never select a foreign
+    //    restaurant — ownership is never weakened.
+    const claimedId =
+      req.user.app_metadata?.restaurantId || req.user.user_metadata?.restaurantId || null;
+    if (claimedId) {
+      const { data: claimed } = await supabase
+        .from('restaurants')
+        .select('id, owner_phone')
+        .eq('id', claimedId)
+        .maybeSingle();
+      if (claimed && claimed.owner_phone === phone) {
+        req.restaurantId = claimed.id;
+        return next();
+      }
+    }
+
+    // 2. FALLBACK — resolve by owner_phone WITHOUT .single(), so a duplicated
+    //    owner_phone degrades gracefully (pick the oldest, stable match) instead
+    //    of 403-ing the whole account.
+    const { data: matches, error } = await supabase
+      .from('restaurants')
+      .select('id, created_at')
+      .eq('owner_phone', phone)
+      .order('created_at', { ascending: true });
+
+    if (error || !matches || matches.length === 0) {
       return res.status(403).json({
         success: false,
         error: 'Forbidden',
@@ -228,7 +257,13 @@ const extractRestaurantId = async (req, res, next) => {
       });
     }
 
-    req.restaurantId = restaurant.id;
+    if (matches.length > 1) {
+      console.warn(
+        `[extractRestaurantId] owner_phone ${phone} maps to ${matches.length} restaurants and the token carried no valid restaurantId; defaulting to the oldest (${matches[0].id}). Re-login will pin the selected outlet.`
+      );
+    }
+
+    req.restaurantId = matches[0].id;
     next();
   } catch (error) {
     console.error('extractRestaurantId error:', error);

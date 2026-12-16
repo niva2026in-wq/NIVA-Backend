@@ -3149,6 +3149,17 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       + blockDeliveryCharge + gstAmount + handlingCharge;
     const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
+    // When COD advance is enabled (cod_advance_enabled=true) but the calculated
+    // charge is Rs.0 — almost always because cod_flat_amount was set to 0 in the
+    // Price Controller by mistake — use the global default flat advance (Rs.9).
+    // Razorpay rejects amount=0 orders (minimum is 100 paise = Rs.1), so we must
+    // never send 0. Silently creating a free order when advance is explicitly enabled
+    // is wrong; the customer should pay the advance.
+    const razorpayPaise = (codAdvanceAllowed && totalRazorpayPaise === 0)
+      ? Math.round((pricing.COD_FLAT_AMOUNT || 9) * 100)
+      : totalRazorpayPaise;
+    const razorpayRupees = razorpayPaise / 100;
+
     // The partner collects the FULL food order value at the door.
     // The COD advance is NIVA's platform fee � it is separate from the food payment.
     // Do NOT deduct the advance from what the partner collects.
@@ -3183,8 +3194,8 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     //
     // In both cases we create the COD order directly in the orders table, skip
     // pending_orders entirely, and return { success: true, freeAdvance: true, orderId }.
-    if (!codAdvanceAllowed || totalRazorpayPaise === 0) {
-      console.log(`[FOODS-COD-INITIATE] Direct COD order → codAdvanceEnabled=${codAdvanceAllowed} totalRazorpayPaise=${totalRazorpayPaise}`);
+    if (!codAdvanceAllowed || razorpayPaise === 0) {
+      console.log(`[FOODS-COD-INITIATE] Direct COD order -> codAdvanceEnabled=${codAdvanceAllowed} razorpayPaise=${razorpayPaise}`);
 
       const { status: resolvedStatus, deliveryType: finalDeliveryType } =
         resolveOrderStatusAndDeliveryType(deliveryType);
@@ -3287,7 +3298,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     }
 
     const razorpayOrder = await razorpay.orders.create({
-      amount: totalRazorpayPaise,
+      amount: razorpayPaise,
       currency: 'INR',
       receipt: `cod_adv_${Date.now()}`,
       notes: {
@@ -3318,8 +3329,8 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
         items: JSON.stringify(verifiedItems),
         original_amount: serverCalculatedTotal,
         discount_amount: discountAmount,
-        // final_amount = what Razorpay actually collects (advance + optional room fee)
-        final_amount: totalRazorpayAmountRupees,
+        // final_amount = what Razorpay actually collects (advance + optional fees)
+        final_amount: razorpayRupees,
         // food_amount = actual food order value (stored for retrieval in verify step)
         food_amount: foodOrderValue,
         // cod_tax = cod advance amount (reuses existing column; semantics preserved)
@@ -3376,7 +3387,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       key: razorpayKeyId,
       razorpayOrderId: razorpayOrder.id,
       amount: razorpayOrder.amount,              // paise � Razorpay uses this
-      amountInRupees: totalRazorpayAmountRupees, // for display
+      amountInRupees: razorpayRupees,       // for display
       codAdvance,                                // advance only (Rs.9 flat or 4%)
       codPercentCharge,
       foodOrderValue,

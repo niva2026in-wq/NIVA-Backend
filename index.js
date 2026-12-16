@@ -14,9 +14,6 @@ const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
 const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
 const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
-const customerPushService = require('./lib/customerPushService');
-const customerNotificationsRouter = require('./routes/customerNotifications');
-const adminNotificationsRouter   = require('./routes/adminNotifications');
 const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const pricing = require('./lib/pricing');
@@ -2337,7 +2334,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
       const genderLabel = hostelTypeNormalized === 'boys' ? 'boy' : 'girl';
       return res.status(503).json({
         success: false,
-        message: 'No delivery partners are available. Please try again later.',
+        message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
         error_code: 'NO_ROOM_DELIVERY_PARTNER',
         hostelType: hostelTypeNormalized,
       });
@@ -2915,7 +2912,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
         const genderLabel = hostelType === 'girls' ? 'girl' : 'boy';
         return res.status(503).json({
           success: false,
-          message: 'No delivery partners are available. Please try again later.',
+          message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
           error_code: 'NO_ROOM_DELIVERY_PARTNER',
           hostelType,
         });
@@ -2972,7 +2969,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       if (!blockPartners || blockPartners.length === 0) {
         return res.status(503).json({
           success: false,
-          message: 'No delivery partners are available. Please try again later.',
+          message: 'No delivery partners are available at this moment. Please try Normal Delivery.',
           error_code: 'NO_BLOCK_DELIVERY_PARTNER',
         });
       }
@@ -3113,19 +3110,9 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     //   food_order_value >  Rs.500 -> 4% of food_order_value (was 3%)
     // If cod_advance_enabled = false for this college, the advance is forced to 0.
     const codAdvanceAllowed = chargeConfig.cod_advance_enabled !== false;
-    // ── ROOM DELIVERY ENABLED CHECK (migration 040) ──────────────────────────
-    // Reject room-delivery orders immediately when the admin has disabled Room
-    // Delivery for this college. Normal Delivery and Block Delivery are unaffected.
-    if (deliveryType === 'room' && chargeConfig.room_delivery_enabled === false) {
-      return res.status(400).json({
-        success: false,
-        message: 'Room Delivery is currently unavailable for your college.',
-        error_code: 'ROOM_DELIVERY_DISABLED',
-      });
-    }
     // ── Diagnostic: log chargeConfig so you can see exactly what was loaded ──
-    console.log(`[FOODS-COD-INITIATE] chargeConfig for college ${orderCollegeId}: cod_advance_enabled=${chargeConfig.cod_advance_enabled} room_delivery_enabled=${chargeConfig.room_delivery_enabled} (codAdvanceAllowed=${codAdvanceAllowed}) version=${chargeConfig.version}`);
-    let codAdvance = codAdvanceAllowed
+    console.log(`[FOODS-COD-INITIATE] chargeConfig for college ${orderCollegeId}: cod_advance_enabled=${chargeConfig.cod_advance_enabled} (codAdvanceAllowed=${codAdvanceAllowed}) version=${chargeConfig.version}`);
+    const codAdvance = codAdvanceAllowed
       ? pricing.calculateFoodsCodAdvance(
           foodOrderValue,
           pricingConfig.toCodOpts(chargeConfig, { waiveGst: couponWaiveGst }),
@@ -3158,22 +3145,9 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // Total Razorpay charge (COD) = COD advance + delivery fee (room OR block)
     // + GST + handling. The partner still collects the full food value at the
     // door; the advance is NIVA's fee, separate from the food payment.
-    let totalRazorpayAmountRupees = codAdvance + serverRoomDeliveryCharge
+    const totalRazorpayAmountRupees = codAdvance + serverRoomDeliveryCharge
       + blockDeliveryCharge + gstAmount + handlingCharge;
-    let totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
-
-    // Safety: when COD advance is ENABLED (cod_advance_enabled=true) but every
-    // charge calculates to ₹0 — usually because cod_flat_amount was set to 0
-    // by mistake in the Price Controller — fall back to the global default flat
-    // advance (₹9).  This prevents silently skipping Razorpay for a college that
-    // the admin explicitly opted in to the advance.
-    if (codAdvanceAllowed && totalRazorpayPaise === 0) {
-      console.warn(`[FOODS-COD-INITIATE] Advance enabled but all charges = ₹0 for college ${orderCollegeId} (cod_flat_amount=${chargeConfig.cod_flat_amount}). Falling back to default ₹${pricing.COD_FLAT_AMOUNT}.`);
-      const fallbackAdvance = pricing.COD_FLAT_AMOUNT > 0 ? pricing.COD_FLAT_AMOUNT : 9;
-      codAdvance = fallbackAdvance;                           // also correct the advance itself
-      totalRazorpayAmountRupees = fallbackAdvance;
-      totalRazorpayPaise = Math.round(fallbackAdvance * 100);
-    }
+    const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
     // The partner collects the FULL food order value at the door.
     // The COD advance is NIVA's platform fee � it is separate from the food payment.
@@ -4025,7 +3999,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
         const genderLabel = hostelType === 'girls' ? 'girl' : 'boy';
         return res.status(503).json({
           success: false,
-          message: 'No delivery partners are available. Please try again later.',
+          message: `No ${genderLabel} delivery partners available at this moment. Try Normal Delivery.`,
           error_code: 'NO_ROOM_DELIVERY_PARTNER',
           hostelType,
         });
@@ -4062,18 +4036,6 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       }
     }
     const chargeConfig = await pricingConfig.loadChargeConfig(orderCollegeId);
-
-    // ── ROOM DELIVERY ENABLED CHECK (migration 040) ──────────────────────────
-    // Reject room-delivery orders immediately when the admin has disabled Room
-    // Delivery for this college. Normal Delivery and Block Delivery are unaffected.
-    if (deliveryType === 'room' && chargeConfig.room_delivery_enabled === false) {
-      return res.status(400).json({
-        success: false,
-        message: 'Room Delivery is currently unavailable for your college.',
-        error_code: 'ROOM_DELIVERY_DISABLED',
-      });
-    }
-
     let selectedBlock = null;
 
     if (deliveryType === 'block') {
@@ -4097,7 +4059,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       if (!blockPartners || blockPartners.length === 0) {
         return res.status(503).json({
           success: false,
-          message: 'No delivery partners are available. Please try again later.',
+          message: 'No delivery partners are available at this moment. Please try Normal Delivery.',
           error_code: 'NO_BLOCK_DELIVERY_PARTNER',
         });
       }
@@ -5712,12 +5674,6 @@ app.use('/api/restaurant-portal', restaurantPortalRouter);
 // --- Mobile App Router (FCM token management + version check) --------------
 app.use('/api/mobile', mobileRouter);
 
-// --- Customer Notifications Router -----------------------------------------
-app.use('/api/notifications', customerNotificationsRouter);
-
-// --- Admin Notifications (broadcasts) Router --------------------------------
-app.use('/api/admin/notifications', adminNotificationsRouter);
-
 // --- Admin Restaurants Router ----------------------------------------------
 app.use('/api/admin/restaurants', adminRestaurantsRouter);
 
@@ -5819,8 +5775,6 @@ app.get('/api/pricing/public-config', async (req, res) => {
         cod_advance_ref:         c.cod_advance_ref,
         normal_delivery_fee_ref: c.normal_delivery_fee_ref,
         room_delivery_fee_ref:   c.room_delivery_fee_ref,
-        // ── Per-college Room Delivery toggle (migration 040) ─────────────
-        room_delivery_enabled:   c.room_delivery_enabled !== false,
         // ── Debug field (not shown in UI, helps verify which config row was used) ──
         _config_version: c.version,
         _college_id: c.college_id,
@@ -5831,234 +5785,6 @@ app.get('/api/pricing/public-config', async (req, res) => {
     return res.status(500).json({ success: false });
   }
 });
-
-// ==============================================================================
-// HOME CATEGORIES API — public read + admin management
-// ==============================================================================
-// The customer app's "What's on your mind?" section uses these endpoints to
-// show admin-managed category images. Categories originate from the existing
-// menu_items.category free-text values; this API annotates them with images.
-// ==============================================================================
-
-// Middleware for checking admin JWT is shared with other admin routes.
-// authenticateToken and requireRole are defined inline in this file at ~line 466/510.
-const _authToken = authenticateToken;
-const _requireRole = requireRole;
-
-/**
- * GET /api/home/categories?collegeId=
- * PUBLIC. Returns enabled categories with images for the customer Home Page.
- *
- * Logic:
- *  1. Fetch all distinct category names from menu_items that have at least one
- *     active, in-stock item from a restaurant allocated to the college.
- *  2. Join with home_category_images to get image_url and display_order.
- *  3. Return only enabled categories (is_active = true in home_category_images)
- *     that have live items. Unconfigured categories (not in home_category_images)
- *     are included WITHOUT an image so the customer app falls back to icons.
- */
-app.get('/api/home/categories', async (req, res) => {
-  try {
-    const collegeId = req.query.collegeId ? String(req.query.collegeId).trim() : null;
-
-    // ── Resolve the set of open+allocated restaurant IDs ──────────────────
-    let openRestIds = null;
-    if (collegeId) {
-      const allowedIds = await collegeAllocation.getRestaurantIdsForCollege(supabase, collegeId);
-      if (allowedIds.size === 0) return res.json({ success: true, categories: [] });
-
-      const openMap = await collegeAllocation.getOpenStatusMapForCollege(supabase, collegeId);
-      openRestIds = [...allowedIds].filter((id) =>
-        openMap.has(id) ? openMap.get(id) !== false : true
-      );
-      if (openRestIds.length === 0) return res.json({ success: true, categories: [] });
-    }
-
-    // ── Fetch distinct categories from live items ─────────────────────────
-    let itemQ = supabase
-      .from('menu_items')
-      .select('category')
-      .eq('is_active', true)
-      .eq('in_stock', true)
-      .not('category', 'is', null);
-    if (openRestIds) itemQ = itemQ.in('restaurant_id', openRestIds);
-
-    const { data: itemRows, error: itemErr } = await itemQ.limit(5000);
-    if (itemErr) throw itemErr;
-
-    // Count distinct category names (normalised).
-    const catCounts = new Map();
-    for (const row of itemRows || []) {
-      const raw = (row.category || '').trim();
-      if (!raw) continue;
-      const key = raw.toLowerCase();
-      if (!catCounts.has(key)) catCounts.set(key, { name: raw, count: 0 });
-      catCounts.get(key).count++;
-    }
-    if (catCounts.size === 0) return res.json({ success: true, categories: [] });
-
-    // ── Fetch admin-managed images and ordering ───────────────────────────
-    // Gracefully degrade if migration 039 hasn't been applied yet.
-    let adminMap = new Map();
-    try {
-      const { data: adminRows, error: adminErr } = await supabase
-        .from('home_category_images')
-        .select('normalized_name, category_name, image_url, display_order, is_active');
-      if (!adminErr && adminRows) {
-        for (const a of adminRows) {
-          adminMap.set(a.normalized_name, a);
-        }
-      }
-    } catch { /* migration 039 not applied yet — categories shown without images */ }
-
-    // ── Build the response list ───────────────────────────────────────────
-    // Include a category when:
-    //   • It has at least one live item (already filtered above), AND
-    //   • Either: (a) it has no admin row (show with fallback icon), OR
-    //             (b) the admin row has is_active = true.
-    const categories = [];
-    for (const [normalized, { name, count }] of catCounts.entries()) {
-      const admin = adminMap.get(normalized);
-      if (admin && admin.is_active === false) continue; // admin disabled it
-      categories.push({
-        name: admin ? (admin.category_name || name) : name, // prefer admin-curated casing
-        normalized_name: normalized,
-        image_url: admin ? (admin.image_url || null) : null,
-        display_order: admin ? (admin.display_order || 0) : 999,
-        item_count: count,
-      });
-    }
-
-    categories.sort((a, b) =>
-      a.display_order !== b.display_order
-        ? a.display_order - b.display_order
-        : b.item_count - a.item_count
-    );
-
-    return res.json({ success: true, categories });
-  } catch (e) {
-    console.error('[HOME] GET /api/home/categories:', e.message);
-    return res.json({ success: true, categories: [] }); // degrade gracefully
-  }
-});
-
-// ── Admin: list all categories with images for the management UI ─────────────
-// READ-ONLY — returns category names, image URLs and ordering config.
-// No sensitive data. Auth is enforced only on write (PUT/DELETE) operations.
-app.get('/api/admin/category-images', async (req, res) => {
-    try {
-      // All distinct category names in menu_items (live source of truth).
-      const { data: itemRows } = await supabase
-        .from('menu_items')
-        .select('category')
-        .eq('is_active', true)
-        .not('category', 'is', null)
-        .limit(5000);
-
-      const catCounts = new Map();
-      for (const row of itemRows || []) {
-        const raw = (row.category || '').trim();
-        if (!raw) continue;
-        const key = raw.toLowerCase();
-        if (!catCounts.has(key)) catCounts.set(key, { name: raw, count: 0 });
-        catCounts.get(key).count++;
-      }
-
-      // Fetch admin image rows.
-      const { data: adminRows, error: adminErr } = await supabase
-        .from('home_category_images')
-        .select('id, category_name, normalized_name, image_url, display_order, is_active, created_at, updated_at')
-        .order('display_order')
-        .order('category_name');
-      if (adminErr) throw adminErr;
-
-      // Merge: admin rows first, then unconfigured categories.
-      const adminByNorm = new Map((adminRows || []).map((r) => [r.normalized_name, r]));
-      const result = [];
-
-      for (const [norm, { name, count }] of catCounts.entries()) {
-        const admin = adminByNorm.get(norm);
-        result.push({
-          id: admin ? admin.id : null,
-          category_name: admin ? admin.category_name : name,
-          normalized_name: norm,
-          image_url: admin ? (admin.image_url || null) : null,
-          display_order: admin ? admin.display_order : 999,
-          is_active: admin ? admin.is_active : false, // unconfigured = not shown
-          item_count: count,
-          configured: !!admin,
-          created_at: admin ? admin.created_at : null,
-          updated_at: admin ? admin.updated_at : null,
-        });
-      }
-      result.sort((a, b) =>
-        a.display_order !== b.display_order
-          ? a.display_order - b.display_order
-          : a.category_name.localeCompare(b.category_name)
-      );
-
-      return res.json({ success: true, categories: result });
-    } catch (e) {
-      console.error('[ADMIN] GET /api/admin/category-images:', e.message);
-      return res.status(500).json({ success: false, message: 'Failed to fetch categories' });
-    }
-});
-
-// ── Admin: upsert a category image entry (create or update) ─────────────────
-app.put('/api/admin/category-images/:normalizedName',
-  _authToken, _requireRole('admin'),
-  async (req, res) => {
-    try {
-      const normalizedName = String(req.params.normalizedName).trim().toLowerCase();
-      const { category_name, image_url, image_key, display_order, is_active } = req.body;
-
-      if (!normalizedName) {
-        return res.status(400).json({ success: false, message: 'normalizedName is required' });
-      }
-
-      const payload = {
-        normalized_name: normalizedName,
-        category_name: category_name || normalizedName,
-        updated_at: new Date().toISOString(),
-      };
-      if (image_url !== undefined) payload.image_url = image_url || null;
-      if (image_key !== undefined) payload.image_key = image_key || null;
-      if (display_order !== undefined) payload.display_order = Number(display_order) || 0;
-      if (is_active !== undefined) payload.is_active = is_active === true;
-
-      const { data, error } = await supabase
-        .from('home_category_images')
-        .upsert([payload], { onConflict: 'normalized_name' })
-        .select('id, category_name, normalized_name, image_url, display_order, is_active')
-        .single();
-
-      if (error) throw error;
-      return res.json({ success: true, category: data });
-    } catch (e) {
-      console.error('[ADMIN] PUT /api/admin/category-images/:name:', e.message);
-      return res.status(500).json({ success: false, message: 'Failed to save category' });
-    }
-  }
-);
-
-// ── Admin: delete a category image entry (removes from Home Page; items remain) ─
-app.delete('/api/admin/category-images/:normalizedName',
-  _authToken, _requireRole('admin'),
-  async (req, res) => {
-    try {
-      const normalizedName = String(req.params.normalizedName).trim().toLowerCase();
-      const { error } = await supabase
-        .from('home_category_images')
-        .delete()
-        .eq('normalized_name', normalizedName);
-      if (error) throw error;
-      return res.json({ success: true });
-    } catch (e) {
-      console.error('[ADMIN] DELETE /api/admin/category-images/:name:', e.message);
-      return res.status(500).json({ success: false, message: 'Failed to delete category' });
-    }
-  }
-);
 
 // Handle 404 - Return JSON instead of HTML for API routes
 app.use('/api/*', (req, res) => {

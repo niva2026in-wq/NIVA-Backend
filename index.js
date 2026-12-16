@@ -629,7 +629,7 @@ console.log('Environment:', isLocalhost ? 'LOCALHOST' : 'PRODUCTION');
 
 if (!razorpayKeyId || !razorpayKeySecret) {
   console.error('CRITICAL: Razorpay credentials not configured! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env');
-  console.error('  ? Payment features will not work until configured.');
+  console.error('  ⚠ Payment features will not work until configured.');
 }
 
 const razorpay = new Razorpay({
@@ -637,13 +637,20 @@ const razorpay = new Razorpay({
   key_secret: razorpayKeySecret
 });
 
-const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
+// Guard: if the key is not set at all, default to 'TEST' so we don't crash
+// on startup. All Razorpay calls will fail (which is correct — the admin must
+// configure real keys in the Vercel environment variables dashboard).
+const razorpayMode = razorpayKeyId && razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
 if (isLocalhost && razorpayMode === 'LIVE') {
   console.warn(
-    '??  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
+    '⚠️  Localhost is using LIVE Razorpay keys. Add NIVA-Backend/.env.local with rzp_test_* keys (see .env.example).'
   );
 }
-console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
+if (!razorpayKeyId) {
+  console.error('⚠️  RAZORPAY_KEY_ID not set. Set it in Vercel Dashboard → Project Settings → Environment Variables.');
+} else {
+  console.log(`Razorpay initialized in ${razorpayMode} mode with key: ${razorpayKeyId.substring(0, 16)}...`);
+}
 
 app.use(
   '/api/vendors',

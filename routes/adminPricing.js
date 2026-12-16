@@ -121,7 +121,19 @@ router.put('/charge-config', async (req, res) => {
     if (platformFee != null) { const v = nonNegNum(platformFee); if (v === null) return res.status(400).json({ success: false, message: 'platformFee must be ≥ 0' }); basePatch.platform_fee = r2(v); }
     if (platformFeeEnabled != null) basePatch.platform_fee_enabled = platformFeeEnabled === true;
     if (codPercent != null) { const v = fraction(codPercent); if (v === null) return res.status(400).json({ success: false, message: 'codPercent must be a fraction 0–1' }); basePatch.cod_percent = v; }
-    if (codFlatAmount != null) { const v = nonNegNum(codFlatAmount); if (v === null) return res.status(400).json({ success: false, message: 'codFlatAmount must be ≥ 0' }); basePatch.cod_flat_amount = r2(v); }
+    if (codFlatAmount != null) {
+      const v = nonNegNum(codFlatAmount);
+      if (v === null) return res.status(400).json({ success: false, message: 'codFlatAmount must be ≥ 0' });
+      // Guard: if the admin is enabling COD advance but set flat amount to ₹0,
+      // that is almost certainly a mistake (a ₹0 advance silently bypasses Razorpay).
+      // Auto-restore the default ₹9 flat amount so the advance actually fires.
+      if (v === 0 && (codAdvanceEnabled === true || (codAdvanceEnabled == null && existing?.cod_advance_enabled !== false))) {
+        console.warn('[ADMIN-PRICING] codFlatAmount=0 with cod_advance_enabled=true — auto-restoring default ₹9 to prevent silent bypass.');
+        basePatch.cod_flat_amount = 9;
+      } else {
+        basePatch.cod_flat_amount = r2(v);
+      }
+    }
     if (codFlatThreshold != null) { const v = nonNegNum(codFlatThreshold); if (v === null) return res.status(400).json({ success: false, message: 'codFlatThreshold must be ≥ 0' }); basePatch.cod_flat_threshold = r2(v); }
     if (gstEnabled != null) basePatch.gst_enabled = gstEnabled === true;
     if (gstPercent != null) { const v = fraction(gstPercent); if (v === null) return res.status(400).json({ success: false, message: 'gstPercent must be a fraction 0–1 (e.g. 0.05 for 5%)' }); basePatch.gst_percent = v; }

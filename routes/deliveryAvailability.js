@@ -77,6 +77,95 @@ router.get('/instant-availability', async (req, res) => {
   }
 });
 
+// ─── GET /partner-availability ───────────────────────────────────────────────
+/**
+ * Public endpoint — checks if an eligible delivery partner is available for
+ * the given delivery type and hostel context.
+ *
+ * Query params:
+ *   deliveryType: 'block' | 'room' (required)
+ *   hostelType:   'boys' | 'girls' (required when deliveryType='room')
+ *
+ * Business rules:
+ *   Block Delivery: any active+online partner qualifies (no gender restriction).
+ *   Room Delivery:  partner gender must match hostelType (boys→male, girls→female).
+ *
+ * Returns: { available: boolean, message?: string }
+ */
+router.get('/partner-availability', async (req, res) => {
+  try {
+    const { deliveryType, hostelType } = req.query;
+    const supabase = getSupabase();
+
+    if (deliveryType === 'block') {
+      // Block Delivery: any active+online partner — no gender restriction.
+      const { data: partners, error } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .limit(1);
+
+      if (error) throw error;
+
+      if (!partners || partners.length === 0) {
+        return res.json({
+          success: true,
+          available: false,
+          message: 'No delivery partners are available.',
+        });
+      }
+      return res.json({ success: true, available: true });
+    }
+
+    if (deliveryType === 'room') {
+      if (!hostelType || !['boys', 'girls'].includes(hostelType)) {
+        return res.json({
+          success: true,
+          available: false,
+          message: 'No delivery partners are available.',
+        });
+      }
+      // Room Delivery: gender-matched partner required.
+      const requiredGender = hostelType === 'boys' ? 'male' : 'female';
+
+      const { data: partners, error } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .eq('gender', requiredGender)
+        .limit(1);
+
+      if (error) throw error;
+
+      if (!partners || partners.length === 0) {
+        return res.json({
+          success: true,
+          available: false,
+          message: 'No delivery partners are available.',
+        });
+      }
+      return res.json({ success: true, available: true });
+    }
+
+    // Unknown deliveryType
+    return res.json({
+      success: true,
+      available: false,
+      message: 'No delivery partners are available.',
+    });
+  } catch (err) {
+    console.error('[Delivery] GET /partner-availability error:', err.message);
+    // Default to unavailable on error — backend enforces at order creation too.
+    return res.json({
+      success: true,
+      available: false,
+      message: 'No delivery partners are available.',
+    });
+  }
+});
+
 // ─── GET /restaurant-slots/:restaurantId ────────────────────────────────────
 /**
  * Public endpoint — returns slot availability for a specific restaurant.

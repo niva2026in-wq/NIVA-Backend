@@ -3111,7 +3111,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     // If cod_advance_enabled = false for this college, the advance is forced to 0.
     const codAdvanceAllowed = chargeConfig.cod_advance_enabled !== false;
     // ── Diagnostic: log chargeConfig so you can see exactly what was loaded ──
-    console.log(`[FOODS-COD-INITIATE] chargeConfig for college ${orderCollegeId}: cod_advance_enabled=${chargeConfig.cod_advance_enabled} (codAdvanceAllowed=${codAdvanceAllowed}) version=${chargeConfig.version}`);
+    console.log(`[FOODS-COD-INITIATE] chargeConfig for college ${orderCollegeId}: cod_advance_enabled=${chargeConfig.cod_advance_enabled} cod_flat_amount=${chargeConfig.cod_flat_amount} (codAdvanceAllowed=${codAdvanceAllowed}) version=${chargeConfig.version}`);
     const codAdvance = codAdvanceAllowed
       ? pricing.calculateFoodsCodAdvance(
           foodOrderValue,
@@ -5781,6 +5781,10 @@ app.get('/api/pricing/public-config', async (req, res) => {
         room_delivery_fee_standard: c.room_delivery_fee_standard,
         room_delivery_fee_premium:  c.room_delivery_fee_premium,
         cod_advance_enabled:        c.cod_advance_enabled,
+        // ── Per-college Room Delivery flag (migration 040) ───────────────────
+        // Included so the customer app can grey out the Room Delivery tab when
+        // the admin has disabled it for this college.
+        room_delivery_enabled:      c.room_delivery_enabled,
         // Reference amounts for FREE strikethrough display
         platform_fee_ref:        c.platform_fee_ref,
         cod_advance_ref:         c.cod_advance_ref,

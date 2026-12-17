@@ -3,19 +3,30 @@
  * Mounted at: /api/admin/notifications
  *
  * Endpoints:
- *   POST /broadcast    — compose & send a broadcast push notification
- *   GET  /broadcasts   — paginated broadcast history with delivery stats
+ *   GET  /broadcast/preview   — preview recipient counts before sending
+ *   POST /broadcast           — compose & send a broadcast push notification
+ *   GET  /broadcasts          — paginated broadcast history with delivery stats
  *
  * Authentication: Supabase JWT, admin role required.
  * Uses the service-role Supabase client so it can query customers / tokens
  * tables that have restricted RLS.
  *
  * Push delivery: delegates to customerPushService.sendBroadcastToCustomers
- * which handles Expo batch sending, invalid-token cleanup, and in-app record creation.
+ * which handles FCM batch sending, invalid-token cleanup, and in-app record creation.
  *
  * Idempotency: each broadcast request must carry an idempotencyKey (UUID).
  * If the same key is submitted again (browser refresh, double-click), the
  * backend returns the existing broadcast record without resending.
+ *
+ * Customer selection (two-pass):
+ *   Pass 1 — customers where college_id = target college UUID (paginated)
+ *   Pass 2 — customers where college_id IS NULL but college text matches the
+ *             college name (case-insensitive, paginated). This covers customers
+ *             who registered before college_id was enforced (pre-migration 029)
+ *             and whose free-text wasn't backfilled by migration 033.
+ *
+ * Both passes are paginated with explicit .range() calls to avoid the silent
+ * 1000-row PostgREST truncation on large colleges.
  */
 
 const express = require('express');
@@ -27,6 +38,169 @@ const router = express.Router();
 
 // All routes require an authenticated admin
 router.use(authenticateToken, requireRole('admin'));
+
+// Row page size for paginating large customer or token queries.
+// Set equal to PostgREST's default max_rows so each page fetches the maximum
+// allowed without an explicit Prefer: count header.
+const CUST_PAGE = 1000;
+
+/**
+ * Resolve all customer IDs for the given target college IDs and their names.
+ *
+ * Two passes per college:
+ *   1. college_id = <uuid>  (paginated)
+ *   2. college_id IS NULL AND college ILIKE '<name>'  (paginated, free-text fallback)
+ *
+ * Returns a deduplicated Set of customer UUIDs.
+ */
+async function resolveCustomerIds(supabase, targetColleges) {
+  // targetColleges: Array<{ id: string, name: string }>
+  const customerIdSet = new Set();
+
+  for (const college of targetColleges) {
+    // ── Pass 1: by college_id (the main, authoritative path) ─────────────────
+    let page = 0, keepGoing = true;
+    while (keepGoing) {
+      const from = page * CUST_PAGE;
+      const to   = from + CUST_PAGE - 1;
+      const { data: custs, error: custErr } = await supabase
+        .from('customers')
+        .select('id')
+        .eq('college_id', college.id)
+        .range(from, to);
+
+      if (custErr) {
+        console.error(`[AdminNotif] customer page query (college_id=${college.id} page=${page}) error:`, custErr.message);
+        break;
+      }
+      const batch = custs || [];
+      batch.forEach(c => customerIdSet.add(c.id));
+      keepGoing = batch.length === CUST_PAGE; // stop when page is not full
+      page++;
+    }
+
+    // ── Pass 2: free-text fallback — catches older customers ─────────────────
+    // Customers who set their college before college_id was enforced have
+    // college_id = NULL but college = 'SRM University AP' (or similar). These
+    // were missed by all previous broadcasts.
+    page = 0; keepGoing = true;
+    while (keepGoing) {
+      const from = page * CUST_PAGE;
+      const to   = from + CUST_PAGE - 1;
+      const { data: custs, error: custErr } = await supabase
+        .from('customers')
+        .select('id')
+        .is('college_id', null)
+        .ilike('college', college.name) // case-insensitive exact match
+        .range(from, to);
+
+      if (custErr) {
+        console.error(`[AdminNotif] customer free-text query (college=${college.name} page=${page}) error:`, custErr.message);
+        break;
+      }
+      const batch = custs || [];
+      batch.forEach(c => customerIdSet.add(c.id));
+      keepGoing = batch.length === CUST_PAGE;
+      page++;
+    }
+  }
+
+  return customerIdSet;
+}
+
+// ─── GET /broadcast/preview ───────────────────────────────────────────────────
+/**
+ * Preview how many customers and devices a broadcast would reach, without sending.
+ * Useful for the admin to verify before committing to a send.
+ *
+ * Query params: { collegeId }  — college UUID, or 'all'
+ *
+ * Response: {
+ *   success: true,
+ *   customerCount,          — eligible customers found
+ *   customersWithDevices,   — of those, how many have ≥1 active push token
+ *   deviceCount,            — total unique active push tokens
+ * }
+ */
+router.get('/broadcast/preview', async (req, res) => {
+  try {
+    const { collegeId } = req.query;
+    if (!collegeId) {
+      return res.status(400).json({ success: false, message: 'collegeId query param is required.' });
+    }
+
+    const isAllColleges = collegeId === 'all';
+    if (!isAllColleges && !/^[0-9a-f-]{36}$/i.test(collegeId)) {
+      return res.status(400).json({ success: false, message: 'Invalid college ID.' });
+    }
+
+    const supabase = getSupabase();
+
+    // Resolve target colleges
+    let targetColleges = [];
+    if (isAllColleges) {
+      const { data: colleges, error } = await supabase
+        .from('colleges')
+        .select('id, name')
+        .eq('is_active', true);
+      if (error) return res.status(500).json({ success: false, message: 'Failed to load colleges.' });
+      targetColleges = colleges || [];
+    } else {
+      const { data: college, error } = await supabase
+        .from('colleges')
+        .select('id, name, is_active')
+        .eq('id', collegeId)
+        .single();
+      if (error || !college) return res.status(404).json({ success: false, message: 'College not found.' });
+      if (!college.is_active) return res.status(400).json({ success: false, message: 'College is inactive.' });
+      targetColleges = [college];
+    }
+
+    if (targetColleges.length === 0) {
+      return res.json({ success: true, customerCount: 0, customersWithDevices: 0, deviceCount: 0 });
+    }
+
+    const customerIdSet = await resolveCustomerIds(supabase, targetColleges);
+    const customerIds   = Array.from(customerIdSet);
+
+    if (customerIds.length === 0) {
+      return res.json({ success: true, customerCount: 0, customersWithDevices: 0, deviceCount: 0 });
+    }
+
+    // Fetch token stats (customer_id included for per-customer device coverage)
+    const TOKEN_BATCH = 1000;
+    const tokenRows = [];
+    for (let i = 0; i < customerIds.length; i += TOKEN_BATCH) {
+      const chunk = customerIds.slice(i, i + TOKEN_BATCH);
+      const { data, error } = await supabase
+        .from('customer_device_tokens')
+        .select('customer_id, push_token')
+        .in('customer_id', chunk)
+        .eq('is_active', true);
+      if (!error) tokenRows.push(...(data || []));
+    }
+
+    const seenTokens = new Set();
+    const deduped    = tokenRows.filter(r => {
+      if (!r.push_token || seenTokens.has(r.push_token)) return false;
+      seenTokens.add(r.push_token);
+      return true;
+    });
+
+    const customersWithDevices = new Set(deduped.map(r => r.customer_id)).size;
+    const deviceCount          = deduped.length;
+
+    return res.json({
+      success: true,
+      customerCount: customerIds.length,
+      customersWithDevices,
+      deviceCount,
+    });
+  } catch (err) {
+    console.error('[AdminNotif] GET /broadcast/preview error:', err.message);
+    return res.status(500).json({ success: false, message: 'Internal error.' });
+  }
+});
 
 // ─── POST /broadcast ──────────────────────────────────────────────────────────
 /**
@@ -67,7 +241,7 @@ router.post('/broadcast', async (req, res) => {
     if (iKey) {
       const { data: existing } = await supabase
         .from('notification_broadcasts')
-        .select('id, title, body, college_name, status, customer_count, device_count, success_count, failure_count, created_at, sent_at')
+        .select('id, title, body, college_name, status, customer_count, customers_with_devices, device_count, success_count, failure_count, created_at, sent_at')
         .eq('idempotency_key', iKey)
         .maybeSingle();
 
@@ -77,19 +251,18 @@ router.post('/broadcast', async (req, res) => {
       }
     }
 
-    // ── Resolve college name ──────────────────────────────────────────────────
-    let collegeName = null;
-    let targetCollegeIds = []; // UUIDs to query customers by
+    // ── Resolve target colleges ────────────────────────────────────────────────
+    let collegeName    = null;
+    let targetColleges = []; // Array<{ id, name }>
 
     if (isAllColleges) {
       collegeName = 'All Colleges';
-      // Fetch all active college IDs
       const { data: colleges, error: collErr } = await supabase
         .from('colleges')
-        .select('id')
+        .select('id, name')
         .eq('is_active', true);
       if (collErr) throw new Error('Failed to load colleges: ' + collErr.message);
-      targetCollegeIds = (colleges || []).map(c => c.id);
+      targetColleges = colleges || [];
     } else {
       const { data: college, error: collErr } = await supabase
         .from('colleges')
@@ -102,51 +275,43 @@ router.post('/broadcast', async (req, res) => {
       if (!college.is_active) {
         return res.status(400).json({ success: false, message: 'This college is inactive.' });
       }
-      collegeName       = college.name;
-      targetCollegeIds  = [college.id];
+      collegeName    = college.name;
+      targetColleges = [{ id: college.id, name: college.name }];
     }
 
-    if (targetCollegeIds.length === 0) {
+    if (targetColleges.length === 0) {
       return res.status(400).json({ success: false, message: 'No active colleges found.' });
     }
 
-    // ── Fetch eligible customer IDs ───────────────────────────────────────────
-    // Customers who have a college_id matching one of the target colleges.
-    // A customer may appear in multiple chunks — deduplicate via Set.
-    const CUST_BATCH = 1000;
-    const customerIdSet = new Set();
+    // ── Fetch eligible customer IDs (paginated, two-pass per college) ──────────
+    // Pass 1: match by college_id column (authoritative).
+    // Pass 2: match by free-text college name where college_id IS NULL
+    //         (older customers set before college_id was enforced).
+    // Both passes paginate via .range() to avoid PostgREST's silent 1000-row cap.
+    const customerIdSet = await resolveCustomerIds(supabase, targetColleges);
+    const customerIds   = Array.from(customerIdSet);
 
-    for (let i = 0; i < targetCollegeIds.length; i += CUST_BATCH) {
-      const chunk = targetCollegeIds.slice(i, i + CUST_BATCH);
-      const { data: custs, error: custErr } = await supabase
-        .from('customers')
-        .select('id')
-        .in('college_id', chunk);
-      if (custErr) {
-        console.error('[AdminNotif] customer query error:', custErr.message);
-      } else {
-        (custs || []).forEach(c => customerIdSet.add(c.id));
-      }
-    }
-
-    const customerIds = Array.from(customerIdSet);
-    console.log(`[AdminNotif] Broadcast to "${collegeName}": ${customerIds.length} customers`);
+    console.log(
+      `[AdminNotif] Broadcast to "${collegeName}": ${customerIds.length} customers ` +
+      `(pass-1=college_id, pass-2=free-text fallback)`
+    );
 
     // ── Create broadcast record (status: pending) ─────────────────────────────
     const { data: broadcast, error: insertErr } = await supabase
       .from('notification_broadcasts')
       .insert({
-        title:           titleTrimmed,
-        body:            bodyTrimmed,
-        college_id:      isAllColleges ? null : collegeId,
-        college_name:    collegeName,
-        status:          'pending',
-        customer_count:  customerIds.length,
-        idempotency_key: iKey,
-        sent_by:         req.user.id,
-        sent_by_email:   req.user.email || null,
+        title:                titleTrimmed,
+        body:                 bodyTrimmed,
+        college_id:           isAllColleges ? null : collegeId,
+        college_name:         collegeName,
+        status:               'pending',
+        customer_count:       customerIds.length,
+        customers_with_devices: 0, // updated after send completes
+        idempotency_key:      iKey,
+        sent_by:              req.user.id,
+        sent_by_email:        req.user.email || null,
       })
-      .select('id, title, body, college_name, status, customer_count, created_at')
+      .select('id, title, body, college_name, status, customer_count, customers_with_devices, created_at')
       .single();
 
     if (insertErr) {
@@ -154,7 +319,7 @@ router.post('/broadcast', async (req, res) => {
       if (insertErr.code === '23505') {
         const { data: dup } = await supabase
           .from('notification_broadcasts')
-          .select('id, title, body, college_name, status, customer_count, device_count, success_count, failure_count, created_at, sent_at')
+          .select('id, title, body, college_name, status, customer_count, customers_with_devices, device_count, success_count, failure_count, created_at, sent_at')
           .eq('idempotency_key', iKey)
           .maybeSingle();
         if (dup) return res.json({ success: true, broadcast: dup, duplicate: true });
@@ -162,9 +327,9 @@ router.post('/broadcast', async (req, res) => {
       throw new Error('Failed to create broadcast record: ' + insertErr.message);
     }
 
-    // ── Send notifications (async from broadcast record creation) ─────────────
+    // ── Send notifications ────────────────────────────────────────────────────
     const broadcastId = broadcast.id;
-    let stats = { customerCount: 0, deviceCount: 0, successCount: 0, failureCount: 0 };
+    let stats = { customerCount: 0, customersWithDevices: 0, deviceCount: 0, successCount: 0, failureCount: 0 };
 
     if (customerIds.length > 0) {
       try {
@@ -176,7 +341,6 @@ router.post('/broadcast', async (req, res) => {
         });
       } catch (sendErr) {
         console.error('[AdminNotif] sendBroadcastToCustomers error:', sendErr.message);
-        // Update broadcast status to 'failed' and still return a response
         await supabase
           .from('notification_broadcasts')
           .update({ status: 'failed', sent_at: new Date().toISOString() })
@@ -198,15 +362,16 @@ router.post('/broadcast', async (req, res) => {
     const { data: updatedBroadcast } = await supabase
       .from('notification_broadcasts')
       .update({
-        status:         finalStatus,
-        customer_count: stats.customerCount,
-        device_count:   stats.deviceCount,
-        success_count:  stats.successCount,
-        failure_count:  stats.failureCount,
-        sent_at:        new Date().toISOString(),
+        status:                 finalStatus,
+        customer_count:         stats.customerCount,
+        customers_with_devices: stats.customersWithDevices,
+        device_count:           stats.deviceCount,
+        success_count:          stats.successCount,
+        failure_count:          stats.failureCount,
+        sent_at:                new Date().toISOString(),
       })
       .eq('id', broadcastId)
-      .select('id, title, body, college_name, status, customer_count, device_count, success_count, failure_count, created_at, sent_at')
+      .select('id, title, body, college_name, status, customer_count, customers_with_devices, device_count, success_count, failure_count, created_at, sent_at')
       .single();
 
     return res.json({
@@ -236,7 +401,7 @@ router.get('/broadcasts', async (req, res) => {
     const { data, error, count } = await supabase
       .from('notification_broadcasts')
       .select(
-        'id, title, body, college_name, status, customer_count, device_count, success_count, failure_count, sent_by_email, created_at, sent_at',
+        'id, title, body, college_name, status, customer_count, customers_with_devices, device_count, success_count, failure_count, sent_by_email, created_at, sent_at',
         { count: 'exact' }
       )
       .order('created_at', { ascending: false })

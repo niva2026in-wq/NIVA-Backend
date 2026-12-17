@@ -49,6 +49,10 @@ const restaurantSlotsRouter = require('./routes/restaurantSlots');
 const customerSlotsRouter = require('./routes/customerSlots');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+// Shared JWKS verifier — verifies current Supabase asymmetric (ES256/RS256)
+// access tokens against the project's public signing keys. Reused here so the
+// inline auth below supports asymmetric tokens, not just legacy HS256.
+const { verifyWithJwks } = require('./middleware/auth');
 
 dotenv.config();
 // Local dev: .env.local overrides .env (use test keys without changing production values)
@@ -476,8 +480,19 @@ const authenticateToken = async (req, res, next) => {
 
     const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-    // Decode JWT locally � no Supabase auth network call needed
-    const { user, error } = decodeSupabaseJwt(token);
+    // Choose verification by token `alg`:
+    //   • ES256 / RS256 (current Supabase tokens) → JWKS public-key verify.
+    //   • HS256 (legacy shared secret / API keys)  → local verify.
+    const jwtLib = require('jsonwebtoken');
+    const decoded = jwtLib.decode(token, { complete: true });
+    const alg = decoded && decoded.header && decoded.header.alg;
+
+    let user, error;
+    if (alg && alg !== 'HS256') {
+      ({ user, error } = await verifyWithJwks(token, decoded.header));
+    } else {
+      ({ user, error } = decodeSupabaseJwt(token));
+    }
 
     if (error || !user || !user.id) {
       return res.status(401).json({ 
@@ -638,17 +653,21 @@ const razorpay = new Razorpay({
 });
 
 // ─── JWT verification status (loud, so a misconfigured deploy is obvious) ────
-if (process.env.SUPABASE_JWT_SECRET) {
-  console.log('[auth] JWT signature verification ACTIVE (HS256 via SUPABASE_JWT_SECRET).');
-} else if (process.env.VERCEL) {
-  console.error(
-    '[auth] CRITICAL: SUPABASE_JWT_SECRET is NOT set on this deployment. All ' +
-    'authenticated API requests will be REJECTED (fail-closed). Set it in Vercel ' +
-    '→ Settings → Environment Variables (value: Supabase → Settings → API → JWT Secret), ' +
-    'then redeploy. Verify first with scripts/verify-jwt-secret.js.'
-  );
+// Current Supabase projects sign user access tokens with ASYMMETRIC keys
+// (ES256/RS256). Those are verified against the project's public JWKS
+// (${SUPABASE_URL}/auth/v1/.well-known/jwks.json) and need NO shared secret —
+// only SUPABASE_URL. SUPABASE_JWT_SECRET is still used for legacy HS256 tokens.
+if (process.env.SUPABASE_URL) {
+  console.log(`[auth] Asymmetric (ES256/RS256) verification ACTIVE via JWKS at ${process.env.SUPABASE_URL}/auth/v1/.well-known/jwks.json`);
 } else {
-  console.warn('[auth] SUPABASE_JWT_SECRET not set — local dev decode-only (insecure; set it before deploying).');
+  console.error('[auth] CRITICAL: SUPABASE_URL is NOT set — JWKS verification cannot run and asymmetric tokens will be REJECTED. Set SUPABASE_URL and redeploy.');
+}
+if (process.env.SUPABASE_JWT_SECRET) {
+  console.log('[auth] Legacy HS256 verification ALSO active (SUPABASE_JWT_SECRET set).');
+} else if (process.env.VERCEL) {
+  console.warn('[auth] SUPABASE_JWT_SECRET not set — legacy HS256 tokens will be rejected (asymmetric tokens still work via JWKS).');
+} else {
+  console.warn('[auth] SUPABASE_JWT_SECRET not set — local dev HS256 decode-only (insecure; set it before relying on HS256).');
 }
 
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';

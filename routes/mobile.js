@@ -3,12 +3,15 @@
  * Mounted at: /api/mobile
  *
  * Endpoints:
- *   POST /register-token    — register a device FCM token
- *   DELETE /unregister-token — deactivate a device token on logout
- *   GET /app-version        — check current app version for update prompts
+ *   POST   /register-token            — register a device FCM token (restaurant/partner)
+ *   DELETE /unregister-token          — deactivate a device token on logout (restaurant/partner)
+ *   POST   /register-customer-token   — register an Expo push token for customer app
+ *   DELETE /unregister-customer-token — deactivate a customer push token on logout
+ *   GET    /app-version               — check current app version for update prompts
  *
- * All token endpoints require a valid auth token (restaurant_owner or partner role).
- * The backend validates the role and associates the token with the correct account.
+ * Restaurant/partner token endpoints require restaurant_owner or partner role.
+ * Customer token endpoints require any authenticated user (Supabase JWT).
+ * The backend validates ownership and associates tokens with the correct account.
  */
 
 const express = require('express');
@@ -186,5 +189,102 @@ router.delete(
     }
   }
 );
+
+// ─── POST /api/mobile/register-customer-token ────────────────────────────────
+/**
+ * Register or refresh an Expo push token for the customer app.
+ * Body: { token, platform? }
+ * Auth: any authenticated Supabase user (customer JWT from expo-notifications).
+ *
+ * Uses UPSERT on push_token (unique) to handle token refresh gracefully.
+ * Supports multiple devices per customer — each physical device gets its own row.
+ */
+router.post('/register-customer-token', authenticateToken, async (req, res) => {
+  try {
+    const customerId = req.user.id; // Supabase auth UID = customer.id
+    const { token, platform = 'expo' } = req.body;
+
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({ success: false, error: 'token is required' });
+    }
+
+    // Reject FCM-style tokens — this endpoint is for Expo Push tokens only
+    if (!token.startsWith('ExponentPushToken[') && !token.startsWith('ExpoPushToken[')) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid token format. Expected ExponentPushToken[...]',
+      });
+    }
+
+    const supabase = getSupabase();
+
+    const { error } = await supabase
+      .from('customer_device_tokens')
+      .upsert(
+        {
+          customer_id: customerId,
+          push_token:  token,
+          platform,
+          is_active:   true,
+          updated_at:  new Date().toISOString(),
+        },
+        { onConflict: 'push_token' }
+      );
+
+    if (error) {
+      console.error('[Mobile] register-customer-token error:', error.message);
+      return res.status(500).json({ success: false, error: 'Failed to register token' });
+    }
+
+    console.log(`[Mobile] Customer push token registered: customer=${customerId} platform=${platform}`);
+    return res.json({ success: true, message: 'Token registered' });
+  } catch (err) {
+    console.error('[Mobile] register-customer-token unexpected error:', err.message);
+    return res.status(500).json({ success: false, error: 'Internal error' });
+  }
+});
+
+// ─── DELETE /api/mobile/unregister-customer-token ────────────────────────────
+/**
+ * Deactivate a customer push token on logout or account switch.
+ * Body: { token }
+ * Auth: any authenticated Supabase user.
+ *
+ * Also deactivates all tokens for this customer when token is omitted,
+ * which handles the "logout from all devices" case.
+ */
+router.delete('/unregister-customer-token', authenticateToken, async (req, res) => {
+  try {
+    const customerId = req.user.id;
+    const { token, all } = req.body;
+
+    if (!token && !all) {
+      return res.status(400).json({ success: false, error: 'token or all=true is required' });
+    }
+
+    const supabase = getSupabase();
+
+    let query = supabase
+      .from('customer_device_tokens')
+      .update({ is_active: false, updated_at: new Date().toISOString() })
+      .eq('customer_id', customerId);  // ownership — always scope to current customer
+
+    if (token) {
+      query = query.eq('push_token', token);
+    }
+    // If all=true: deactivate ALL tokens for this customer (logout all devices)
+
+    const { error } = await query;
+    if (error) {
+      console.error('[Mobile] unregister-customer-token error:', error.message);
+      return res.status(500).json({ success: false, error: 'Failed to unregister token' });
+    }
+
+    return res.json({ success: true, message: 'Token deactivated' });
+  } catch (err) {
+    console.error('[Mobile] unregister-customer-token unexpected error:', err.message);
+    return res.status(500).json({ success: false, error: 'Internal error' });
+  }
+});
 
 module.exports = router;

@@ -279,6 +279,15 @@ async function resolveTargets(supabase, collegeId, scope, restaurantId) {
     restaurants = nullRes.data || [];
   }
   if (!restaurants || restaurants.length === 0) {
+    // "All restaurants" fallback is ONLY safe on a genuinely single-campus
+    // system. With multiple active colleges, applying a college-scoped price
+    // change to every restaurant would leak into other colleges — which NIVA
+    // must never do. Refuse instead and tell the admin to assign restaurants.
+    const { count: activeColleges } = await supabase
+      .from('colleges').select('id', { count: 'exact', head: true }).eq('is_active', true);
+    if ((activeColleges || 0) > 1) {
+      return { error: 'No restaurants are assigned to the selected college. Assign restaurants to this college before applying a price change.' };
+    }
     const allRes = await supabase.from('restaurants').select('id, name');
     restaurants = allRes.data || [];
   }

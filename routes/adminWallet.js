@@ -259,4 +259,155 @@ router.put('/config', async (req, res) => {
   }
 });
 
+// ════════════════════════════════════════════════════════════════════════════
+// Per-college PROMOTIONAL reward config (migration 040)
+// ════════════════════════════════════════════════════════════════════════════
+// Core wallet rules stay global. These optional overrides re-weight the reward
+// AMOUNTS for a specific college, within the same fixed, safe ranges
+// (first-order ₹4–₹6, subsequent ₹0–₹3). Absence of a row → the college uses
+// the global config, so nothing changes until an admin opts a college in.
+
+const ALLOWED_FIRST = [4, 5, 6];
+const ALLOWED_SUBSEQUENT = ['0', '1', '2', '3'];
+const COLLEGE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validateFirstOrderAmounts(arr) {
+  if (arr === undefined) return { ok: true, value: undefined };
+  if (!Array.isArray(arr) || arr.length === 0) {
+    return { ok: false, message: 'First-order amounts must be a non-empty selection of ₹4, ₹5, ₹6.' };
+  }
+  const cleaned = [];
+  for (const a of arr) {
+    const n = parseInt(a, 10);
+    if (!ALLOWED_FIRST.includes(n)) return { ok: false, message: 'First-order amounts must be ₹4, ₹5 or ₹6 only.' };
+    if (!cleaned.includes(n)) cleaned.push(n);
+  }
+  return { ok: true, value: cleaned };
+}
+
+function validateSubsequentWeights(obj) {
+  if (obj === undefined) return { ok: true, value: undefined };
+  if (!obj || typeof obj !== 'object') return { ok: false, message: 'subsequentWeights must be an object.' };
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_SUBSEQUENT.includes(String(key))) {
+      return { ok: false, message: `Invalid reward amount "${key}". Subsequent rewards must be ₹0–₹3 only.` };
+    }
+  }
+  const normalized = {};
+  let total = 0;
+  for (const key of ALLOWED_SUBSEQUENT) {
+    const raw = obj[key];
+    const val = raw == null ? 0 : Number(raw);
+    if (!Number.isFinite(val) || val < 0 || !Number.isInteger(val)) {
+      return { ok: false, message: `Weight for ₹${key} must be a non-negative integer.` };
+    }
+    normalized[key] = val;
+    total += val;
+  }
+  if (total <= 0) return { ok: false, message: 'At least one subsequent weight must be greater than 0.' };
+  return { ok: true, value: normalized };
+}
+
+/**
+ * GET /api/admin/wallet/config/colleges
+ * Global config + every active college with its override (or null = uses global).
+ */
+router.get('/config/colleges', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const [globalRes, collegesRes, overridesRes] = await Promise.all([
+      supabase.from('wallet_reward_config').select('*').eq('id', 1).maybeSingle(),
+      supabase.from('colleges').select('id, name').eq('is_active', true).order('name', { ascending: true }),
+      supabase.from('wallet_reward_config_college').select('*'),
+    ]);
+    const overrideById = {};
+    (overridesRes.data || []).forEach((o) => { overrideById[o.college_id] = o; });
+    const colleges = (collegesRes.data || []).map((c) => ({
+      collegeId: c.id,
+      name: c.name,
+      override: overrideById[c.id] ? {
+        firstOrderAmounts: overrideById[c.id].first_order_amounts,
+        subsequentWeights: overrideById[c.id].subsequent_weights,
+        isActive: overrideById[c.id].is_active,
+        updatedAt: overrideById[c.id].updated_at,
+      } : null,
+    }));
+    return res.json({
+      success: true,
+      globalConfig: globalRes.data || { first_order_amounts: [4, 5, 6], subsequent_weights: { 0: 40, 1: 30, 2: 20, 3: 10 } },
+      colleges,
+    });
+  } catch (err) {
+    console.error('[ADMIN-WALLET] GET /config/colleges error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to load per-college config.' });
+  }
+});
+
+/**
+ * PUT /api/admin/wallet/config/college/:collegeId
+ * Upsert a college's promotional override. Body:
+ *   { firstOrderAmounts?: number[4..6], subsequentWeights?: {0..3}, isActive?: bool }
+ */
+router.put('/config/college/:collegeId', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { collegeId } = req.params;
+    if (!COLLEGE_UUID_RE.test(collegeId)) {
+      return res.status(400).json({ success: false, message: 'Invalid college id.' });
+    }
+
+    const { data: college } = await supabase
+      .from('colleges').select('id, is_active').eq('id', collegeId).maybeSingle();
+    if (!college) return res.status(404).json({ success: false, message: 'College not found.' });
+
+    const { firstOrderAmounts, subsequentWeights, isActive } = req.body || {};
+    const f = validateFirstOrderAmounts(firstOrderAmounts);
+    if (!f.ok) return res.status(400).json({ success: false, message: f.message });
+    const s = validateSubsequentWeights(subsequentWeights);
+    if (!s.ok) return res.status(400).json({ success: false, message: s.message });
+
+    const row = {
+      college_id: collegeId,
+      is_active: typeof isActive === 'boolean' ? isActive : true,
+      updated_at: new Date().toISOString(),
+      updated_by: req.user.id,
+    };
+    if (f.value !== undefined) row.first_order_amounts = f.value;
+    if (s.value !== undefined) row.subsequent_weights = s.value;
+
+    const { data, error } = await supabase
+      .from('wallet_reward_config_college')
+      .upsert([row], { onConflict: 'college_id' })
+      .select()
+      .single();
+    if (error) throw error;
+
+    return res.json({ success: true, config: data, message: 'Per-college reward config saved.' });
+  } catch (err) {
+    console.error('[ADMIN-WALLET] PUT /config/college error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to save per-college config.' });
+  }
+});
+
+/**
+ * DELETE /api/admin/wallet/config/college/:collegeId
+ * Remove the override so the college reverts to the global reward config.
+ */
+router.delete('/config/college/:collegeId', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { collegeId } = req.params;
+    if (!COLLEGE_UUID_RE.test(collegeId)) {
+      return res.status(400).json({ success: false, message: 'Invalid college id.' });
+    }
+    const { error } = await supabase
+      .from('wallet_reward_config_college').delete().eq('college_id', collegeId);
+    if (error) throw error;
+    return res.json({ success: true, message: 'Reverted to the global reward config.' });
+  } catch (err) {
+    console.error('[ADMIN-WALLET] DELETE /config/college error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to remove per-college config.' });
+  }
+});
+
 module.exports = router;

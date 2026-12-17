@@ -21,14 +21,27 @@ router.get('/', async (req, res) => {
       return res.status(400).json({ success: false, message: "platform must be 'foods' or 'deliveries'." });
     }
 
+    // College targeting (migration 040): a banner with college_id = NULL is shown
+    // to EVERY college; a banner with a specific college_id is shown ONLY to that
+    // college. Validate the id as a UUID before using it in a `.or()` filter
+    // string so it can never inject PostgREST filter syntax.
+    const rawCollege = req.query.collegeId ? String(req.query.collegeId).trim() : '';
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const collegeId = UUID_RE.test(rawCollege) ? rawCollege : null;
+
     const supabase = getSupabase();
-    const { data, error } = await supabase
+    let query = supabase
       .from('hero_banners')
-      .select('id, platform, image_url, title, description, button_text, redirect_link, display_order, start_date, end_date')
+      .select('id, platform, image_url, title, description, button_text, redirect_link, display_order, start_date, end_date, college_id')
       .eq('platform', platform)
-      .eq('is_active', true)
-      .order('display_order', { ascending: true })
-      .order('created_at', { ascending: false });
+      .eq('is_active', true);
+    // With a known college → global + that college. Without one → global only,
+    // so a college-specific banner never leaks to an unknown-college client.
+    query = collegeId
+      ? query.or(`college_id.is.null,college_id.eq.${collegeId}`)
+      : query.is('college_id', null);
+    query = query.order('display_order', { ascending: true }).order('created_at', { ascending: false });
+    const { data, error } = await query;
     if (error) throw error;
 
     // Enforce the optional schedule window in app code (NULL = always in-window).

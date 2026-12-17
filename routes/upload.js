@@ -31,7 +31,7 @@ const { authenticateToken, requireRole } = require('../middleware/auth');
 const router = express.Router();
 
 // Valid upload folders — enforced server-side to prevent arbitrary paths
-const VALID_FOLDERS = ['restaurants', 'menus', 'banners', 'badges', 'logos'];
+const VALID_FOLDERS = ['restaurants', 'menus', 'banners', 'badges', 'logos', 'category-images'];
 
 // Folders a restaurant_owner (as opposed to admin) may upload/delete within.
 //   menus/ — their own menu item photos

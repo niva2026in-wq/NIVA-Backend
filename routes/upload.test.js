@@ -68,8 +68,13 @@ describe('restrictRestaurantOwnerFolder', () => {
   });
 
   it('matches the documented RESTAURANT_OWNER_FOLDERS set', () => {
-    expect(RESTAURANT_OWNER_FOLDERS).toEqual(['menus']);
+    // Restaurant owners may upload their own menu photos AND their logo
+    // (restaurants.badge_url). They must NOT be able to write to admin-only
+    // folders (restaurants/banners/badges/category-images).
+    expect(RESTAURANT_OWNER_FOLDERS).toEqual(['menus', 'logos']);
     expect(VALID_FOLDERS).toContain('menus');
+    expect(RESTAURANT_OWNER_FOLDERS).not.toContain('banners');
+    expect(RESTAURANT_OWNER_FOLDERS).not.toContain('category-images');
   });
 });
 

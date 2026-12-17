@@ -39,6 +39,7 @@ const streakRouter = require('./routes/streak');
 const adminStreakRouter = require('./routes/adminStreak');
 const heroBannerRouter = require('./routes/heroBanner');
 const adminHeroBannerRouter = require('./routes/adminHeroBanner');
+const adminCategoryImagesRouter = require('./routes/adminCategoryImages');
 const adminBlockDeliveryRouter = require('./routes/adminBlockDelivery');
 const adminPricingRouter = require('./routes/adminPricing');
 const adminSlotsRouter = require('./routes/adminSlots');
@@ -57,32 +58,20 @@ if (!process.env.VERCEL) {
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Security: Rate limiting for API protection
-const rateLimit = {};
-const RATE_LIMIT_WINDOW = 60000; // 1 minute
-const MAX_REQUESTS = 300; // Max requests per minute per IP (increased for development with multiple concurrent components)
+// Security: shared, serverless-safe rate limiting (Upstash Redis when configured,
+// per-instance in-memory fallback otherwise). Replaces the old in-memory-only
+// limiter that did not work across Vercel instances. See lib/rateLimiter.js.
+const { createRateLimiter, upstashEnabled } = require('./lib/rateLimiter');
 
-const rateLimitMiddleware = (req, res, next) => {
-  const ip = req.ip || req.connection.remoteAddress;
-  const now = Date.now();
-  
-  if (!rateLimit[ip]) {
-    rateLimit[ip] = { count: 1, startTime: now };
-  } else {
-    if (now - rateLimit[ip].startTime > RATE_LIMIT_WINDOW) {
-      rateLimit[ip] = { count: 1, startTime: now };
-    } else {
-      rateLimit[ip].count++;
-      if (rateLimit[ip].count > MAX_REQUESTS) {
-        return res.status(429).json({ 
-          success: false, 
-          error: 'Too many requests. Please try again later.' 
-        });
-      }
-    }
-  }
-  next();
-};
+// Global browsing tier — generous so normal customers are never throttled.
+const rateLimitMiddleware = createRateLimiter({ bucket: 'global', limit: 300, windowMs: 60_000 });
+
+// Strict tiers for sensitive, state-changing or abuse-prone endpoints.
+const paymentLimiter = createRateLimiter({ bucket: 'payment', limit: 20, windowMs: 60_000 });
+const orderLimiter   = createRateLimiter({ bucket: 'order',   limit: 20, windowMs: 60_000 });
+const authLimiter    = createRateLimiter({ bucket: 'auth',    limit: 10, windowMs: 60_000 });
+
+console.log(`[rateLimit] mode: ${upstashEnabled ? 'Upstash (distributed)' : 'in-memory (per-instance fallback)'}`);
 
 // CORS Configuration for Production - Updated to support multiple ports
 const allowedOrigins = [
@@ -435,6 +424,17 @@ function decodeSupabaseJwt(token) {
     if (secret) {
       payload = jwtLib.verify(token, secret, { algorithms: ['HS256'] });
     } else {
+      // SECURITY: without a secret we cannot verify the signature. Accepting an
+      // unverified token lets an attacker forge any JWT (arbitrary sub + role).
+      // FAIL CLOSED on the deployed backend (Vercel); local dev may decode-only
+      // with a loud warning so the dev workflow is not blocked.
+      if (process.env.VERCEL) {
+        return { user: null, error: new Error('SUPABASE_JWT_SECRET not configured — refusing unverified token') };
+      }
+      if (!decodeSupabaseJwt._warned) {
+        decodeSupabaseJwt._warned = true;
+        console.warn('[auth] SUPABASE_JWT_SECRET is NOT set — decoding JWTs WITHOUT signature verification (insecure; local dev only). Set SUPABASE_JWT_SECRET before deploying.');
+      }
       payload = jwtLib.decode(token);
       if (!payload) return { user: null, error: new Error('Malformed JWT') };
       if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
@@ -515,8 +515,9 @@ const requireRole = (...allowedRoles) => {
         });
       }
 
-      // Get user role from Supabase metadata
-      const userRole = req.user.user_metadata?.role || req.user.app_metadata?.role;
+      // SECURITY: authorization role from app_metadata ONLY (service-role-set).
+      // user_metadata is user-writable and must never grant privileges.
+      const userRole = req.user.app_metadata?.role;
 
       if (!userRole) {
         return res.status(403).json({ 
@@ -557,8 +558,9 @@ const requireOwnOrder = async (req, res, next) => {
   try {
     const customerId = req.params.customerId || req.body.customerId;
     
-    // Get user role from Supabase metadata (since requireRole may not have run)
-    const userRole = req.userRole || req.user?.user_metadata?.role || req.user?.app_metadata?.role;
+    // Role from app_metadata ONLY (user_metadata is user-writable). Customers
+    // have no role claim and fall through to the ownership check below.
+    const userRole = req.userRole || req.user?.app_metadata?.role;
     
     // Admin and Partner can access all orders
     if (userRole === 'admin' || userRole === 'partner') {
@@ -633,6 +635,20 @@ const razorpay = new Razorpay({
   key_id: razorpayKeyId,
   key_secret: razorpayKeySecret
 });
+
+// ─── JWT verification status (loud, so a misconfigured deploy is obvious) ────
+if (process.env.SUPABASE_JWT_SECRET) {
+  console.log('[auth] JWT signature verification ACTIVE (HS256 via SUPABASE_JWT_SECRET).');
+} else if (process.env.VERCEL) {
+  console.error(
+    '[auth] CRITICAL: SUPABASE_JWT_SECRET is NOT set on this deployment. All ' +
+    'authenticated API requests will be REJECTED (fail-closed). Set it in Vercel ' +
+    '→ Settings → Environment Variables (value: Supabase → Settings → API → JWT Secret), ' +
+    'then redeploy. Verify first with scripts/verify-jwt-secret.js.'
+  );
+} else {
+  console.warn('[auth] SUPABASE_JWT_SECRET not set — local dev decode-only (insecure; set it before deploying).');
+}
 
 const razorpayMode = razorpayKeyId.startsWith('rzp_live_') ? 'LIVE' : 'TEST';
 if (isLocalhost && razorpayMode === 'LIVE') {
@@ -1264,7 +1280,8 @@ const requireCustomerOwnership = (req, res, next) => {
       });
     }
 
-    const role = req.user.user_metadata?.role || req.user.app_metadata?.role || null;
+    // Role from app_metadata ONLY (user_metadata is user-writable → escalation).
+    const role = req.user.app_metadata?.role || null;
     if (role === 'admin' || role === 'partner') {
       req.userRole = role;
       return next();
@@ -2220,7 +2237,7 @@ app.get('/api/payment/test', async (req, res) => {
 // ============================================================================
 // EXTERNAL ROOM DELIVERY (Swiggy/Zomato)
 // ============================================================================
-app.post('/api/orders/external-room-delivery', async (req, res) => {
+app.post('/api/orders/external-room-delivery', orderLimiter, async (req, res) => {
   try {
     const { 
       customerId, 
@@ -2589,7 +2606,7 @@ app.post('/api/orders/external-room-delivery', async (req, res) => {
 // external vendor's food bill stays cash-to-partner (remaining_to_collect).
 // Idempotent by payment_id.
 // ============================================================================
-app.post('/api/payment/verify-external-room-delivery-cod', async (req, res) => {
+app.post('/api/payment/verify-external-room-delivery-cod', paymentLimiter, async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
@@ -2814,7 +2831,7 @@ app.post('/api/payment/verify-external-room-delivery-cod', async (req, res) => {
 // Returns: { success, razorpayOrderId, amount (paise), key, codAdvance,
 //            foodOrderValue, roomDeliveryCharge, remainingToCollect }
 // ============================================================================
-app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) => {
+app.post('/api/orders/foods-cod-initiate', orderLimiter, authenticateToken, async (req, res) => {
   try {
     const {
       customerId,
@@ -3068,6 +3085,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       deliveryType,
       roomDeliveryCharge: serverRoomDeliveryCharge,
       customerId,
+      collegeId: orderCollegeId,
     });
 
     if (couponResult.error) {
@@ -3131,12 +3149,11 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
     const blockDeliveryCharge = deliveryType === 'block'
       ? pricing.calculateBlockDeliveryCharge(selectedBlock, packetCount)
       : 0;
-    const gstBase = chargeConfig.gst_applies_to === 'food_plus_charges'
-      ? foodOrderValue + serverRoomDeliveryCharge + blockDeliveryCharge
-      : foodOrderValue;
-    const gstAmount = couponWaiveGst
-      ? 0
-      : pricing.calculateGst(gstBase, { enabled: chargeConfig.gst_enabled, percent: chargeConfig.gst_percent });
+    // PROMOTIONAL WAIVER (fixed, every order): GST is ALWAYS ₹0 ("GST FREE"),
+    // regardless of charge_config, so it is never added to the COD advance /
+    // Razorpay amount. Delivery (room/block), handling and the COD advance are
+    // preserved below.
+    const gstAmount = 0;
     const handlingCharge = pricing.calculateHandlingCharge({
       enabled: chargeConfig.handling_enabled,
       amount: chargeConfig.handling_amount,
@@ -3149,15 +3166,14 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
       + blockDeliveryCharge + gstAmount + handlingCharge;
     const totalRazorpayPaise = Math.round(totalRazorpayAmountRupees * 100);
 
-    // When COD advance is enabled (cod_advance_enabled=true) but the calculated
-    // charge is Rs.0 — almost always because cod_flat_amount was set to 0 in the
-    // Price Controller by mistake — use the global default flat advance (Rs.9).
-    // Razorpay rejects amount=0 orders (minimum is 100 paise = Rs.1), so we must
-    // never send 0. Silently creating a free order when advance is explicitly enabled
-    // is wrong; the customer should pay the advance.
-    const razorpayPaise = (codAdvanceAllowed && totalRazorpayPaise === 0)
-      ? Math.round((pricing.COD_FLAT_AMOUNT || 9) * 100)
-      : totalRazorpayPaise;
+    // The Razorpay advance is ALWAYS the admin-configured amount — never a
+    // hardcoded fallback. If the Price Controller sets the COD flat advance to
+    // ₹0 (and there are no other online-collected fees), the online charge is
+    // genuinely ₹0: we must NOT silently substitute the legacy ₹9. A ₹0 total
+    // is handled below by creating the COD order directly (no Razorpay), which
+    // also respects Razorpay's ₹1 minimum. The admin's configured value is the
+    // single source of truth for the advance.
+    const razorpayPaise = totalRazorpayPaise;
     const razorpayRupees = razorpayPaise / 100;
 
     // The partner collects the FULL food order value at the door.
@@ -3425,7 +3441,7 @@ app.post('/api/orders/foods-cod-initiate', authenticateToken, async (req, res) =
 // Restaurant/Partner receive the COD order via the existing notifyNivaFoodsOrderPlaced.
 // Neither the Restaurant app nor the Partner app is modified.
 // ============================================================================
-app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
+app.post('/api/payment/verify-foods-cod-advance', paymentLimiter, async (req, res) => {
   try {
     const {
       razorpay_order_id,
@@ -3840,7 +3856,7 @@ app.post('/api/payment/verify-foods-cod-advance', async (req, res) => {
 
 // Create Razorpay order - SECURE VERSION
 // Frontend must send: { cartItems: [{id, productType, quantity}], couponCode? }
-app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
+app.post('/api/payment/create-order', paymentLimiter, authenticateToken, async (req, res) => {
   try {
     const {
       cartItems,
@@ -4362,6 +4378,7 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       deliveryType,
       roomDeliveryCharge: serverRoomDeliveryCharge,
       customerId,
+      collegeId: orderCollegeId,
     });
 
     if (couponResult.error) {
@@ -4396,7 +4413,13 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
       foodSubtotal,
       pricingConfig.toPrepaidOpts(chargeConfig, { waiveGst: couponWaiveGst })
     );
-    const prepaidPercentCharge = prepaidCharge.percentAmount;
+    // PROMOTIONAL WAIVER (fixed, every order): the prepaid percentage charge —
+    // historically the "GST" component — is ALWAYS ₹0, regardless of the
+    // per-college charge_config percent. This is the "GST FREE" promotion shown
+    // on the cart; it guarantees an old Admin Price Controller value can never
+    // silently reintroduce a GST charge into the Razorpay amount. The flat
+    // platform fee is a SEPARATE, preserved charge (not waived).
+    const prepaidPercentCharge = 0;
     const platformFee = prepaidCharge.platformFee;
 
     // -- Block Delivery charge: server-computed from packet count (sum of cart
@@ -4408,12 +4431,11 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
 
     // -- GST + Handling (config-driven; default OFF → 0, so no line appears
     //    until an admin enables them). A Waive GST coupon also zeroes GST. ------
-    const gstBase = chargeConfig.gst_applies_to === 'food_plus_charges'
-      ? foodSubtotal + serverRoomDeliveryCharge + blockDeliveryCharge
-      : foodSubtotal;
-    const gstAmount = couponWaiveGst
-      ? 0
-      : pricing.calculateGst(gstBase, { enabled: chargeConfig.gst_enabled, percent: chargeConfig.gst_percent });
+    // PROMOTIONAL WAIVER (fixed, every order): GST is ALWAYS ₹0 — the "GST FREE"
+    // promotion shown as "₹9 FREE" on the cart — regardless of charge_config
+    // (gst_enabled / gst_percent). A configured GST can never be reintroduced
+    // into the payable/Razorpay amount.
+    const gstAmount = 0;
     const handlingCharge = pricing.calculateHandlingCharge({
       enabled: chargeConfig.handling_enabled,
       amount: chargeConfig.handling_amount,
@@ -4654,10 +4676,10 @@ app.post('/api/payment/create-order', authenticateToken, async (req, res) => {
 /**
  * Payment verify (backup) � webhook is source of truth (lib/paymentVerifyHandler.js)
  */
-app.post('/api/payment/verify', (req, res) =>
+app.post('/api/payment/verify', paymentLimiter, (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
 );
-app.post('/api/orders/verify-payment', (req, res) =>
+app.post('/api/orders/verify-payment', paymentLimiter, (req, res) =>
   handlePaymentVerify(req, res, { razorpay, razorpayKeySecret })
 );
 
@@ -4698,7 +4720,7 @@ app.get('/api/payment/:paymentId', authenticateToken, async (req, res) => {
  * Checks Razorpay API for actual payment status and creates the order if captured.
  * ============================================================================
  */
-app.post('/api/payment/recover', authenticateToken, (req, res) =>
+app.post('/api/payment/recover', paymentLimiter, authenticateToken, (req, res) =>
   handlePaymentRecover(req, res, { razorpay })
 );
 
@@ -4792,7 +4814,7 @@ app.post('/api/admin/payments/:razorpayOrderId/retry', authenticateToken, requir
 
 // Create Order (backward-compatible fallback — primary flow now uses /api/payment/verify)
 // SECURITY: Protected - Only authenticated users can create orders
-app.post('/api/orders', authenticateToken, async (req, res) => {
+app.post('/api/orders', orderLimiter, authenticateToken, async (req, res) => {
   try {
     const { 
       customer_id, 
@@ -5160,7 +5182,8 @@ app.delete('/api/orders/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    const userRole = req.user.user_metadata?.role || req.user.app_metadata?.role;
+    // Role from app_metadata ONLY (user_metadata is user-writable → escalation).
+    const userRole = req.user.app_metadata?.role;
 
     // SECURITY LOG: Track deletion attempts (no sensitive data)
     console.log('Order deletion attempt:', {
@@ -5318,6 +5341,11 @@ function buildCouponPayload(body, { isCreate } = {}) {
   if (body.cuisineScope !== undefined) set('cuisine_scope', body.cuisineScope === 'selected' ? 'selected' : 'all');
   if (body.applicableCuisines !== undefined) set('applicable_cuisines', Array.isArray(body.applicableCuisines) ? body.applicableCuisines : []);
 
+  // College eligibility (migration 040). 'all' (default) = every college;
+  // 'selected' = only applicable_college_ids. Admin keeps ONE global coupon list.
+  if (body.collegeScope !== undefined) set('college_scope', body.collegeScope === 'selected' ? 'selected' : 'all');
+  if (body.applicableCollegeIds !== undefined) set('applicable_college_ids', Array.isArray(body.applicableCollegeIds) ? body.applicableCollegeIds : []);
+
   if (body.minOrderValue !== undefined) set('min_order_value', parseFloat(body.minOrderValue) || 0);
   if (body.maxOrderValue !== undefined) set('max_order_value', body.maxOrderValue !== '' && body.maxOrderValue != null ? parseFloat(body.maxOrderValue) : null);
 
@@ -5374,14 +5402,15 @@ app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (re
 // the create/edit multi-selects. Fetched dynamically (never hardcoded).
 app.get('/api/admin/coupons/meta', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const [restRes, menuRes] = await Promise.all([
+    const [restRes, menuRes, collegeRes] = await Promise.all([
       supabase.from('restaurants').select('id, name').eq('is_active', true).order('name', { ascending: true }),
       supabase.from('menu_items').select('category').eq('is_active', true),
+      supabase.from('colleges').select('id, name').eq('is_active', true).order('name', { ascending: true }),
     ]);
     const cuisines = [...new Set((menuRes.data || [])
       .map((m) => (m.category || '').trim())
       .filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    res.json({ success: true, restaurants: restRes.data || [], cuisines });
+    res.json({ success: true, restaurants: restRes.data || [], cuisines, colleges: collegeRes.data || [] });
   } catch (error) {
     console.error('Error fetching coupon meta:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch coupon meta' });
@@ -5592,6 +5621,17 @@ app.post('/api/coupon/validate', async (req, res) => {
       previewRoomDeliveryCharge = pricing.getNivaFoodsRoomDeliveryCharge(pricing.calculatePacketCount(priced));
     }
 
+    // Resolve the customer's college so the preview honours college-scoped
+    // coupon eligibility (matches what create-order will enforce). Backend
+    // remains the authority; a missing college just skips the preview gate.
+    let previewCollegeId = null;
+    if (customerId) {
+      try {
+        const { data: cust } = await supabase.from('customers').select('college_id').eq('id', customerId).maybeSingle();
+        previewCollegeId = cust?.college_id || null;
+      } catch { /* non-fatal */ }
+    }
+
     const result = await applyCouponServerSide(supabase, {
       couponCode,
       verifiedItems: priced,
@@ -5600,6 +5640,7 @@ app.post('/api/coupon/validate', async (req, res) => {
       roomDeliveryCharge: previewRoomDeliveryCharge,
       customerId: customerId || null,
       restaurantId: resolvedRestaurantId,
+      collegeId: previewCollegeId,
     });
 
     if (result.error) {
@@ -5714,6 +5755,9 @@ app.use('/api/admin/streaks', adminStreakRouter);
 app.use('/api/hero-banners', heroBannerRouter);
 app.use('/api/admin/hero-banners', adminHeroBannerRouter);
 
+// --- Admin Home Category Images (fixes previously-404 admin management) ------
+app.use('/api/admin/category-images', adminCategoryImagesRouter);
+
 // --- Admin Block Delivery + centralized Price Controller --------------------
 app.use('/api/admin/block-delivery', adminBlockDeliveryRouter);
 app.use('/api/admin/pricing', adminPricingRouter);
@@ -5759,7 +5803,25 @@ app.get('/api/delivery/blocks', async (req, res) => {
 
 app.get('/api/pricing/public-config', async (req, res) => {
   try {
-    const collegeId = req.query.collegeId || pricingConfig.DEFAULT_COLLEGE_ID;
+    // Resolve the college EXACTLY the way order creation does (see
+    // resolveOrderCollegeId), so the fee breakdown shown on the cart is always
+    // priced from the SAME charge_config row the Razorpay order will use.
+    // Without this, a cart whose customer college is unknown would display the
+    // DEFAULT (SRM) college's fee while create-order prices the restaurant's
+    // actual college — the exact "cart shows ₹5 but Razorpay charges ₹9" bug.
+    // Priority:
+    //   1. explicit collegeId (the customer's resolved college)
+    //   2. the restaurant's own college (matches create-order's fallback when
+    //      the customer's college is unknown)
+    //   3. DEFAULT_COLLEGE_ID (single-campus / legacy)
+    let collegeId = (req.query.collegeId && String(req.query.collegeId).trim()) || null;
+    if (!collegeId) {
+      const restaurantId = String(req.query.restaurantId || req.query.vendorId || '').trim();
+      if (restaurantId) {
+        collegeId = await pricingConfig.getCollegeIdForRestaurant(restaurantId);
+      }
+    }
+    if (!collegeId) collegeId = pricingConfig.DEFAULT_COLLEGE_ID;
     const c = await pricingConfig.loadChargeConfig(collegeId);
     // Only display-relevant fields — never expose anything sensitive.
     return res.json({

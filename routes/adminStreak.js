@@ -143,6 +143,9 @@ router.post('/', async (req, res) => {
     if (cErr) throw cErr;
 
     // 2) Create the campaign linked to the coupon.
+    //    College targeting (migration 040): collegeId '' / 'all' / null → NULL
+    //    (every college); a specific UUID → that college only.
+    const collegeId = b.collegeId && b.collegeId !== 'all' ? String(b.collegeId) : null;
     const campaignRow = {
       name: String(b.name).trim(),
       description: b.description || null,
@@ -154,6 +157,7 @@ router.post('/', async (req, res) => {
       start_date: new Date(b.startDate).toISOString(),
       end_date: new Date(b.endDate).toISOString(),
       is_active: typeof b.isActive === 'boolean' ? b.isActive : true,
+      college_id: collegeId,
     };
     const { data: campaign, error: campErr } = await supabase
       .from('streak_campaigns').insert([campaignRow]).select().single();
@@ -196,7 +200,10 @@ router.put('/:id', async (req, res) => {
     const rewardPatch = buildRewardCouponPayload(b);
     if (Object.keys(rewardPatch).length && campaign.coupon_id) {
       rewardPatch.updated_at = new Date().toISOString();
-      await supabase.from('coupons').update(rewardPatch).eq('id', campaign.coupon_id);
+      // Check the error — otherwise a failed reward-coupon update would still
+      // return success and the admin would think the discount changed when it didn't.
+      const { error: rErr } = await supabase.from('coupons').update(rewardPatch).eq('id', campaign.coupon_id);
+      if (rErr) throw rErr;
     }
 
     const patch = {};
@@ -209,6 +216,8 @@ router.put('/:id', async (req, res) => {
     if (b.startDate !== undefined) set('start_date', new Date(b.startDate).toISOString());
     if (b.endDate !== undefined) set('end_date', new Date(b.endDate).toISOString());
     if (typeof b.isActive === 'boolean') set('is_active', b.isActive);
+    // College targeting: '' / 'all' / null → NULL (every college); UUID → that college.
+    if (b.collegeId !== undefined) set('college_id', b.collegeId && b.collegeId !== 'all' ? String(b.collegeId) : null);
     patch.updated_at = new Date().toISOString();
 
     const { data: updated, error: updErr } = await supabase

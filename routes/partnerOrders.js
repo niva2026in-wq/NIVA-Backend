@@ -13,6 +13,7 @@
 const express = require('express');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole } = require('../middleware/auth');
+const customerPushService = require('../lib/customerPushService');
 
 const router = express.Router();
 
@@ -54,7 +55,7 @@ router.put(
       // Fetch the order by id
       const { data: order, error: fetchError } = await supabase
         .from('orders')
-        .select('id, status, restaurant_id, delivery_type, picked_up_at, delivered_at, qr_handover_verified')
+        .select('id, status, restaurant_id, delivery_type, picked_up_at, delivered_at, qr_handover_verified, customer_id, order_number, vendor_name')
         .eq('id', orderId)
         .single();
 
@@ -161,6 +162,18 @@ router.put(
           success: false,
           error: 'Internal Server Error',
           message: 'Failed to update order status'
+        });
+      }
+
+      // Customer push notification for status changes (fire-and-forget, non-blocking)
+      if (order.customer_id) {
+        customerPushService.notifyCustomerOrderStatus({
+          id:           orderId,
+          customer_id:  order.customer_id,
+          order_number: order.order_number,
+          vendor_name:  order.vendor_name,
+        }, targetStatus).catch((err) => {
+          console.error('[PartnerOrders] customer push failed (non-fatal):', err.message);
         });
       }
 

@@ -7,12 +7,15 @@ const {
   DEFAULT_VENDOR_ID,
   getProductFromCatalog,
 } = require('../lib/vendorCatalog');
+const { createRateLimiter } = require('../lib/rateLimiter');
 
 const LUNCH_SLOT = '12:00 PM - 2:00 PM';
 const EVENING_SLOT = '6:30 PM - 9:00 PM';
 
 function createVendorRouter({ supabase, razorpay, razorpayKeyId }) {
   const router = express.Router();
+  // Distributed IP-based limiter for the vendor login (brute-force protection).
+  const authLimiter = createRateLimiter({ bucket: 'auth', limit: 10, windowMs: 60_000 });
 
   async function getVendorSettings(vendorId) {
     const { data, error } = await supabase
@@ -33,7 +36,7 @@ function createVendorRouter({ supabase, razorpay, razorpayKeyId }) {
   }
 
   /** Vendor login — phone + password from vendors table */
-  router.post('/login', async (req, res) => {
+  router.post('/login', authLimiter, async (req, res) => {
     try {
       const { phone, password } = req.body;
       if (!phone || !password) {

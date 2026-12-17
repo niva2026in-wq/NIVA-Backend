@@ -23,6 +23,7 @@ const streakService = require('../lib/streakService');
 const deliveryOtpService = require('../lib/deliveryOtpService');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
+const customerPushService = require('../lib/customerPushService');
 const { sanitizeSearchTerm, buildOrderSearchOrFilter } = require('../lib/orderSearch');
 
 // FCM — used to send stop-siren messages to other partners when an order is claimed
@@ -927,6 +928,18 @@ router.put(
         console.error('[PARTNER] Status email failed for order', orderId + ':', e.message);
       });
 
+      // Customer push notification + in-app notification (fire-and-forget)
+      if (order.customer_id) {
+        customerPushService.notifyCustomerOrderStatus({
+          id:           orderId,
+          customer_id:  order.customer_id,
+          order_number: order.order_number,
+          vendor_name:  order.vendor_name,
+        }, targetStatus).catch((err) => {
+          console.error('[PARTNER] customer push failed (non-fatal):', err.message);
+        });
+      }
+
       // NIVA Streak: a delivered order may complete the customer's streak and
       // unlock a reward. Fire-and-forget; must never block the status update.
       if (targetStatus === 'delivered' && order.customer_id) {
@@ -1038,6 +1051,19 @@ router.post(
         ).catch((e) => {
           console.error('[PARTNER] OTP delivered email failed for order', order.id + ':', e.message);
         });
+
+        // Customer push for OTP-confirmed delivery (fire-and-forget)
+        const deliveredCustomerId = delivered.customer_id ?? order.customer_id;
+        if (deliveredCustomerId) {
+          customerPushService.notifyCustomerOrderStatus({
+            id:           order.id,
+            customer_id:  deliveredCustomerId,
+            order_number: delivered.order_number || order.order_number,
+            vendor_name:  order.vendor_name,
+          }, 'delivered').catch((err) => {
+            console.error('[PARTNER] OTP delivered customer push failed (non-fatal):', err.message);
+          });
+        }
 
         const customerId = delivered.customer_id ?? order.customer_id;
         if (customerId) {
@@ -1374,6 +1400,18 @@ router.post(
         console.error('[PARTNER] QR scan status email failed for order', orderId + ':', e.message);
       });
 
+      // Customer push for QR handover → out_for_delivery (fire-and-forget)
+      if (order.customer_id) {
+        customerPushService.notifyCustomerOrderStatus({
+          id:           orderId,
+          customer_id:  order.customer_id,
+          order_number: order.order_number,
+          vendor_name:  order.vendor_name,
+        }, 'out_for_delivery').catch((err) => {
+          console.error('[PARTNER] QR scan customer push failed (non-fatal):', err.message);
+        });
+      }
+
       return res.status(200).json({
         success: true,
         message: 'QR verified. Order is now out for delivery.',
@@ -1557,6 +1595,18 @@ router.post(
       ).catch(e => {
         console.error('[PARTNER] QR scan status email failed for order', order.id + ':', e.message);
       });
+
+      // Customer push for global QR scan → out_for_delivery (fire-and-forget)
+      if (order.customer_id) {
+        customerPushService.notifyCustomerOrderStatus({
+          id:           order.id,
+          customer_id:  order.customer_id,
+          order_number: order.order_number,
+          vendor_name:  order.vendor_name,
+        }, 'out_for_delivery').catch((err) => {
+          console.error('[PARTNER] Global QR scan customer push failed (non-fatal):', err.message);
+        });
+      }
 
       return res.status(200).json({
         success: true,

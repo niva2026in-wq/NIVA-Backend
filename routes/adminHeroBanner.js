@@ -31,6 +31,12 @@ function buildBannerPayload(b, { isCreate }) {
   if (typeof b.isActive === 'boolean') set('is_active', b.isActive);
   if (b.startDate !== undefined) set('start_date', b.startDate || null);
   if (b.endDate !== undefined) set('end_date', b.endDate || null);
+  // College targeting (migration 040): collegeId '' / 'all' / null → NULL (all
+  // colleges); a specific UUID → that college only.
+  if (b.collegeId !== undefined) {
+    const cid = b.collegeId && b.collegeId !== 'all' ? String(b.collegeId) : null;
+    set('college_id', cid);
+  }
   if (isCreate && payload.is_active === undefined) payload.is_active = true;
   if (isCreate && payload.display_order === undefined) payload.display_order = 0;
   return payload;
@@ -117,11 +123,16 @@ router.put('/reorder/bulk', async (req, res) => {
     if (!Array.isArray(order)) {
       return res.status(400).json({ success: false, message: 'order must be an array of { id, displayOrder }.' });
     }
-    await Promise.all(order.map(({ id, displayOrder }) =>
+    // Check EVERY update's result — supabase-js resolves (does not reject) on a
+    // query error, so an unchecked Promise.all would report success even when
+    // some/all reorders failed.
+    const results = await Promise.all(order.map(({ id, displayOrder }) =>
       supabase.from('hero_banners')
         .update({ display_order: parseInt(displayOrder, 10) || 0, updated_at: new Date().toISOString() })
         .eq('id', id)
     ));
+    const failed = results.find((r) => r && r.error);
+    if (failed) throw failed.error;
     return res.json({ success: true });
   } catch (err) {
     console.error('[ADMIN-HERO] PUT /reorder error:', err.message);

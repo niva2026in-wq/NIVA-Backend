@@ -9,18 +9,22 @@
  * Recognized roles: admin, partner, customer, restaurant_owner
  *
  * JWT Verification Strategy:
- *   1. If SUPABASE_JWT_SECRET is set → verify signature locally (fastest, no network)
- *   2. Otherwise → decode JWT locally without signature check (still validates expiry + claims)
+ *   1. If SUPABASE_JWT_SECRET is set → verify HS256 signature + expiry locally.
+ *   2. Otherwise → FAIL CLOSED on the deployed backend (Vercel); only local dev
+ *      falls back to decode-only (with a loud warning) so the dev workflow is
+ *      not blocked.
  *
- * The local-decode fallback is safe because:
- *   - Tokens arrive over HTTPS (TLS already authenticates the channel)
- *   - All database calls use the service-role key (bypasses RLS)
- *   - Token expiry (exp) is always checked
- *   - Role claims come from user_metadata set by our own admin tools
+ * Accepting an unverified token is NOT safe: TLS authenticates the channel, not
+ * the bearer token the client chose to send. Without signature verification an
+ * attacker can forge any JWT (arbitrary `sub` + `role`), bypassing auth and
+ * every ownership/role check. Authorization roles are therefore read from
+ * app_metadata only (service-role-set), never user_metadata (user-writable).
  *
- * To enable full signature verification, add to .env:
+ * REQUIRED in production — add to the backend environment:
  *   SUPABASE_JWT_SECRET=<your-project-jwt-secret>
- * (Found in: Supabase Dashboard → Settings → API → JWT Secret)
+ * (Found in: Supabase Dashboard → Settings → API → JWT Secret. If your project
+ *  uses the newer asymmetric signing keys, use the legacy/shared JWT secret or
+ *  switch this to JWKS-based verification.)
  */
 
 const jwt = require('jsonwebtoken');
@@ -43,7 +47,28 @@ function decodeSupabaseJwt(token) {
       // Full verification — signature + expiry
       payload = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
     } else {
-      // Decode only — still checks expiry via the exp claim
+      // SECURITY: no signature secret configured. Decoding a bearer token
+      // without verifying its signature lets an attacker forge any JWT
+      // (arbitrary `sub` + `role`), which is a complete auth/authorization
+      // bypass. TLS does NOT protect against this — it authenticates the
+      // channel, not the token the client chose to send.
+      //
+      // FAIL CLOSED on the deployed backend (Vercel): refuse every token until
+      // SUPABASE_JWT_SECRET is set. Local dev (no VERCEL env) may fall back to
+      // decode-only so the dev workflow is not blocked, but logs a loud warning.
+      if (process.env.VERCEL) {
+        return {
+          user: null,
+          error: new Error('SUPABASE_JWT_SECRET is not configured — refusing to accept an unverified token'),
+        };
+      }
+      if (!decodeSupabaseJwt._warned) {
+        decodeSupabaseJwt._warned = true;
+        console.warn(
+          '[auth] SUPABASE_JWT_SECRET is NOT set — JWTs are decoded WITHOUT signature verification. ' +
+          'This is insecure and only tolerated in local dev. Set SUPABASE_JWT_SECRET before deploying.'
+        );
+      }
       payload = jwt.decode(token, { complete: false });
       if (!payload) return { user: null, error: new Error('Malformed JWT') };
 
@@ -109,8 +134,12 @@ const authenticateToken = async (req, res, next) => {
     // Attach verified user to request object
     req.user = user;
 
-    // Extract role from metadata (user_metadata takes precedence, fallback to app_metadata)
-    req.userRole = user.user_metadata?.role || user.app_metadata?.role || null;
+    // SECURITY: authorization role comes from app_metadata ONLY. user_metadata
+    // (raw_user_meta_data) is writable by the user themselves via
+    // supabase.auth.updateUser({ data: { role: 'admin' } }), so trusting it for
+    // authorization is a privilege-escalation path. app_metadata can only be
+    // set by the service role (our admin tools), so it is the safe source.
+    req.userRole = user.app_metadata?.role || null;
 
     next();
   } catch (error) {
@@ -278,5 +307,7 @@ const extractRestaurantId = async (req, res, next) => {
 module.exports = {
   authenticateToken,
   requireRole,
-  extractRestaurantId
+  extractRestaurantId,
+  // Exported for unit testing + the verify-jwt-secret script. Not used elsewhere.
+  decodeSupabaseJwt,
 };

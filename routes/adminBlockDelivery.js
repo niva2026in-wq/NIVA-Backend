@@ -217,4 +217,73 @@ router.delete('/:id', async (req, res) => {
   }
 });
 
+// ─── Room Delivery toggle (per-college) ──────────────────────────────────────
+// GET  /room-delivery?collegeId=  — current room_delivery_enabled status
+// PATCH /:collegeId/room-delivery — toggle or explicitly set room_delivery_enabled
+
+router.get('/room-delivery', async (req, res) => {
+  try {
+    const collegeId = req.query.collegeId || DEFAULT_COLLEGE_ID;
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('charge_config')
+      .select('college_id, room_delivery_enabled')
+      .eq('college_id', collegeId)
+      .maybeSingle();
+    if (error) throw error;
+    // Default true when the column hasn't been migrated yet
+    const enabled = data ? data.room_delivery_enabled !== false : true;
+    return res.json({ success: true, collegeId, room_delivery_enabled: enabled });
+  } catch (e) {
+    console.error('[ADMIN-BLOCK] GET /room-delivery:', e.message);
+    return res.status(500).json({ success: false, message: 'Failed to load room delivery status' });
+  }
+});
+
+router.patch('/:collegeId/room-delivery', async (req, res) => {
+  try {
+    const { collegeId } = req.params;
+    if (!collegeId) return res.status(400).json({ success: false, message: 'collegeId is required' });
+
+    const { enabled, reason } = req.body;
+    // If `enabled` is explicitly provided use it; otherwise TOGGLE the current state.
+    const supabase = getSupabase();
+    let nextEnabled;
+    if (typeof enabled === 'boolean') {
+      nextEnabled = enabled;
+    } else {
+      const { data: existing } = await supabase
+        .from('charge_config')
+        .select('room_delivery_enabled')
+        .eq('college_id', collegeId)
+        .maybeSingle();
+      nextEnabled = existing ? !(existing.room_delivery_enabled !== false) : false;
+    }
+
+    // Upsert so it works even if the charge_config row predates migration 040.
+    const { error } = await supabase
+      .from('charge_config')
+      .upsert({ college_id: collegeId, room_delivery_enabled: nextEnabled, updated_at: new Date().toISOString() }, { onConflict: 'college_id' });
+    if (error) throw error;
+
+    invalidateCache();
+    await logPricingChange(supabase, {
+      adminId: req.user?.id,
+      adminEmail: req.user?.email,
+      collegeId,
+      entity: 'room_delivery',
+      field: 'room_delivery_enabled',
+      operation: nextEnabled ? 'enable' : 'disable',
+      previousValue: String(!nextEnabled),
+      newValue: String(nextEnabled),
+      reason: reason || null,
+    });
+
+    return res.json({ success: true, college_id: collegeId, room_delivery_enabled: nextEnabled });
+  } catch (e) {
+    console.error('[ADMIN-BLOCK] PATCH /:collegeId/room-delivery:', e.message);
+    return res.status(500).json({ success: false, message: 'Failed to update room delivery status' });
+  }
+});
+
 module.exports = router;

@@ -9,10 +9,15 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { sendStatusUpdateEmail } = require('../lib/emailService');
+const customerPushService = require('../lib/customerPushService');
 const { getSupabase } = require('../lib/supabase');
 const { authenticateToken, requireRole, extractRestaurantId } = require('../middleware/auth');
 const { sanitizeMenuItemForRestaurantOwner, sanitizeOrderForRestaurantOwner } = require('../lib/orderSerializer');
 const { checkLoginRateLimit, recordFailedAttempt, resetAttempts } = require('../lib/loginRateLimiter');
+const { createRateLimiter } = require('../lib/rateLimiter');
+// Distributed IP-based limiter (Upstash when configured) — complements the
+// per-phone brute-force lock above with cross-instance protection.
+const authLimiter = createRateLimiter({ bucket: 'auth', limit: 10, windowMs: 60_000 });
 const { notifyRestaurantOrderAccepted, notifyRestaurantOrderPrepared, notifyArrivedAtCampus } = require('../lib/notificationService');
 const fcmService = require('../lib/fcmService');
 const streakService = require('../lib/streakService');
@@ -111,6 +116,44 @@ router.get('/restaurants/active', async (req, res) => {
     } else {
       list = list.map((r) => ({ ...r, college_open: true }));
     }
+
+    // ── Smart ranking ─────────────────────────────────────────────────────
+    // Restaurants are ranked by a Bayesian-weighted quality score so customers
+    // always see the best-performing, open restaurants first without random order.
+    //
+    // Formula:
+    //   bayesian = (rating * n + GLOBAL_MEAN * PRIOR_N) / (n + PRIOR_N)
+    //   rank     = OPEN_BOOST (if open) + bayesian * 10
+    //
+    // Constants:
+    //   GLOBAL_MEAN = 4.0  — conservative campus average (prior knowledge)
+    //   PRIOR_N     = 5    — equivalent "phantom" reviews at the global mean
+    //   OPEN_BOOST  = 1000 — ensures ANY open restaurant outranks ALL closed ones
+    //
+    // This prevents:
+    //   • A new restaurant (0 reviews) jumping to position 1 with 0.0/5 Bayesian score.
+    //   • A poorly rated restaurant outranking a well-rated one merely because it
+    //     has slightly more reviews.
+    //   • A closed restaurant appearing above an open one regardless of its rating.
+    const GLOBAL_MEAN = 4.0;
+    const PRIOR_N = 5;
+    const OPEN_BOOST = 1000;
+
+    list = list.map((r) => {
+      const rating = Number(r.rating) || 0;
+      const n = Number(r.rating_count) || 0;
+      const bayesian = (rating * n + GLOBAL_MEAN * PRIOR_N) / (n + PRIOR_N);
+      const isOpen =
+        r.restaurant_available !== false &&
+        r.college_open !== false;
+      const rank = (isOpen ? OPEN_BOOST : 0) + bayesian * 10;
+      return { ...r, _rank: rank };
+    });
+
+    list.sort((a, b) => b._rank - a._rank);
+
+    // Strip internal ranking field before sending to client.
+    list = list.map(({ _rank, ...rest }) => rest);
 
     return res.status(200).json({
       success: true,
@@ -239,6 +282,248 @@ router.get('/restaurants/menu-feed', async (req, res) => {
 });
 
 /**
+ * GET /restaurants/search?q=&collegeId=&type=all|restaurants|items
+ * PUBLIC. College-aware search endpoint.
+ *
+ * Filters:
+ *   Restaurants — must be allocated to the college (is_active allocation), globally
+ *   is_active, restaurant_available=true, and college_open=true.
+ *   Items — parent restaurant must pass the restaurant filters above; item must be
+ *   is_active=true and effective in_stock=true (college overrides respected).
+ *
+ * Returns correct college-specific prices for items.
+ */
+router.get('/restaurants/search', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const q = String(req.query.q || '').trim();
+    const collegeId = req.query.collegeId ? String(req.query.collegeId).trim() : null;
+    const type = String(req.query.type || 'all'); // all | restaurants | items
+
+    // Live autocomplete: a single character is enough to start suggesting
+    // (e.g. "B" → Biryani). Only a genuinely empty query returns nothing.
+    if (!q) {
+      return res.json({ success: true, restaurants: [], items: [] });
+    }
+
+    // Escape ILIKE wildcards in the search term.
+    const safe = q.replace(/[%_\\]/g, '\\$&');
+
+    // ── College allocation ────────────────────────────────────────────────
+    let allowedIds = null;
+    if (collegeId) {
+      allowedIds = await collegeAllocation.getRestaurantIdsForCollege(supabase, collegeId);
+      if (allowedIds.size === 0) {
+        return res.json({ success: true, restaurants: [], items: [] });
+      }
+    }
+
+    // Per-college owner Open/Closed flag for each restaurant.
+    const openMap = collegeId
+      ? await collegeAllocation.getOpenStatusMapForCollege(supabase, collegeId)
+      : new Map();
+    const isCollegeOpen = (rid) =>
+      collegeId ? (openMap.has(rid) ? openMap.get(rid) !== false : true) : true;
+
+    const results = { restaurants: [], items: [] };
+
+    // ── Restaurant search ─────────────────────────────────────────────────
+    if (type === 'all' || type === 'restaurants') {
+      let restQ = supabase
+        .from('restaurants')
+        .select('id, name, cuisine, location, badge_url, image_url, rating, rating_count, delivery_time_min, delivery_time_max, restaurant_available, is_active')
+        .eq('is_active', true)
+        .eq('restaurant_available', true) // globally open
+        .or(`name.ilike.%${safe}%,cuisine.ilike.%${safe}%`)
+        .limit(20);
+      if (allowedIds) restQ = restQ.in('id', [...allowedIds]);
+
+      const { data: rests, error: restErr } = await restQ;
+      if (restErr) throw restErr;
+
+      results.restaurants = (rests || [])
+        .map((r) => ({ ...r, college_open: isCollegeOpen(r.id) }))
+        .filter((r) => r.college_open); // hide college-closed restaurants
+    }
+
+    // ── Item search ───────────────────────────────────────────────────────
+    if (type === 'all' || type === 'items') {
+      // Build the set of open+allocated restaurant IDs for item filtering.
+      const openRestIds = allowedIds
+        ? [...allowedIds].filter((id) => isCollegeOpen(id))
+        : null;
+
+      // If college was provided but no open restaurants exist, skip item search.
+      if (collegeId && openRestIds && openRestIds.length === 0) {
+        // results.items stays []
+      } else {
+        let itemQ = supabase
+          .from('menu_items')
+          .select('id, name, description, category, image_url, is_veg, in_stock, is_active, price, restaurant_id, restaurants!inner(id, name, is_active, restaurant_available, badge_url, image_url, delivery_time_min, delivery_time_max)')
+          .eq('is_active', true)
+          .eq('restaurants.is_active', true)
+          .eq('restaurants.restaurant_available', true)
+          .or(`name.ilike.%${safe}%,category.ilike.%${safe}%,description.ilike.%${safe}%`)
+          .limit(60);
+
+        if (openRestIds) {
+          itemQ = itemQ.in('restaurant_id', openRestIds);
+        }
+
+        const { data: items, error: itemsErr } = await itemQ;
+        if (itemsErr) throw itemsErr;
+
+        const itemRows = items || [];
+
+        // Apply college-specific price / availability overrides in one batch.
+        const overrides = collegeId
+          ? await collegeMenu.getOverridesMap(supabase, itemRows.map((i) => i.id), collegeId)
+          : new Map();
+
+        results.items = itemRows
+          .map((it) => {
+            const ov = overrides.get(it.id);
+            const price = collegeMenu.effectivePrice(it.price, ov);
+            const inStock = collegeMenu.effectiveAvailable(it.in_stock, ov);
+            if (!inStock) return null; // hide college-specific out-of-stock items
+            const r = it.restaurants || null;
+            return {
+              id: it.id,
+              name: it.name,
+              description: it.description,
+              category: it.category,
+              image_url: it.image_url,
+              is_veg: it.is_veg,
+              in_stock: inStock,
+              price,
+              restaurant_id: it.restaurant_id,
+              restaurants: r
+                ? {
+                    id: r.id,
+                    name: r.name,
+                    badge_url: r.badge_url,
+                    image_url: r.image_url,
+                    delivery_time_min: r.delivery_time_min,
+                    delivery_time_max: r.delivery_time_max,
+                  }
+                : null,
+            };
+          })
+          .filter(Boolean);
+      }
+    }
+
+    return res.json({ success: true, ...results });
+  } catch (err) {
+    console.error('[RestaurantPortal] GET /restaurants/search error:', err.message);
+    return res.status(500).json({ success: false, message: 'Search failed' });
+  }
+});
+
+/**
+ * GET /restaurants/category-items?category=&collegeId=
+ * PUBLIC. All available items for a specific category, college-aware.
+ *
+ * Used by the customer app's dedicated category results screen.
+ * Same availability rules as the search endpoint.
+ */
+router.get('/restaurants/category-items', async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const category = String(req.query.category || '').trim();
+    const collegeId = req.query.collegeId ? String(req.query.collegeId).trim() : null;
+
+    if (!category) {
+      return res.json({ success: true, items: [] });
+    }
+
+    // College allocation
+    let allowedIds = null;
+    if (collegeId) {
+      allowedIds = await collegeAllocation.getRestaurantIdsForCollege(supabase, collegeId);
+      if (allowedIds.size === 0) return res.json({ success: true, items: [] });
+    }
+
+    // Per-college open status
+    const openMap = collegeId
+      ? await collegeAllocation.getOpenStatusMapForCollege(supabase, collegeId)
+      : new Map();
+    const isCollegeOpen = (rid) =>
+      collegeId ? (openMap.has(rid) ? openMap.get(rid) !== false : true) : true;
+
+    const openRestIds = allowedIds
+      ? [...allowedIds].filter((id) => isCollegeOpen(id))
+      : null;
+
+    if (collegeId && openRestIds && openRestIds.length === 0) {
+      return res.json({ success: true, items: [] });
+    }
+
+    // Case-insensitive category match
+    let itemQ = supabase
+      .from('menu_items')
+      .select('id, name, description, category, image_url, is_veg, in_stock, is_active, price, restaurant_id, restaurants!inner(id, name, is_active, restaurant_available, badge_url, image_url, delivery_time_min, delivery_time_max, rating, rating_count, college_open:restaurant_available)')
+      .eq('is_active', true)
+      .eq('restaurants.is_active', true)
+      .eq('restaurants.restaurant_available', true)
+      .ilike('category', category)
+      .order('name', { ascending: true })
+      .limit(200);
+
+    if (openRestIds) {
+      itemQ = itemQ.in('restaurant_id', openRestIds);
+    }
+
+    const { data: items, error: itemsErr } = await itemQ;
+    if (itemsErr) throw itemsErr;
+
+    const itemRows = items || [];
+    const overrides = collegeId
+      ? await collegeMenu.getOverridesMap(supabase, itemRows.map((i) => i.id), collegeId)
+      : new Map();
+
+    const feed = itemRows
+      .map((it) => {
+        const ov = overrides.get(it.id);
+        const price = collegeMenu.effectivePrice(it.price, ov);
+        const inStock = collegeMenu.effectiveAvailable(it.in_stock, ov);
+        if (!inStock) return null;
+        const r = it.restaurants || null;
+        return {
+          id: it.id,
+          name: it.name,
+          description: it.description,
+          category: it.category,
+          image_url: it.image_url,
+          is_veg: it.is_veg,
+          in_stock: inStock,
+          price,
+          restaurant_id: it.restaurant_id,
+          college_open: r ? isCollegeOpen(it.restaurant_id) : false,
+          restaurants: r
+            ? {
+                id: r.id,
+                name: r.name,
+                badge_url: r.badge_url,
+                image_url: r.image_url,
+                delivery_time_min: r.delivery_time_min,
+                delivery_time_max: r.delivery_time_max,
+                rating: r.rating,
+                rating_count: r.rating_count,
+              }
+            : null,
+        };
+      })
+      .filter(Boolean);
+
+    return res.json({ success: true, items: feed });
+  } catch (err) {
+    console.error('[RestaurantPortal] GET /restaurants/category-items error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to fetch category items' });
+  }
+});
+
+/**
  * POST /login
  * Public endpoint — rate-limited per owner_phone.
  * Authenticates restaurant owner via restaurant selection, phone, and password.
@@ -250,7 +535,7 @@ router.get('/restaurants/menu-feed', async (req, res) => {
  *
  * Validates: Requirements 3.3, 3.4, 3.5, 3.8, 3.9, 12.3, 12.4
  */
-router.post('/login', async (req, res) => {
+router.post('/login', authLimiter, async (req, res) => {
   try {
     const { restaurantId, phone, password } = req.body;
 
@@ -2050,6 +2335,19 @@ router.put(
         console.error('[RestaurantPortal] Status email failed for order', orderId + ':', e.message);
       });
 
+      // Customer push notification + in-app notification (fire-and-forget, non-blocking)
+      if (updatedOrder.customer_id) {
+        const orderForNotify = {
+          ...order,
+          id:            orderId,
+          customer_id:   updatedOrder.customer_id,
+          order_number:  updatedOrder.order_number || order.order_number,
+        };
+        customerPushService.notifyCustomerOrderStatus(orderForNotify, targetStatus).catch((err) => {
+          console.error('[RestaurantPortal] customer push failed (non-fatal):', err.message);
+        });
+      }
+
       // Targeted notification system — sends to correct restaurant/partner recipients
       const fullOrder = { ...order, id: orderId, order_number: updatedOrder.order_number || order.order_number };
       if (targetStatus === 'taken') {
@@ -2431,6 +2729,17 @@ router.post(
         ).catch((e) => {
           console.error('[RestaurantPortal] OTP status email failed for order', out.id + ':', e.message);
         });
+
+        // Customer push for OTP delivery status (fire-and-forget)
+        if (out.customer_id) {
+          customerPushService.notifyCustomerOrderStatus({
+            id:           out.id,
+            customer_id:  out.customer_id,
+            order_number: out.order_number,
+          }, result.targetStatus).catch((err) => {
+            console.error('[RestaurantPortal] OTP customer push failed (non-fatal):', err.message);
+          });
+        }
 
         // Streak progress is a delivered-order side effect ONLY — Room/Block
         // orders moved to out_for_delivery here are NOT delivered yet (the

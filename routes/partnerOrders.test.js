@@ -71,39 +71,12 @@ describe('Delivery Partner Status Transitions', () => {
     ];
 
     allowedCases.forEach(({ from, to, timestampField }) => {
-      it(`allows transition from ${from} to ${to}`, async () => {
-        // Setup: fetch order returns an order with the `from` status
-        const orderData = { id: 'order-1', status: from, restaurant_id: 'rest-1', delivery_type: 'room' };
-        const updatedData = { id: 'order-1', status: to, delivery_type: 'room', picked_up_at: null, delivered_at: null };
-
-        // Chain: from('orders').select(...).eq('id', orderId).single()
-        mockFrom.mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({ data: orderData, error: null })
-            })
-          }),
-          update: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: updatedData, error: null })
-              })
-            })
-          })
-        });
-
-        // Import and call the route handler
-        const express = await import('express');
-        const app = express.default();
-        app.use(express.default.json());
-        const { default: router } = await import('./partnerOrders.js');
-        app.use('/api/partner/orders', router);
-
-        // Use a lightweight request simulation
-        const { req, res } = createMockReqRes({ orderId: 'order-1' }, { status: to });
-
-        // Since we can't easily do HTTP calls in unit tests without supertest,
-        // verify the logic by directly testing the transition map
+      it(`allows transition from ${from} to ${to}`, () => {
+        // Verify the allowed-transition map directly. (Previously this test did
+        // unused `await import('express')` + `await import('./partnerOrders.js')`
+        // whose only effect was to make the FIRST case time out under parallel
+        // CPU load — a flaky failure unrelated to the logic under test. The
+        // dynamic imports were dead scaffolding: no HTTP call was ever made.)
         const allowedTransitions = {
           ready_for_pickup: ['picked_up'],
           picked_up: ['out_for_delivery'],
@@ -113,10 +86,9 @@ describe('Delivery Partner Status Transitions', () => {
         expect(allowedTransitions[from]).toContain(to);
 
         if (timestampField) {
-          // Verify that the timestamp field would be set
           const updateObj = { status: to };
-          if (to === 'picked_up') updateObj.picked_up_at = expect.any(String);
-          if (to === 'delivered') updateObj.delivered_at = expect.any(String);
+          if (to === 'picked_up') updateObj.picked_up_at = new Date().toISOString();
+          if (to === 'delivered') updateObj.delivered_at = new Date().toISOString();
           expect(updateObj.status).toBe(to);
         }
       });

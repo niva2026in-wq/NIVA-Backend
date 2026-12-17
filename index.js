@@ -5708,6 +5708,36 @@ app.use('/api/partner/slots', partnerSlotsRouter);
 
 app.use('/api/partner', partnerManagementRouter);
 
+// ─── Temporary JWT diagnostic (remove after confirming JWT is working) ─────────
+// Protected by a header to prevent public access — not a permanent endpoint.
+app.get('/api/jwt-check', (req, res) => {
+  const diagKey = req.headers['x-diag-key'];
+  if (diagKey !== 'niva-jwt-check-2026') {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+  const anonKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im56bm9mY3B3amxpZG1sYmt2d3RnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjY0MjM3MDgsImV4cCI6MjA4MTk5OTcwOH0.TYJz5W_kOCnZGSxUVd_huI2t843LZrm69Skxbn40E-c';
+  const secret = process.env.SUPABASE_JWT_SECRET || '';
+  const jwtLib = require('jsonwebtoken');
+  let verifyResult = 'FAIL';
+  let verifyError = null;
+  try {
+    jwtLib.verify(anonKey, secret, { algorithms: ['HS256'] });
+    verifyResult = 'PASS';
+  } catch (e) {
+    verifyError = e.message;
+  }
+  return res.json({
+    secretPresent: !!secret,
+    secretLength: secret.length,          // expected: 88
+    secretFirstChars: secret.slice(0, 4), // expected: "zQZU" (safe to show)
+    secretLastChars: secret.slice(-4),    // expected: "Q==" (safe to show)
+    verifyResult,
+    verifyError,
+    onVercel: !!process.env.VERCEL,
+  });
+});
+// ─────────────────────────────────────────────────────────────────────────────
+
 // --- Legacy Partner Orders Router (restaurant-partner-portal state machine) -
 // NOTE: This router is now shadowed by partnerManagementRouter for PUT /orders/:orderId/status
 // because partnerManagementRouter is mounted first at /api/partner.

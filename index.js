@@ -39,6 +39,7 @@ const streakRouter = require('./routes/streak');
 const adminStreakRouter = require('./routes/adminStreak');
 const heroBannerRouter = require('./routes/heroBanner');
 const adminHeroBannerRouter = require('./routes/adminHeroBanner');
+const adminNotificationsRouter = require('./routes/adminNotifications');
 const adminCategoryImagesRouter = require('./routes/adminCategoryImages');
 const adminBlockDeliveryRouter = require('./routes/adminBlockDelivery');
 const adminPricingRouter = require('./routes/adminPricing');
@@ -5754,6 +5755,9 @@ app.use('/api/admin/streaks', adminStreakRouter);
 // --- Hero Banner Routers (public customer read + admin management) -----------
 app.use('/api/hero-banners', heroBannerRouter);
 app.use('/api/admin/hero-banners', adminHeroBannerRouter);
+
+// --- Admin Notifications (broadcast push to colleges) -----------------------
+app.use('/api/admin/notifications', adminNotificationsRouter);
 
 // --- Admin Home Category Images (fixes previously-404 admin management) ------
 app.use('/api/admin/category-images', adminCategoryImagesRouter);

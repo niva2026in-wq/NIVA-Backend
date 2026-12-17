@@ -2088,7 +2088,10 @@ app.get('/api/admin/stats', authenticateToken, requireRole('admin'), async (req,
     const { data: orders } = await supabase.from('orders').select('*');
     const { data: customers } = await supabase.from('customers').select('*');
     
-    const totalRevenue = orders.reduce((sum, order) => sum + (order.amount || 0), 0);
+    // Orders store the paid amount in `total_amount` (there is no `amount`
+    // column). Summing the non-existent `order.amount` made admin revenue
+    // always read 0. Use total_amount, tolerating string/null values.
+    const totalRevenue = orders.reduce((sum, order) => sum + (Number(order.total_amount) || 0), 0);
     
     res.json({
       success: true,

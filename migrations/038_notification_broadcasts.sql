@@ -5,7 +5,8 @@
 -- and extends customer_notifications with a broadcast_id column so that:
 --   • Each broadcast attempt is tracked with delivery statistics.
 --   • Customers receive exactly one in-app notification per broadcast.
---   • A second admin submission with the same idempotency_key is a no-op.
+--   • A second admin submission with the same idempotency_key is
+ a no-op.
 --
 -- Architecture:
 --   notification_broadcasts  → one row per admin broadcast campaign

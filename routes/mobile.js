@@ -208,12 +208,11 @@ router.post('/register-customer-token', authenticateToken, async (req, res) => {
       return res.status(400).json({ success: false, error: 'token is required' });
     }
 
-    // Reject FCM-style tokens — this endpoint is for Expo Push tokens only
-    if (!token.startsWith('ExponentPushToken[') && !token.startsWith('ExpoPushToken[')) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid token format. Expected ExponentPushToken[...]',
-      });
+    // Accept both FCM registration tokens (native, used for direct FCM V1 delivery)
+    // and legacy Expo push tokens (ExponentPushToken[...]) for backwards compat.
+    // FCM tokens are long opaque strings; Expo tokens start with ExponentPushToken.
+    if (token.trim().length < 10) {
+      return res.status(400).json({ success: false, error: 'Invalid token' });
     }
 
     const supabase = getSupabase();

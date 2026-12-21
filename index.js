@@ -78,28 +78,16 @@ const authLimiter    = createRateLimiter({ bucket: 'auth',    limit: 10, windowM
 
 console.log(`[rateLimit] mode: ${upstashEnabled ? 'Upstash (distributed)' : 'in-memory (per-instance fallback)'}`);
 
-// CORS Configuration for Production - Updated to support multiple ports
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:3002',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'https://niva-frontend.vercel.app',
-  'https://niva2026.in',
-  'https://www.niva2026.in'
-];
+// CORS Configuration — allowed origins are defined in lib/corsOrigins.js so
+// they can be shared between the runtime middleware and the test suite.
+const { allowedOrigins, isOriginAllowed } = require('./lib/corsOrigins');
 
 const corsOptions = {
   origin: function (origin, callback) {
-    // Allow requests with no origin (like mobile apps or curl requests)
-    if (!origin) return callback(null, true);
-    
-    // Check if origin is in allowed list or is a Vercel preview deployment
-    if (allowedOrigins.includes(origin) || /\.vercel\.app$/.test(origin)) {
+    if (isOriginAllowed(origin)) {
       callback(null, true);
     } else {
-      console.warn('CORS blocked origin:', origin);
+      console.warn('[CORS] Blocked origin:', origin);
       callback(new Error('Not allowed by CORS'));
     }
   },
@@ -6013,6 +6001,49 @@ app.use('/api/*', (req, res) => {
     success: false, 
     error: 'API endpoint not found',
     path: req.originalUrl 
+  });
+});
+
+// ─── Global error handler ────────────────────────────────────────────────────
+// MUST be registered after all routes and the 404 handler (Express identifies
+// error-handling middleware by its 4-parameter signature).
+//
+// Why this matters for CORS:
+//   When cors() rejects an origin it calls next(err) instead of setting headers
+//   and responding. Without a handler here, Express's built-in fallback sends a
+//   plain-text 500 with NO Access-Control-Allow-Origin header — the browser then
+//   reports both a CORS error and a 500, which looks like two separate problems.
+//
+// This handler:
+//   1. Re-applies CORS Allow headers for the requesting origin (so the browser
+//      can read the error body regardless of which allowed origin triggered it).
+//   2. Returns 403 for CORS rejections instead of 500.
+//   3. Returns structured JSON for all other unexpected errors.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const origin = req.headers.origin;
+
+  // Re-apply CORS headers so the browser can always read the error body.
+  if (origin && isOriginAllowed(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
+
+  if (err && err.message === 'Not allowed by CORS') {
+    console.warn('[CORS] Rejected origin:', origin || '(no origin header)');
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden',
+      message: 'Cross-origin request blocked',
+    });
+  }
+
+  console.error('[GLOBAL ERROR]', req.method, req.originalUrl, err && err.message);
+  return res.status((err && err.status) || 500).json({
+    success: false,
+    error: 'Internal Server Error',
+    message: 'An unexpected error occurred',
   });
 });
 

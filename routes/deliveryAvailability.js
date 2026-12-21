@@ -12,6 +12,71 @@ const { authenticateToken, requireRole, extractRestaurantId } = require('../midd
 
 const router = express.Router();
 
+// ─── GET /partner-availability ──────────────────────────────────────────────
+/**
+ * Public endpoint — unified partner-availability check used by the customer app.
+ *
+ * Query params:
+ *   deliveryType: 'block' | 'room'  (required)
+ *   hostelType:   'boys' | 'girls'  (required when deliveryType='room')
+ *
+ * Business rules:
+ *   Block delivery: any active+online partner qualifies (no gender restriction).
+ *   Room delivery:  partner gender must match the hostel (boys→male, girls→female).
+ *
+ * Returns: { success: true, available: boolean, message?: string }
+ */
+router.get('/partner-availability', async (req, res) => {
+  try {
+    const { deliveryType, hostelType } = req.query;
+    const supabase = getSupabase();
+
+    if (deliveryType === 'block') {
+      // Block delivery: any active+online partner
+      const { data, error } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .limit(1);
+      if (error) throw error;
+      const available = !!(data && data.length > 0);
+      return res.json({
+        success: true,
+        available,
+        message: available ? undefined : 'No delivery partners are available for Block Delivery right now.',
+      });
+    }
+
+    if (deliveryType === 'room') {
+      if (!hostelType || !['boys', 'girls'].includes(hostelType)) {
+        return res.json({ success: true, available: false, message: 'Room delivery requires a hostel type.' });
+      }
+      const requiredGender = hostelType === 'boys' ? 'male' : 'female';
+      const { data, error } = await supabase
+        .from('partners')
+        .select('id')
+        .eq('active', true)
+        .eq('is_online', true)
+        .eq('gender', requiredGender)
+        .limit(1);
+      if (error) throw error;
+      const available = !!(data && data.length > 0);
+      return res.json({
+        success: true,
+        available,
+        message: available ? undefined : `No ${hostelType === 'boys' ? 'boy' : 'girl'} delivery partners available.`,
+      });
+    }
+
+    return res.json({ success: true, available: false, message: 'Invalid delivery type.' });
+  } catch (err) {
+    console.error('[Delivery] GET /partner-availability error:', err.message);
+    // Default to unavailable on error — the backend enforces this again at order creation.
+    return res.json({ success: true, available: false, message: 'Could not check partner availability.' });
+  }
+});
+
 // ─── GET /instant-availability ──────────────────────────────────────────────
 /**
  * Public endpoint — checks if a room delivery partner is available for a given hostel type.

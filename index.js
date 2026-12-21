@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const dotenv = require('dotenv');
@@ -207,6 +207,15 @@ function safeCompareHex(a, b) {
 
 // Handle favicon.ico requests
 app.get('/favicon.ico', (req, res) => res.status(204).end());
+// -- Lightweight liveness probe -----------------------------------------------
+// GET /health -- does NOT require auth, does NOT query the database.
+// Used by Azure Container Apps liveness/readiness probes and Docker HEALTHCHECK.
+// A DB hiccup cannot mark the container unhealthy via this endpoint.
+// Use GET /api/health for the full DB-backed readiness check.
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
 
 // Health check endpoint � minimal response, no internal details exposed
 app.get('/api/health', async (req, res) => {
@@ -5842,6 +5851,85 @@ app.get('/api/colleges', async (req, res) => {
   }
 });
 
+// --- Public (customer) home category list ----------------------------------
+// Returns the admin-curated list of active food categories for the Home screen
+// "What's on your mind?" row, with admin-managed images and ordering.
+// collegeId is optional — when provided the item counts are restricted to
+// restaurants allocated to that college.
+app.get('/api/home/categories', async (req, res) => {
+  try {
+    const { collegeId } = req.query;
+
+    // Active admin-configured categories (image_url, display_order set by admin)
+    const { data: configs, error: cfgErr } = await supabase
+      .from('home_category_images')
+      .select('normalized_name, category_name, image_url, display_order')
+      .eq('is_active', true)
+      .order('display_order', { ascending: true });
+    if (cfgErr) throw cfgErr;
+    if (!configs || configs.length === 0) {
+      return res.json({ success: true, categories: [] });
+    }
+
+    // Build the category name set we care about (only configured active ones)
+    const normalizedSet = new Set(configs.map((c) => (c.normalized_name || '').toLowerCase()));
+
+    // Count active menu items per category, optionally scoped to a college.
+    let items = [];
+    if (collegeId) {
+      // Restaurants allocated to this college
+      const { data: allocs, error: allocErr } = await supabase
+        .from('college_restaurant_allocations')
+        .select('restaurant_id')
+        .eq('college_id', collegeId);
+      if (allocErr) throw allocErr;
+      const rIds = (allocs || []).map((a) => a.restaurant_id).filter(Boolean);
+      if (rIds.length > 0) {
+        const { data: mi, error: miErr } = await supabase
+          .from('menu_items')
+          .select('category')
+          .eq('is_active', true)
+          .in('restaurant_id', rIds)
+          .not('category', 'is', null);
+        if (miErr) throw miErr;
+        items = mi || [];
+      }
+    } else {
+      const { data: mi, error: miErr } = await supabase
+        .from('menu_items')
+        .select('category')
+        .eq('is_active', true)
+        .not('category', 'is', null)
+        .limit(5000);
+      if (miErr) throw miErr;
+      items = mi || [];
+    }
+
+    // Count items per normalized category name
+    const counts = new Map();
+    for (const row of items) {
+      const norm = String(row.category || '').trim().toLowerCase();
+      if (norm && normalizedSet.has(norm)) {
+        counts.set(norm, (counts.get(norm) || 0) + 1);
+      }
+    }
+
+    const categories = configs
+      .map((c) => ({
+        name: c.category_name,
+        item_count: counts.get(c.normalized_name) || 0,
+        image_url: c.image_url || null,
+        normalized_name: c.normalized_name,
+      }));
+
+    return res.json({ success: true, categories });
+  } catch (e) {
+    console.error('[PUBLIC] GET /api/home/categories:', e.message);
+    // Return empty; the customer app falls back to Supabase direct query
+    return res.json({ success: true, categories: [] });
+  }
+});
+
 // --- Public (customer) read endpoints for Block Delivery + charge display ---
 // The customer checkout reads these to render the block options and a live
 // price breakdown. They are READ-ONLY and expose only display-safe fields; the
@@ -5928,7 +6016,7 @@ app.use('/api/*', (req, res) => {
   });
 });
 
-app.listen(PORT, async () => {
+const server = app.listen(PORT, async () => {
   console.log(`Server is running on port ${PORT}`);
   // ── Startup diagnostic: check migration 035 ─────────────────────────────
   // Migration 035 adds cod_advance_enabled, delivery fee fields, and reference
@@ -5957,3 +6045,23 @@ module.exports = app;
 // These can be imported by other backend modules for category validation
 module.exports.VALID_CATEGORIES = VALID_CATEGORIES;
 module.exports.validateCategory = validateCategory;
+
+// ── Graceful shutdown (SIGTERM / SIGINT) ──────────────────────────────────────
+// Azure Container Apps sends SIGTERM before stopping a container. This handler
+// stops accepting new connections, drains in-flight requests, then exits cleanly.
+// Without this, running requests would be abruptly killed on deployment updates.
+function gracefulShutdown(signal) {
+  console.log(`[shutdown] Received ${signal}. Closing HTTP server...`);
+  server.close(() => {
+    console.log('[shutdown] All connections drained. Exiting.');
+    process.exit(0);
+  });
+  // Safety valve: force-quit after 10 s if connections do not drain.
+  setTimeout(() => {
+    console.error('[shutdown] Graceful shutdown timed out. Forcing exit.');
+    process.exit(1);
+  }, 10_000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT',  () => gracefulShutdown('SIGINT'));

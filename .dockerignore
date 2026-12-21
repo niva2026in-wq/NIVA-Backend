@@ -1,0 +1,71 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# .dockerignore — NIVA Backend
+# Excludes secrets, dev files, and unnecessary content from the Docker build
+# context. Keep this in sync with .gitignore.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# npm / yarn artefacts (reinstalled inside the image)
+node_modules
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnp
+.pnp.js
+
+# ── SECRETS — NEVER include in image ─────────────────────────────────────────
+.env
+.env.local
+.env.docker
+.env.development.local
+.env.test.local
+.env.production.local
+# Firebase service account JSON keys — use FCM_SERVICE_ACCOUNT_*_JSON env vars
+*-service-account.json
+
+# ── Vercel artefacts (not needed in Docker) ───────────────────────────────────
+.vercel
+vercel.json
+
+# ── Git ───────────────────────────────────────────────────────────────────────
+.git
+.gitignore
+
+# ── Test files ────────────────────────────────────────────────────────────────
+*.test.js
+*.test.ts
+*.spec.js
+*.spec.ts
+tests/
+coverage/
+
+# ── Database migrations & admin SQL scripts ───────────────────────────────────
+# These run against Supabase directly and are not needed at runtime.
+migrations/
+*.sql
+
+# ── Dev / admin utility scripts ───────────────────────────────────────────────
+scripts/
+check-restaurants.js
+create-admin.js
+create-partner.js
+create-restaurant.js
+search-restaurant.js
+run-payment-diagnostics.js
+fix.js
+test-email.js
+
+# ── Documentation ─────────────────────────────────────────────────────────────
+*.md
+!README.md
+
+# ── Miscellaneous ─────────────────────────────────────────────────────────────
+.DS_Store
+.vscode
+.idea
+*.swp
+*.swo
+*~
+*.txt
+*.png
+*.bat
+.env.example

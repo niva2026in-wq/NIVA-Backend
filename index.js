@@ -18,6 +18,7 @@ const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const pricing = require('./lib/pricing');
 const pricingConfig = require('./lib/pricingConfig');
+const { normalizePhone, phoneQueryVariants, pickPhoneConflict } = require('./lib/phone');
 const collegeAllocation = require('./lib/collegeAllocation');
 const collegeMenu = require('./lib/collegeMenu');
 const { createVendorRouter } = require('./routes/vendorRoutes');
@@ -161,6 +162,38 @@ const validatePhone = (phone) => {
   const cleanPhone = phone.replace(/\D/g, '');
   return cleanPhone.length === 10;
 };
+
+/**
+ * Find a DIFFERENT customer that already owns `phone`. Thin DB wrapper around
+ * the pure decision logic in lib/phone.js (pickPhoneConflict), which is unit
+ * tested in lib/phone.test.js.
+ *
+ * This is the guard behind the "This phone number is already registered to
+ * another account" error. The previous implementation had three defects that
+ * locked legitimate users out of their OWN number:
+ *   1. It compared the raw trimmed string, so +91/0-prefixed or spaced values
+ *      both missed real duplicates AND produced false matches.
+ *   2. It used .maybeSingle() on a query that can match MANY rows (the same
+ *      human can accumulate several customers rows — a new OAuth uid, a legacy
+ *      email row, a pre-migration row), throwing PGRST116.
+ *   3. It treated the user's own stale/duplicate row as "another account",
+ *      refusing to let them set their phone — the exact reported bug.
+ *
+ * @returns {Promise<{id:string,email:string|null}|null>} conflicting row or null
+ */
+async function findConflictingPhoneOwner({ phone, selfId, selfEmail }) {
+  const variants = phoneQueryVariants(phone);
+  if (variants.length === 0) return null;
+  const orFilter = variants.map((v) => `phone.eq.${v}`).join(',');
+
+  const { data: rows, error } = await supabase
+    .from('customers')
+    .select('id, email, phone')
+    .or(orFilter);
+  if (error || !Array.isArray(rows)) return null;
+
+  return pickPhoneConflict(rows, { phone, selfId, selfEmail });
+}
 
 const validateEmail = (email) => {
   if (!email) return false;
@@ -1385,12 +1418,19 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
       return res.status(400).json({ success: false, message: 'Invalid gender value.' });
     }
 
-    // Duplicate phone check (soft — no DB constraint, but prevents conflicts)
+    // Duplicate phone check (soft — no DB constraint, but prevents conflicts).
+    // Ownership-aware + format-normalised so a user is never blocked from
+    // setting a number that only their OWN duplicate/legacy row holds.
     if (phone && phone.trim() !== '') {
-      const { data: phoneOwner } = await supabase
-        .from('customers').select('id').eq('phone', phone.trim()).neq('id', id).maybeSingle();
-      if (phoneOwner) {
-        return res.status(409).json({ success: false, message: 'This phone number is already registered to another account.' });
+      const conflict = await findConflictingPhoneOwner({
+        phone, selfId: id, selfEmail: email,
+      });
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          code: 'PHONE_IN_USE',
+          message: 'This phone number is already registered to another account. If it is yours, sign in with that account; otherwise contact support to recover it.',
+        });
       }
     }
     
@@ -1424,9 +1464,11 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
         email
       };
       
-      // Only update phone if a non-empty value is provided
+      // Only update phone if a non-empty value is provided. Store the
+      // canonical 10-digit form so later duplicate checks compare apples to
+      // apples regardless of how the client formatted it.
       if (phone && phone.trim() !== '') {
-        updateData.phone = phone;
+        updateData.phone = normalizePhone(phone) || phone.trim();
       }
       
       // Only update college if a non-empty value is provided. Resolve + persist
@@ -1469,7 +1511,7 @@ app.post('/api/customers/upsert', authenticateToken, requireCustomerOwnership, a
         id,
         name: name || email.split('@')[0],
         email,
-        phone: phone || '',
+        phone: phone ? (normalizePhone(phone) || String(phone).trim()) : '',
         college: resolvedNew.college !== undefined ? resolvedNew.college : (college || ''),
         ...(resolvedNew.college_id !== undefined ? { college_id: resolvedNew.college_id } : {}),
       };
@@ -1522,18 +1564,26 @@ app.put('/api/customers/update/:id', authenticateToken, requireCustomerOwnership
       return res.status(400).json({ success: false, message: 'Invalid gender value.' });
     }
 
-    // Duplicate phone check
+    // Duplicate phone check — ownership-aware + format-normalised. A user is
+    // never blocked from claiming a number that only their OWN duplicate/legacy
+    // row holds (same verified email); only a genuinely different account counts.
     if (phone !== undefined && phone !== null && phone.trim() !== '') {
-      const { data: phoneOwner } = await supabase
-        .from('customers').select('id').eq('phone', phone.trim()).neq('id', id).maybeSingle();
-      if (phoneOwner) {
-        return res.status(409).json({ success: false, message: 'This phone number is already registered to another account.' });
+      const conflict = await findConflictingPhoneOwner({
+        phone, selfId: id, selfEmail: req.user.email,
+      });
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          code: 'PHONE_IN_USE',
+          message: 'This phone number is already registered to another account. If it is yours, sign in with that account; otherwise contact support to recover it.',
+        });
       }
     }
     
     const updateData = {};
     if (name !== undefined) updateData.name = name;
-    if (phone !== undefined) updateData.phone = phone;
+    // Persist the canonical 10-digit form (empty string clears the number).
+    if (phone !== undefined) updateData.phone = phone ? (normalizePhone(phone) || String(phone).trim()) : '';
     if (gender !== undefined && gender !== null && VALID_GENDERS.includes(gender)) {
       updateData.gender = gender;
     }

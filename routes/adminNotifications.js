@@ -108,6 +108,42 @@ async function resolveCustomerIds(supabase, targetColleges) {
   return customerIdSet;
 }
 
+/**
+ * Resolve EVERY customer ID (paginated), independent of college mapping.
+ *
+ * Root-cause fix for "81 devices / 1 attempted": an all-customer broadcast must
+ * reach every registered device. The previous "all" path iterated active
+ * colleges and matched customers.college_id / free-text college name, so any
+ * customer whose college_id was NULL and whose free-text didn't exactly match
+ * an active college name (the majority, after the earlier college-mapping bugs)
+ * was silently excluded — collapsing 81 eligible devices down to the handful of
+ * cleanly-mapped customers. Targeting ALL customers restores the intended
+ * audience; per-college broadcasts still use resolveCustomerIds().
+ *
+ * @returns {Promise<Set<string>>}
+ */
+async function resolveAllCustomerIds(supabase) {
+  const ids = new Set();
+  let page = 0, keepGoing = true;
+  while (keepGoing) {
+    const from = page * CUST_PAGE;
+    const to   = from + CUST_PAGE - 1;
+    const { data, error } = await supabase
+      .from('customers')
+      .select('id')
+      .range(from, to);
+    if (error) {
+      console.error(`[AdminNotif] resolveAllCustomerIds (page=${page}) error:`, error.message);
+      break;
+    }
+    const batch = data || [];
+    batch.forEach(c => ids.add(c.id));
+    keepGoing = batch.length === CUST_PAGE;
+    page++;
+  }
+  return ids;
+}
+
 // ─── GET /broadcast/preview ───────────────────────────────────────────────────
 /**
  * Preview how many customers and devices a broadcast would reach, without sending.
@@ -160,7 +196,9 @@ router.get('/broadcast/preview', async (req, res) => {
       return res.json({ success: true, customerCount: 0, customersWithDevices: 0, deviceCount: 0 });
     }
 
-    const customerIdSet = await resolveCustomerIds(supabase, targetColleges);
+    const customerIdSet = isAllColleges
+      ? await resolveAllCustomerIds(supabase)
+      : await resolveCustomerIds(supabase, targetColleges);
     const customerIds   = Array.from(customerIdSet);
 
     if (customerIds.length === 0) {
@@ -288,7 +326,11 @@ router.post('/broadcast', async (req, res) => {
     // Pass 2: match by free-text college name where college_id IS NULL
     //         (older customers set before college_id was enforced).
     // Both passes paginate via .range() to avoid PostgREST's silent 1000-row cap.
-    const customerIdSet = await resolveCustomerIds(supabase, targetColleges);
+    // "All colleges" means ALL customers — not just cleanly college-mapped ones
+    // (see resolveAllCustomerIds: the fix for the 81-devices/1-attempted bug).
+    const customerIdSet = isAllColleges
+      ? await resolveAllCustomerIds(supabase)
+      : await resolveCustomerIds(supabase, targetColleges);
     const customerIds   = Array.from(customerIdSet);
 
     console.log(

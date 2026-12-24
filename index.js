@@ -14,6 +14,7 @@ const { registerOrderPlacedNotifier } = require('./lib/orderNotify');
 const { resolveRestaurantFromItems, resolveOrderStatusAndDeliveryType } = require('./lib/orderRestaurantResolver');
 const { validateEmailCredentials, getTransporter } = require('./lib/emailService');
 const { notifyNivaFoodsOrderPlaced, notifyNivaDeliveriesOrderPlaced } = require('./lib/notificationService');
+const slotService = require('./lib/slotService');
 const vendorCatalog = require('./lib/vendorCatalog');
 const { applyCouponServerSide, recordRedemption } = require('./lib/couponRedemption');
 const pricing = require('./lib/pricing');
@@ -3259,6 +3260,28 @@ app.post('/api/orders/foods-cod-initiate', orderLimiter, authenticateToken, asyn
     if (restaurantError) {
       return res.status(400).json({ success: false, message: restaurantError });
     }
+
+    // -- Per-restaurant slot availability (restaurant-disabled slot) ----------
+    // Independently re-check, immediately before creating the order, that this
+    // restaurant still has the selected scheduled slot enabled. Never trusts
+    // client-sent availability. The DB trigger trg_orders_slot_guard is the
+    // race-safe backstop; this surfaces a clean 409 early. (bug fix: 042)
+    {
+      const slotCheck = await slotService.assertRestaurantSlotAvailable({
+        supabase,
+        restaurantId: resolvedRestaurantId,
+        slotInstanceId: req.body.slot_instance_id || req.body.slotInstanceId,
+        orderMode: req.body.order_mode || req.body.orderMode,
+      });
+      if (!slotCheck.ok) {
+        return res.status(slotCheck.status).json({
+          success: false,
+          error_code: slotCheck.error_code,
+          message: slotCheck.message,
+        });
+      }
+    }
+
     let resolvedVendorName = null;
     if (resolvedRestaurantId) {
       const { data: restRow } = await supabase
@@ -4535,6 +4558,27 @@ app.post('/api/payment/create-order', paymentLimiter, authenticateToken, async (
       });
     }
 
+    // -- Per-restaurant slot availability (restaurant-disabled slot) ----------
+    // Independently re-check, immediately before creating the order, that this
+    // restaurant still has the selected scheduled slot enabled. Never trusts
+    // client-sent availability. The DB trigger trg_orders_slot_guard is the
+    // race-safe backstop; this surfaces a clean 409 early. (bug fix: 042)
+    {
+      const slotCheck = await slotService.assertRestaurantSlotAvailable({
+        supabase,
+        restaurantId: resolvedRestaurantId,
+        slotInstanceId: req.body.slot_instance_id || req.body.slotInstanceId,
+        orderMode: req.body.order_mode || req.body.orderMode,
+      });
+      if (!slotCheck.ok) {
+        return res.status(slotCheck.status).json({
+          success: false,
+          error_code: slotCheck.error_code,
+          message: slotCheck.message,
+        });
+      }
+    }
+
     // ========================================================================
     // NIVA WALLET REDEMPTION (prepaid only) — server-authoritative
     // ------------------------------------------------------------------------
@@ -4949,6 +4993,27 @@ app.post('/api/orders', orderLimiter, authenticateToken, async (req, res) => {
         error: 'Bad Request',
         message: restaurantError
       });
+    }
+
+    // -- Per-restaurant slot availability (restaurant-disabled slot) ----------
+    // Independently re-check, immediately before creating the order, that this
+    // restaurant still has the selected scheduled slot enabled. Never trusts
+    // client-sent availability. The DB trigger trg_orders_slot_guard is the
+    // race-safe backstop; this surfaces a clean 409 early. (bug fix: 042)
+    {
+      const slotCheck = await slotService.assertRestaurantSlotAvailable({
+        supabase,
+        restaurantId: resolvedRestaurantId,
+        slotInstanceId: req.body.slot_instance_id || req.body.slotInstanceId,
+        orderMode: req.body.order_mode || req.body.orderMode,
+      });
+      if (!slotCheck.ok) {
+        return res.status(slotCheck.status).json({
+          success: false,
+          error_code: slotCheck.error_code,
+          message: slotCheck.message,
+        });
+      }
     }
 
     // Determine status and delivery_type for hostel delivery orders
